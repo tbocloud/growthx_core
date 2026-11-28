@@ -5,8 +5,9 @@ Every email names the account, the site, the plan and its price, and the date th
 customer's billing page. Emails are queued (Email Queue sends them and retries delivery), so "sent" means
 queued without an error. Pay now (PayU) is offered only while online payment is on (GX Billing
 Settings.online_payments, which mirrors the website's switch) and for a plan whose price includes GST (online
-invoices need it); otherwise the email asks for a bank transfer. Without a `suspend` date (suspend_sites
-off) no email names a suspension or pause day. The wording is a first draft for Sammish to approve.
+invoices need it); otherwise the email says online payment isn't open yet (bank transfer is paused: customers
+pay online only). Without a `suspend` date (suspend_sites off) no email names a suspension or pause day. The
+wording is a first draft for Sammish to approve.
 """
 
 from datetime import date, timedelta
@@ -17,6 +18,8 @@ from frappe.utils import cint, flt, get_datetime, now_datetime, sha256_hash
 from growthx_core import accounts
 from growthx_core.api.v1._core import audit, web_url
 from growthx_core.billing import payments
+
+NOT_OPEN_YET = "Online payment isn't open yet. We'll email you when it is."
 
 KINDS = (
 	"paid_reminder",
@@ -141,14 +144,11 @@ def _how_to_pay(billing: str, plan) -> str:
 			f'<a href="{esc(billing)}">Open your billing page</a>, sign in and press <b>Pay now</b>.'
 			" You pay securely on PayU with a card, UPI or net banking."
 		)
+	# Bank transfer is paused (Arun, 28 Nov 2026): customers pay online only, so no bank wording or details.
 	from growthx_core.support import support_inbox
 
 	inbox = support_inbox()
-	return (
-		"Please pay by bank transfer: write to"
-		f' <a href="mailto:{esc(inbox)}">{esc(inbox)}</a> for our bank details, and we record your payment'
-		" as soon as it arrives."
-	)
+	return f'{NOT_OPEN_YET} Questions: <a href="mailto:{esc(inbox)}">{esc(inbox)}</a>'
 
 
 def _expired_or_due(sub, what: str, due: date) -> str:
