@@ -194,14 +194,20 @@ paths:
       tags: [tenant]
       summary: Pay now target for Press's suspended-site page
       description: |
-        The Pay now button on the platform's suspended page links here with the host the visitor used.
-        Public, read-only, rate-limited to 30 per minute per IP address.
+        The Pay now button on the platform's suspended page links to the **page** `https://<core-host>/pay_for_site?site=<host>`
+        (not under `/api/method`; `site_payment` is frappe_payu's route), with the host the visitor used. This
+        operation answers exactly the same under the API. Public, read-only (GET or HEAD), rate-limited to 30 per
+        minute per IP address (the page answers `429` with a small HTML page and `Retry-After`).
 
-        - `302` to `{web}/login?next=/customer/billing` when GrowthX bills a site with this host (a provisioned
-          tenant's address or active custom domain; an imported tenant's address or platform site) and the
-          tenant isn't archived. Matching is exact and case-insensitive; scheme, port and path are ignored.
-        - `200` with a small HTML page ("This site is paused. Please contact the provider who manages it.")
-          for every other host. It carries no customer data and doesn't say whether the site exists.
+        - `302` to `{web}/login?next=/customer/billing` (always the website, `growthx_web_url`; no request value
+          changes it) when GrowthX bills a site with this host and the tenant isn't archived: its Press site
+          (`press_site_id`, or an imported tenant's platform site), its address, or its custom domain once
+          active; or a custom domain the platform's list gives for an imported tenant's platform site.
+          Matching is exact and case-insensitive; a trailing dot and a port are ignored.
+        - `200` with a small HTML page ("Payments for this site are handled by its provider. Please contact
+          them.") for everything else: unknown, archived, Core's own sites, and malformed input (more than 253
+          characters, not a plain host name, a scheme, path, backslash or control character). The page is the
+          same every time: it never shows the input and doesn't say whether the site exists.
       operationId: sitePayment
       x-phase: 2
       security: []
@@ -217,7 +223,7 @@ paths:
           headers:
             Location: { schema: { type: string } }
         "200":
-          description: Neutral "site is paused" page
+          description: Neutral page
           content:
             text/html:
               schema: { type: string }
