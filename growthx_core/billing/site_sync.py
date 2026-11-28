@@ -22,6 +22,10 @@ SYNC_ROLE = "GrowthX Site Sync"
 ACTIONS = ("", "suspended", "reactivated", "held", "error")
 SETTINGS = "GX Billing Settings"
 NOT_ON_PLATFORM = "Not on platform"
+# A second imported tenant on a Press site another tenant already has (match_all): only the oldest is listed.
+DUPLICATE = "Duplicate"
+DUPLICATE_MESSAGE = "Another customer's tenant is already this Press site ({})."
+DUPLICATE_LOG_TITLE = "GrowthX: duplicate ERPNext Direct site"
 # Always Core's own (or the platform's), never a customer's site; site_config `growthx_core_sites` adds more.
 CORE_SITES = ("growthx-core.tbogrowthx.com", "core-test.tbogrowthx.com", "tbocloud.in")
 
@@ -96,15 +100,15 @@ def get_site_states() -> dict:
 def report_site_states(states) -> dict:
 	_require_sync_role()
 	states = frappe.parse_json(states) or []
-	by_site = {
-		(site or "").lower(): name
-		for name, site in frappe.get_all(
-			"GX Tenant",
-			filters={"origin": "imported", "platform_site": ("is", "set")},
-			fields=["name", "platform_site"],
-			as_list=True,
-		)
-	}
+	by_site = {}
+	for name, site in frappe.get_all(
+		"GX Tenant",
+		filters={"origin": "imported", "status": ("!=", "archived"), "platform_site": ("is", "set")},
+		fields=["name", "platform_site"],
+		as_list=True,
+	):
+		# Normally one tenant a site; a suspended duplicate (match_all) gets the report too.
+		by_site.setdefault((site or "").lower(), []).append(name)
 	now = now_datetime()
 	updated = 0
 	for state in states if isinstance(states, list) else []:
@@ -114,16 +118,17 @@ def report_site_states(states) -> dict:
 		action = state.get("action") or ""
 		if action not in ACTIONS or site not in by_site:
 			continue
-		frappe.db.set_value(
-			"GX Tenant",
-			by_site[site],
-			{
-				"sync_status": (action or state.get("platform_status") or "")[:140],
-				"sync_message": (state.get("message") or "")[:500],
-				"sync_checked_at": now,
-			},
-			update_modified=False,
-		)
+		for name in by_site[site]:
+			frappe.db.set_value(
+				"GX Tenant",
+				name,
+				{
+					"sync_status": (action or state.get("platform_status") or "")[:140],
+					"sync_message": (state.get("message") or "")[:500],
+					"sync_checked_at": now,
+				},
+				update_modified=False,
+			)
 		updated += 1
 	return {"updated": updated}
 
@@ -198,6 +203,16 @@ def platform_list_known() -> bool:
 	return _platform_list() is not None
 
 
+def imported_tenant_on(platform_site: str, other_than_account: str | None = None) -> str | None:
+	"""The oldest imported tenant that isn't archived and is this Press site; with `other_than_account`, only
+	one of another account."""
+	filters = {"origin": "imported", "status": ("!=", "archived"), "platform_site": platform_site}
+	if other_than_account:
+		filters["account"] = ("!=", other_than_account)
+	names = frappe.get_all("GX Tenant", filters=filters, pluck="name", order_by="creation asc", limit=1)
+	return names[0] if names else None
+
+
 def host_of(site_url: str | None) -> str:
 	text = (site_url or "").strip().lower()
 	if text and "://" not in text:
@@ -212,26 +227,55 @@ def match_all() -> int:
 	"""Set `platform_site` on every imported tenant from its site address; returns how many matched.
 	A suspended tenant keeps its `platform_site` even when the list no longer has it (it must stay in
 	the states list to be restored once paid); any other tenant no longer found is marked
-	"Not on platform" for the admin's sync problems."""
+	"Not on platform" for the admin's sync problems.
+
+	One tenant a Press site: when several that aren't archived are the same site (say one added by its Press
+	name, another by its custom domain), the oldest keeps or gets it, and each other loses it and is marked
+	"Duplicate", so the states list has the site once. A suspended one still keeps a `platform_site` it has,
+	as above: the job then sees that site twice and holds it, and an Error Log says so (once a run)."""
 	rows = _platform_list()
 	if rows is None:
 		return 0
 	index = _index(rows)
 	matched = 0
 	now = now_datetime()
-	for name, site_url, current, status, sync_status in frappe.get_all(
+	owners = {}  # Press site (lower case) -> the oldest tenant listed under it
+	listed_twice = []
+	for name, site_url, current, status, sync_status, sync_message in frappe.get_all(
 		"GX Tenant",
 		filters={"origin": "imported"},
-		fields=["name", "site_url", "platform_site", "status", "sync_status"],
+		fields=["name", "site_url", "platform_site", "status", "sync_status", "sync_message"],
+		order_by="creation asc, name asc",
 		as_list=True,
 	):
 		site = _lookup(index, host_of(site_url))
+		# The site it is listed under after this run: its match, or the one a suspended tenant keeps.
+		listed = (site or (current if status == "suspended" else None) or "").lower()
+		owner = owners.setdefault(listed, name) if listed and status != "archived" else name
+		if owner != name:
+			if status == "suspended" and current:
+				listed_twice.append(f"{name} (suspended, kept on {current}) and {owner}")
+				continue
+			message = DUPLICATE_MESSAGE.format(owner)
+			if current or sync_status != DUPLICATE or sync_message != message:
+				frappe.db.set_value(
+					"GX Tenant",
+					name,
+					{
+						"platform_site": None,
+						"sync_status": DUPLICATE,
+						"sync_message": message,
+						"sync_checked_at": now,
+					},
+					update_modified=False,
+				)
+			continue
 		if site:
 			matched += 1
 			values = {}
 			if site != current:
 				values["platform_site"] = site
-			if sync_status == NOT_ON_PLATFORM:
+			if sync_status in (NOT_ON_PLATFORM, DUPLICATE):
 				values.update({"sync_status": None, "sync_message": None})
 		elif status == "suspended" or status == "archived" or not current:
 			continue
@@ -244,4 +288,10 @@ def match_all() -> int:
 			}
 		if values:
 			frappe.db.set_value("GX Tenant", name, values, update_modified=False)
+	if listed_twice:
+		frappe.log_error(
+			title=DUPLICATE_LOG_TITLE,
+			message="Suspended tenants kept on a Press site another tenant has (the sync job holds the site): "
+			+ "; ".join(listed_twice),
+		)
 	return matched

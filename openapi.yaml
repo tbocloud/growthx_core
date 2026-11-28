@@ -3788,7 +3788,12 @@ paths:
         already received (same rules as `admin.record_payment`) and makes it `active`. `confirmOnPress`
         (default true) does one exact-name lookup on Press: not found is a 422, Press not answering is allowed
         with the `press_unreachable` warning. Sending the same request again answers `200` with the site
-        already added. A site already added for another customer is `409 site_exists`. Core's own sites
+        already added. A site already added for another customer is `409 site_exists`, also by another of its
+        addresses: once the platform's list of Press sites is known, the domain is matched to its Press site (its
+        name or a custom domain), and another customer's ERPNext Direct site that already is that Press site is
+        refused. The same customer's own site there is a replay or `already_added`, as above; on another
+        product it is added with `syncStatus` `Duplicate` and no platform site (one tenant a Press site, see
+        `admin.renewals`). Core's own sites
         (growthx-core.tbogrowthx.com, core-test.tbogrowthx.com, tbocloud.in, this Core's hosts and site_config
         `growthx_core_sites`) are refused (422 on `site`).
       operationId: adminAddDirectSite
@@ -3842,7 +3847,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "409":
-          description: "`site_exists`: the domain is already a site; `already_added`: the customer already has a site on that product; `email_in_use`: the email belongs to another kind of user or a closed account; `customer_suspended`: the email is an existing customer who is suspended (reactivate them first). With `paidOffline`, as `admin.record_payment`: `payment_in_progress` (an online payment for this product is under way, or the database cancelled this request in a clash with a payment being applied: try again), and nothing is created"
+          description: "`site_exists`: the domain is already a site, or another customer's ERPNext Direct site already is the same Press site (by its name or a custom domain); `already_added`: the customer already has a site on that product; `email_in_use`: the email belongs to another kind of user or a closed account; `customer_suspended`: the email is an existing customer who is suspended (reactivate them first). With `paidOffline`, as `admin.record_payment`: `payment_in_progress` (an online payment for this product is under way, or the database cancelled this request in a clash with a payment being applied: try again), and nothing is created"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3949,8 +3954,9 @@ paths:
         yearly plan). `pastDue`: the first payment is owed or the plan has expired, with the suspension day.
         `suspended`: sites switched off (with the deletion day for a never-paid trial; a subscription made before
         dates were stored has none). `syncProblems`: ERPNext Direct sites the Press-side sync job couldn't find
-        or act on (`syncStatus` `Not found`, `Not on platform`, `held` or `error`), or hasn't matched to a Press
-        site yet. `resumePending`: the subscription is paid (or the customer reactivated) but Press refused to
+        or act on (`syncStatus` `Not found`, `Not on platform`, `held` or `error`), that are a Press site another
+        tenant already is (`Duplicate`: only the oldest keeps it, so the job sees each site once), or that it
+        hasn't matched to a Press site yet. `resumePending`: the subscription is paid (or the customer reactivated) but Press refused to
         switch its site back on then; the renewal job tries again every hour until it is back. Only such a refused resume is listed or retried:
         a site an admin suspended never is, even after the customer's status changes, and an admin's Suspend of
         the customer stops the retry. `unscheduled`: live subscriptions with no period end, due date or trial
@@ -5600,7 +5606,7 @@ components:
         expiresAt: { type: string, format: date-time, nullable: true }
         suspendsAt: { type: string, format: date-time, nullable: true }
         archivesAt: { type: string, format: date-time, nullable: true }
-        syncStatus: { type: string, nullable: true, description: "The Press-side job's last report for an imported site: `Not found`, `held`, `error`, or its normal states" }
+        syncStatus: { type: string, nullable: true, description: "The Press-side job's last report for an imported site (`Not found`, `held`, `error`, or its normal states), or Core's own matching: `Not on platform` (no longer on the platform's list) or `Duplicate` (another tenant already is this Press site)" }
         syncMessage: { type: string, nullable: true }
 
     InvoiceStatus:

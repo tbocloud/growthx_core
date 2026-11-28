@@ -6,6 +6,7 @@ from unittest.mock import patch
 import frappe
 from frappe.utils import add_months, nowdate
 
+from growthx_core.api.v1 import admin
 from growthx_core.billing import renewals, site_sync
 from growthx_core.tests import test_admin_direct as direct_tests
 from growthx_core.tests.test_renewals import RenewalsCase
@@ -204,6 +205,90 @@ class TestSiteSync(RenewalsCase):
 		tenant.reload()
 		self.assertEqual((tenant.platform_site, tenant.sync_status), (host, None))
 
+	# ---------------------------------------------------------------- one tenant a Press site
+
+	def _same_press_site(self, *, suspended=False):
+		"""Two imported tenants that are one Press site: `newer` by its address, `older` by its custom domain
+		(the newer one by name, so the order is by creation). Both already have the site, as before match_all
+		knew better."""
+		_, newer = self._direct()
+		_, older = self._direct()
+		frappe.db.set_value("GX Tenant", older.name, "creation", "2026-01-01 00:00:00")
+		frappe.db.set_value("GX Tenant", older.name, "site_url", "https://erp.same-site.example.com")
+		host = site_sync.host_of(newer.site_url)
+		for tenant in (newer, older):
+			frappe.db.set_value("GX Tenant", tenant.name, "platform_site", host)
+		if suspended:
+			frappe.db.set_value("GX Tenant", newer.name, "status", "suspended")
+		self.assertEqual([r["site"] for r in site_sync.get_site_states()["sites"]].count(host), 2)
+		return older, newer, host
+
+	def _report_same_site(self, host, *extra):
+		return site_sync.report_platform_sites(
+			_platform({"site": host, "domains": ["erp.same-site.example.com"]}, *extra)
+		)
+
+	def test_match_all_keeps_the_oldest_and_marks_the_newer_duplicate(self):
+		older, newer, host = self._same_press_site()
+		self.assertEqual(self._report_same_site(host)["matched"], 1)
+		older.reload()
+		newer.reload()
+		self.assertEqual((older.platform_site, older.sync_status), (host, None))
+		self.assertEqual((newer.platform_site, newer.sync_status), (None, "Duplicate"))
+		self.assertEqual(
+			newer.sync_message, f"Another customer's tenant is already this Press site ({older.name})."
+		)
+		self.assertTrue(newer.sync_checked_at)
+		# the states list has the site once, the older tenant's
+		states = [r for r in site_sync.get_site_states()["sites"] if r["site"] == host]
+		self.assertEqual(len(states), 1)
+		# Admin → Renewals shows it as a sync problem
+		status, body = direct_tests._call(admin.renewals)
+		self.assertEqual(status, 200, body)
+		problems = {i["subscriptionId"]: i["syncStatus"] for i in body["syncProblems"]}
+		self.assertEqual(problems.get(newer.subscription), "Duplicate")
+		self.assertNotIn(older.subscription, problems)
+		self.assertIn("Duplicate", admin.SYNC_PROBLEMS)
+		# once the older one is archived, the newer one gets the site and the mark is lifted
+		frappe.db.set_value("GX Tenant", older.name, "status", "archived")
+		self._report_same_site(host)
+		newer.reload()
+		self.assertEqual((newer.platform_site, newer.sync_status, newer.sync_message), (host, None, None))
+		self.assertEqual([r["site"] for r in site_sync.get_site_states()["sites"]].count(host), 1)
+
+	def test_a_suspended_duplicate_stays_listed_and_is_logged_once_a_run(self):
+		older, newer, host = self._same_press_site(suspended=True)
+		_, third = self._direct()
+		frappe.db.set_value("GX Tenant", third.name, {"status": "suspended", "platform_site": host.upper()})
+		frappe.db.set_value("GX Tenant", third.name, "site_url", f"https://{host.upper()}/app")
+		logs = frappe.db.count("Error Log", {"method": site_sync.DUPLICATE_LOG_TITLE})
+		self._report_same_site(host)
+		for tenant in (older, newer, third):
+			tenant.reload()
+		self.assertEqual(older.platform_site, host)
+		# suspended: it must stay listed to be restored, so it keeps the site (the job holds it)
+		self.assertEqual((newer.platform_site, newer.status, newer.sync_status), (host, "suspended", None))
+		self.assertEqual(third.platform_site.lower(), host)
+		self.assertEqual(frappe.db.count("Error Log", {"method": site_sync.DUPLICATE_LOG_TITLE}), logs + 1)
+		log = frappe.get_last_doc("Error Log", {"method": site_sync.DUPLICATE_LOG_TITLE})
+		self.assertIn(newer.name, log.error)
+		self.assertIn(third.name, log.error)
+		self._report_same_site(host)
+		self.assertEqual(frappe.db.count("Error Log", {"method": site_sync.DUPLICATE_LOG_TITLE}), logs + 2)
+
+	def test_a_report_reaches_every_live_tenant_on_the_site_but_not_an_archived_one(self):
+		older, newer, host = self._same_press_site(suspended=True)
+		_, archived = self._direct()
+		frappe.db.set_value("GX Tenant", archived.name, {"status": "archived", "platform_site": host})
+		out = site_sync.report_site_states(
+			json.dumps([{"site": host, "platform_status": "Active", "action": "held", "message": "twice"}])
+		)
+		self.assertEqual(out, {"updated": 1})
+		for tenant in (older, newer, archived):
+			tenant.reload()
+		self.assertEqual((older.sync_status, newer.sync_status), ("held", "held"))
+		self.assertFalse(archived.sync_status)
+
 	def test_role_required(self):
 		self.assertEqual(
 			frappe.get_all("Role", filters={"name": site_sync.SYNC_ROLE}, pluck="name"), [site_sync.SYNC_ROLE]
@@ -244,6 +329,88 @@ class TestAddDirectSiteMatching(direct_tests.DirectCase):
 		self.assertEqual((status, list(body["error"]["fields"])), (422, ["site"]))
 		self.assertEqual(frappe.db.count("GX Tenant", {"product": direct_tests.PRODUCT}), 0)
 
+	def _press_site_with_domain(self):
+		site_sync.report_platform_sites(
+			json.dumps([{"site": "acme.press.example.com", "domains": ["erp.acme.example.com"]}])
+		)
+
+	def test_add_direct_site_refuses_another_customer_on_the_same_press_site(self):
+		self._press_site_with_domain()
+		status, body = self._add(site="acme.press.example.com")
+		self.assertEqual(status, 201, body)
+		self.assertEqual(self._tenant(body).platform_site, "acme.press.example.com")
+		# a new customer, by the site's custom domain
+		status, body = self._add(
+			site="erp.acme.example.com", email="other@else.example.com", phone="9811111111"
+		)
+		self.assertEqual(
+			(status, body["error"]["code"], list(body["error"]["fields"])), (409, "site_exists", ["site"])
+		)
+		self.assertIsNone(frappe.db.exists("User", "other@else.example.com"))
+		# an existing customer of their own
+		status, body = self._add(
+			site="theirs.example.com", email="third@else.example.com", phone="9822222222"
+		)
+		self.assertEqual(status, 201, body)
+		status, body = self._add(
+			site="erp.acme.example.com", email="third@else.example.com", phone="9822222222"
+		)
+		self.assertEqual((status, body["error"]["code"]), (409, "site_exists"))
+		self.assertEqual(
+			frappe.db.count("GX Tenant", {"product": direct_tests.PRODUCT, "status": ("!=", "archived")}), 2
+		)
+
+	def test_add_direct_site_refuses_another_customer_by_the_press_name(self):
+		self._press_site_with_domain()
+		status, body = self._add(site="erp.acme.example.com")
+		self.assertEqual(status, 201, body)
+		self.assertEqual(self._tenant(body).platform_site, "acme.press.example.com")
+		status, body = self._add(
+			site="acme.press.example.com", email="other@else.example.com", phone="9811111111"
+		)
+		self.assertEqual((status, body["error"]["code"]), (409, "site_exists"))
+		# once that site is terminated, it can be added again
+		_, _ = direct_tests._call(
+			admin.terminate_tenant,
+			{"id": frappe.db.get_value("GX Tenant", {"site_url": "https://erp.acme.example.com"})},
+		)
+		status, body = self._add(
+			site="acme.press.example.com", email="other@else.example.com", phone="9811111111"
+		)
+		self.assertEqual(status, 201, body)
+
+	def test_add_direct_site_same_customer_is_still_a_replay(self):
+		self._press_site_with_domain()
+		_, first = self._add(site="erp.acme.example.com")
+		status, again = self._add(site="erp.acme.example.com")
+		self.assertEqual(
+			(status, again["created"], again["tenant"]["id"]), (200, False, first["tenant"]["id"])
+		)
+		# by its Press name, the same customer and product: already_added, as before
+		status, body = self._add(site="acme.press.example.com")
+		self.assertEqual((status, body["error"]["code"]), (409, "already_added"))
+
+	def test_add_direct_site_same_customer_other_product_never_lists_the_site_twice(self):
+		frappe.get_doc(
+			{
+				"doctype": "GX Product",
+				"slug": "erpnext-direct-second",
+				"product_name": "Second",
+				"availability": "hidden",
+			}
+		).insert()
+		direct_tests._plan("erpnext-direct-second-month", "erpnext-direct-second", "Second Monthly")
+		self._press_site_with_domain()
+		_, first = self._add(site="acme.press.example.com")
+		status, body = self._add(site="erp.acme.example.com", plan="erpnext-direct-second-month")
+		self.assertEqual(status, 201, body)
+		second = self._tenant(body)
+		self.assertEqual((second.platform_site, second.sync_status), (None, "Duplicate"))
+		self.assertIn(first["tenant"]["id"], second.sync_message)
+		frappe.set_user("Administrator")
+		listed = [r["site"] for r in site_sync.get_site_states()["sites"]]
+		self.assertEqual(listed.count("acme.press.example.com"), 1)
+
 	def test_add_direct_site_warns_when_not_on_platform_list(self):
 		status, body = self._add()
 		self.assertNotIn("not_on_platform_list", body["warnings"])  # no list known: nothing to compare with
@@ -256,4 +423,3 @@ class TestAddDirectSiteMatching(direct_tests.DirectCase):
 		status, body = self._add(site="gamma.example.com", email="gamma@example.com", phone="9822222222")
 		self.assertNotIn("not_on_platform_list", body["warnings"])
 		self.assertEqual(self._tenant(body).platform_site, "gamma.example.com")
-
