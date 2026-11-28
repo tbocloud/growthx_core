@@ -223,12 +223,22 @@ def add_direct_site():
 		}
 	).insert(ignore_permissions=True)
 	sub.db_set("tenant", tenant.name, update_modified=False)
+	# This customer's own tenant on another product may already be this Press site (another customer's was
+	# refused above). One tenant a site, as in site_sync.match_all: the older one keeps it, unless it is
+	# suspended, when both are listed so the sync job holds the site. A plain read: a tenant another request
+	# adds at the same moment isn't seen here, and the next match_all (every sync run) sorts that out.
 	owner = platform_site and site_sync.imported_tenant_on(platform_site)
 	if owner:
-		# This customer's own tenant on another product (or one added at the same moment) already is this Press
-		# site: one tenant a site, as in site_sync.match_all, where the older one keeps it.
+		warnings.append("duplicate_press_site")
+		owner_status, owner_account = frappe.db.get_value("GX Tenant", owner, ["status", "account"])
+	if owner and owner_status != "suspended":
 		tenant.db_set(
-			{"sync_status": site_sync.DUPLICATE, "sync_message": site_sync.DUPLICATE_MESSAGE.format(owner)},
+			{
+				"sync_status": site_sync.DUPLICATE,
+				"sync_message": site_sync.duplicate_message(
+					owner, same_account=owner_account == account.name
+				),
+			},
 			update_modified=False,
 		)
 	elif platform_site:

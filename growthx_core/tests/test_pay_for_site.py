@@ -32,12 +32,19 @@ MALICIOUS = (
 )
 
 
+WEB = "https://web.growthx.example"
+
+
 class TestPayForSite(RenewalsCase):
 	def setUp(self):
 		super().setUp()
 		frappe.local.request_ip = "127.0.0.1"
+		# The website's address: without it there is nowhere safe to send anyone (test_no_web_url_no_redirect).
+		self.web = patch.dict(frappe.local.conf, {"growthx_web_url": WEB})
+		self.web.start()
 
 	def tearDown(self):
+		self.web.stop()
 		frappe.local.request = None
 		frappe.flags.gx_enforce_rate_limits = False
 		super().tearDown()
@@ -224,6 +231,39 @@ class TestPayForSite(RenewalsCase):
 		# another address has its own count
 		frappe.local.request_ip = f"test-{frappe.generate_hash(length=10)}"
 		self.assertEqual(self._get("unknown.example.com").status_code, 200)
+
+	def test_site_payment_go_shares_the_pages_count(self):
+		frappe.flags.gx_enforce_rate_limits = True
+		frappe.local.request_ip = f"test-{frappe.generate_hash(length=10)}"
+
+		def go():
+			frappe.local.request = None
+			frappe.local.form_dict = frappe._dict({"site": "unknown.example.com"})
+			return site_payment.go()
+
+		for _ in range(20):
+			self.assertEqual(self._get("unknown.example.com").status_code, 200)
+		for _ in range(10):
+			self.assertEqual(go().status_code, 200)
+		response = go()
+		self.assertEqual(response.status_code, 429)
+		self.assertEqual(json.loads(response.get_data())["error"]["code"], "rate_limited")
+		self.assertEqual(self._get("unknown.example.com").status_code, 429)
+
+	def test_no_web_url_no_redirect(self):
+		"""Without site_config growthx_web_url, web_url() would fall back to this site's own URL, which can follow
+		the request's Host: never redirect then."""
+		_, _, tenant = self._gx_customer("suspended", current_period_end="2026-11-01")
+		host = site_sync.host_of(tenant.site_url)
+		self._assert_redirect(host)
+		for unset in (None, "", "  "):
+			with patch.dict(frappe.local.conf, {"growthx_web_url": unset}):
+				self._assert_neutral(host)
+				frappe.local.request = None
+				frappe.local.form_dict = frappe._dict({"site": host})
+				response = site_payment.go()
+				self.assertEqual(response.status_code, 200, repr(unset))
+				self.assertNotIn("Location", response.headers)
 
 	def test_only_get_and_head(self):
 		_, _, tenant = self._gx_customer("suspended", current_period_end="2026-11-01")

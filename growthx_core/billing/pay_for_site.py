@@ -59,15 +59,24 @@ class PayForSitePage(BaseRenderer):
 		if request.method not in ("GET", "HEAD"):
 			return _page(405, "Not allowed", NEUTRAL_TEXT, {"Allow": "GET, HEAD"})
 		try:
-			_check_rate_limit(ROUTE, RATE_LIMIT)
+			check_rate_limit()
 		except ApiError as e:
 			return _page(429, "Too many requests", BUSY_TEXT, e.headers)
 		return response(request.args.get("site"))
 
 
+def check_rate_limit():
+	"""30 a minute per IP address, one count for this page and site_payment.go. ApiError 429 past it."""
+	_check_rate_limit(ROUTE, RATE_LIMIT)
+
+
 def response(site) -> Response:
-	"""The redirect to sign-in and Billing when GrowthX bills the site at `site`; the neutral page otherwise."""
+	"""The redirect to sign-in and Billing when GrowthX bills the site at `site`; the neutral page otherwise.
+	Never a redirect without site_config `growthx_web_url`: web_url() would fall back to this site's own URL,
+	which can follow the request's Host."""
 	host = parse_host(site)
+	if not (frappe.conf.get("growthx_web_url") or "").strip():
+		return _page(200, "Site payment", NEUTRAL_TEXT)
 	try:
 		billed = bool(host) and is_billed(host)
 	except Exception:

@@ -197,7 +197,8 @@ paths:
         The Pay now button on the platform's suspended page links to the **page** `https://<core-host>/pay_for_site?site=<host>`
         (not under `/api/method`; `site_payment` is frappe_payu's route), with the host the visitor used. This
         operation answers exactly the same under the API. Public, read-only (GET or HEAD), rate-limited to 30 per
-        minute per IP address (the page answers `429` with a small HTML page and `Retry-After`).
+        minute per IP address, counted together for the page and this operation (the page answers `429` with a
+        small HTML page and `Retry-After`).
 
         - `302` to `{web}/login?next=/customer/billing` (always the website, `growthx_web_url`; no request value
           changes it) when GrowthX bills a site with this host and the tenant isn't archived: its Press site
@@ -206,8 +207,9 @@ paths:
           Matching is exact and case-insensitive; a trailing dot and a port are ignored.
         - `200` with a small HTML page ("Payments for this site are handled by its provider. Please contact
           them.") for everything else: unknown, archived, Core's own sites, and malformed input (more than 253
-          characters, not a plain host name, a scheme, path, backslash or control character). The page is the
-          same every time: it never shows the input and doesn't say whether the site exists.
+          characters, not a plain host name, a scheme, path, backslash or control character), and every host
+          while site_config `growthx_web_url` isn't set. The page is the same every time: it never shows the
+          input and doesn't say whether the site exists.
       operationId: sitePayment
       x-phase: 2
       security: []
@@ -3792,8 +3794,9 @@ paths:
         addresses: once the platform's list of Press sites is known, the domain is matched to its Press site (its
         name or a custom domain), and another customer's ERPNext Direct site that already is that Press site is
         refused. The same customer's own site there is a replay or `already_added`, as above; on another
-        product it is added with `syncStatus` `Duplicate` and no platform site (one tenant a Press site, see
-        `admin.renewals`). Core's own sites
+        product it is added with the `duplicate_press_site` warning, `syncStatus` `Duplicate` and no platform
+        site (one tenant a Press site, see `admin.renewals`), or listed next to it when that older site is
+        suspended. Core's own sites
         (growthx-core.tbogrowthx.com, core-test.tbogrowthx.com, tbocloud.in, this Core's hosts and site_config
         `growthx_core_sites`) are refused (422 on `site`).
       operationId: adminAddDirectSite
@@ -3955,8 +3958,9 @@ paths:
         `suspended`: sites switched off (with the deletion day for a never-paid trial; a subscription made before
         dates were stored has none). `syncProblems`: ERPNext Direct sites the Press-side sync job couldn't find
         or act on (`syncStatus` `Not found`, `Not on platform`, `held` or `error`), that are a Press site another
-        tenant already is (`Duplicate`: only the oldest keeps it, so the job sees each site once), or that it
-        hasn't matched to a Press site yet. `resumePending`: the subscription is paid (or the customer reactivated) but Press refused to
+        tenant already is (`Duplicate`: only the oldest keeps it, so the job sees each site once; while the
+        oldest is suspended, or for a suspended later one, both stay listed and the job holds the site), or
+        that it hasn't matched to a Press site yet. `resumePending`: the subscription is paid (or the customer reactivated) but Press refused to
         switch its site back on then; the renewal job tries again every hour until it is back. Only such a refused resume is listed or retried:
         a site an admin suspended never is, even after the customer's status changes, and an admin's Suspend of
         the customer stops the retry. `unscheduled`: live subscriptions with no period end, due date or trial
@@ -6314,7 +6318,7 @@ components:
         pressCheck: { type: string, enum: [confirmed, not_checked, unreachable, skipped] }
         warnings:
           type: array
-          items: { type: string, enum: [press_unreachable, invite_not_sent, billing_details_not_saved, plan_not_payable_online, not_on_platform_list] }
+          items: { type: string, enum: [press_unreachable, invite_not_sent, billing_details_not_saved, plan_not_payable_online, not_on_platform_list, duplicate_press_site] }
 
     AdminTenantDetail:
       allOf:
