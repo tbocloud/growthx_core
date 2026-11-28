@@ -1,8 +1,10 @@
 # Turning on online payment (PayU) in production
 
 Audit of 22 Nov 2026. **Online payment is OFF in production today**, so a customer's "Pay now" (including the
-ERPNext Direct flow) answers `503 payment_unavailable` and the website shows the bank-transfer fallback. This is
-the checklist to turn it on. Each step is marked **[DevOps]**, **[Business]** or **[Core dev]**.
+ERPNext Direct flow) answers `503 payment_unavailable` and the website says "Online payment isn't open yet"
+(website PR #97). **Bank transfer is paused** (Arun, 28 Nov 2026): customers pay online only, so neither the
+website nor Core's renewal emails offer bank transfer or bank details any more. This is the checklist to turn
+online payment on. Each step is marked **[DevOps]**, **[Business]** or **[Core dev]**.
 
 Production now: Core `growthx-core.tbogrowthx.com` on Press release group `bench-0016` with only
 `frappe`, `erpnext`, `growthx_core`; web `tbogrowthx.com` with `ONLINE_PAYMENTS` unset (= `off`).
@@ -18,7 +20,8 @@ Production now: Core `growthx-core.tbogrowthx.com` on Press release group `bench
 | GST set-up: seller GSTIN, tax templates, invoice series, SAC on each plan's Item | `setup/gst.py` | Not done (needs India Compliance first) |
 | Web `ONLINE_PAYMENTS=on` | `growthx-web` `src/env.ts`, `billing/page.tsx`, `/api/gx` proxy | Off |
 
-Each missing item alone keeps payment off, so a half-done set-up fails safe (customers see bank transfer).
+Each missing item alone keeps payment off, so a half-done set-up fails safe (customers see "Online payment
+isn't open yet").
 
 Known trap once India Compliance is installed: `gst.item_tax_template()` reads `Item Tax Template.gst_rate`,
 which only exists with India Compliance (on prod today it fails with `1054 Unknown column 'gst_rate'`). Run the
@@ -101,9 +104,10 @@ there can ever suspend a customer's site.
     `/etc/growthx-web/app.env` and `systemctl restart growthx-web` (run-time flag, no rebuild). Turn it on only
     after steps 5 to 14 are done: with the flag on but Core not ready, customers get "online payment isn't
     available right now" (`503 payment_unavailable`), not a broken page. The CSP `form-action` already allows
-    `secure.payu.in` and `test.payu.in`. While the flag is `off`, `/customer/billing` shows the bank-transfer
-    panel, whose account details are `null` in `src/lib/program.ts` `bankTransfer` until **[Business]** supplies
-    them (customers are asked to email `support@tbogrowthx.com`).
+    `secure.payu.in` and `test.payu.in`. While the flag is `off`, `/customer/billing` says "Online payment isn't
+    open yet" and gives `support@tbogrowthx.com` for questions (website PR #97); Core's renewal emails say the
+    same while GX Billing Settings `online_payments` is off. Bank transfer is paused (Arun, 28 Nov 2026), so
+    no bank details are shown.
 
 ### G. Verify with a real ₹1 payment
 
@@ -121,10 +125,10 @@ there can ever suspend a customer's site.
 
 ### Rollback
 
-- Fastest: web `ONLINE_PAYMENTS=off` + restart (customers see bank transfer again, checkout calls are refused by
-  the proxy). Then remove `growthx_payu_gateway_account` from site_config (Core answers `503`).
+- Fastest: web `ONLINE_PAYMENTS=off` + restart (customers see "Online payment isn't open yet" again, checkout
+  calls are refused by the proxy). Then remove `growthx_payu_gateway_account` from site_config (Core answers `503`).
 - Unpaid open checkouts stay `pending` and are cancelled the next time that customer starts a checkout or an
-  admin records a payment; an admin can also `admin.record_payment` for anyone who paid by bank transfer.
+  admin records a payment; an admin can also `admin.record_payment` for a payment that reached us another way.
 - A payment already received stays valid: the Payment Entry hook activates the plan whenever it is submitted.
 - Do not uninstall `india_compliance`/`frappe_payu` once invoices exist (they own fields on those documents).
 
@@ -132,5 +136,5 @@ there can ever suspend a customer's site.
 
 - Which legal entity and GSTIN go on the invoice (the code has TBO Team Back Office International LLP)?
 - Final prices for the direct plans, and whether GST is included.
-- PayU: live key/salt, domain approval and the settlement account, plus the bank details to show while online
-  payment is off.
+- PayU: live key/salt, domain approval and the settlement account. (No bank details are shown while online
+  payment is off: bank transfer is paused, 28 Nov 2026.)
