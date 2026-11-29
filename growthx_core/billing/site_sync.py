@@ -87,6 +87,8 @@ def get_site_states() -> dict:
 				"suspended_by_billing": 1 if suspended and row.suspended_by == "billing" else 0,
 			}
 		)
+	sites += _running_beside(sites)
+	sites.sort(key=lambda row: row["site"].lower())
 	return {
 		# A dry run changes nothing anywhere, so the job doesn't either (Ruling 18).
 		"enabled": bool(
@@ -95,6 +97,55 @@ def get_site_states() -> dict:
 		"max_suspensions_per_run": get_int(settings, "sync_max_suspensions_per_run"),
 		"sites": sites,
 	}
+
+
+def _running_beside(sites: list) -> list:
+	"""Active rows for a site listed only as Suspended while another imported tenant that isn't suspended or
+	archived is that Press site too (its own platform_site, or its address on the stored platform list). The
+	job reads this list first and sends the platform list (so match_all, which relists that tenant) last: a
+	suspension since the last match_all would otherwise switch off a site someone else pays for in this very
+	run. With both rows the job holds the site. Read-only: match_all makes it lasting at the end of the run."""
+	states = {}
+	for row in sites:
+		states.setdefault(row["site"].lower(), set()).add(row["desired_state"])
+	names = {row["site"].lower(): row["site"] for row in sites}
+	only_suspended = {site for site, seen in states.items() if seen == {"Suspended"}}
+	if not only_suspended:
+		return []
+	listed = _platform_list()
+	index = _index(listed) if listed is not None else None
+	tenant, sub = frappe.qb.DocType("GX Tenant"), frappe.qb.DocType("GX Subscription")
+	running = (
+		frappe.qb.from_(tenant)
+		.left_join(sub)
+		.on(sub.name == tenant.subscription)
+		.select(
+			tenant.site_url,
+			tenant.platform_site,
+			sub.name.as_("subscription"),
+			sub.status.as_("billing_status"),
+		)
+		.where(tenant.origin == "imported")
+		.where(tenant.status.notin(["archived", "suspended"]))
+		.orderby(tenant.creation)
+		.run(as_dict=True)
+	)
+	rows = []
+	for row in running:
+		on = {(row.platform_site or "").strip().lower().rstrip(".")}
+		if index is not None:
+			on.add((_lookup(index, host_of(row.site_url)) or "").lower())
+		for site in sorted(on & only_suspended):
+			rows.append(
+				{
+					"site": names[site],
+					"desired_state": "Active",
+					"billing_status": row.billing_status or "",
+					"overdue_invoice": row.subscription or "",
+					"suspended_by_billing": 0,
+				}
+			)
+	return rows
 
 
 @frappe.whitelist(methods=["POST"])

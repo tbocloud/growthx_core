@@ -5281,8 +5281,8 @@ components:
       enum: [month, year, one_time]
       description: |
         `one_time`: paid once, never expires (the launch "Lifetime" plan). Its subscription has `currentPeriodEnd:
-        null`, never renews and counts 0 towards MRR. It's paid by bank transfer (recorded with
-        `admin.record_payment`) or online (`billing.create_checkout`, PayU).
+        null`, never renews and counts 0 towards MRR. It's recorded by an admin with `admin.record_payment`, or
+        paid online (`billing.create_checkout`, PayU).
 
     ClientKind:
       type: string

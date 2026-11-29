@@ -327,6 +327,89 @@ class TestSiteSync(RenewalsCase):
 		self.assertEqual(self._desired(host), ["Suspended"])
 		self.assertEqual(frappe.db.count("Error Log", {"method": site_sync.DUPLICATE_LOG_TITLE}), logs)
 
+	# The Press-side job reads get_site_states first, acts, reports, and sends the platform list (match_all)
+	# last: these call get_site_states without a match_all after the change, as the job sees it.
+
+	def _rows(self, host):
+		return [r for r in site_sync.get_site_states()["sites"] if r["site"].lower() == host]
+
+	def _owner_and_unlisted_duplicate(self):
+		older, newer, host = self._same_press_site()
+		self._report_same_site(host)  # the last match_all: older owns the site, newer is Duplicate
+		newer.reload()
+		self.assertEqual((newer.platform_site, newer.sync_status), (None, "Duplicate"))
+		return older, newer, host
+
+	def test_an_owner_suspended_since_the_last_match_lists_a_live_duplicate_too(self):
+		older, newer, host = self._owner_and_unlisted_duplicate()
+		frappe.db.set_value("GX Tenant", older.name, "status", "suspended")  # the renewal job, mid-hour
+		rows = self._rows(host)
+		self.assertEqual(sorted(r["desired_state"] for r in rows), ["Active", "Suspended"])
+		sub = frappe.db.get_value("GX Subscription", newer.subscription, ["name", "status"], as_dict=True)
+		self.assertIn(
+			{
+				"site": host,
+				"desired_state": "Active",
+				"billing_status": sub.status,
+				"overdue_invoice": sub.name,
+				"suspended_by_billing": 0,
+			},
+			rows,
+		)
+		# read-only: the listing writes nothing
+		newer.reload()
+		self.assertEqual((newer.platform_site, newer.sync_status), (None, "Duplicate"))
+
+	def test_an_owner_suspended_with_no_other_live_tenant_is_listed_once(self):
+		older, newer, host = self._owner_and_unlisted_duplicate()
+		_, paused = self._direct()
+		frappe.db.set_value(
+			"GX Tenant", paused.name, {"status": "suspended", "site_url": f"https://{host.upper()}"}
+		)
+		frappe.db.set_value("GX Tenant", newer.name, "status", "archived")
+		frappe.db.set_value("GX Tenant", older.name, "status", "suspended")
+		self.assertEqual([r["desired_state"] for r in self._rows(host)], ["Suspended"])
+
+	def test_an_owner_running_with_an_unlisted_duplicate_is_listed_once(self):
+		older, newer, host = self._owner_and_unlisted_duplicate()
+		self.assertEqual([r["desired_state"] for r in self._rows(host)], ["Active"])
+
+	def test_the_jobs_order_never_lists_only_suspended_while_another_tenant_runs(self):
+		older, newer, host = self._same_press_site()
+
+		def run():
+			rows = self._rows(host)
+			states = sorted(r["desired_state"] for r in rows)
+			if frappe.db.get_value("GX Tenant", newer.name, "status") not in ("suspended", "archived"):
+				self.assertIn("Active", states)  # else the job would suspend the site newer pays for
+			held = len(set(states)) > 1
+			site_sync.report_site_states(
+				json.dumps([{"site": host, "platform_status": "Active", "action": "held" if held else ""}])
+			)
+			self._report_same_site(host)  # the platform list, last
+			return states
+
+		seen = [run(), run()]
+		frappe.db.set_value("GX Tenant", older.name, "status", "suspended")  # unpaid
+		seen += [run(), run()]
+		frappe.db.set_value("GX Tenant", older.name, "status", "ready")  # paid
+		seen += [run(), run()]
+		frappe.db.set_value("GX Tenant", older.name, "status", "suspended")  # unpaid again
+		seen += [run(), run()]
+		self.assertEqual(
+			seen,
+			[
+				["Active", "Active"],  # both had the site before match_all knew better
+				["Active"],
+				["Active", "Suspended"],  # held from the first run
+				["Active", "Suspended"],
+				["Active", "Active"],
+				["Active"],
+				["Active", "Suspended"],
+				["Active", "Suspended"],
+			],
+		)
+
 	def test_the_duplicate_message_names_whose_tenant_it_is(self):
 		older, newer, host = self._same_press_site(same_account=True)
 		self._report_same_site(host)
