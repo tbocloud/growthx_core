@@ -445,6 +445,11 @@ class TestTboindiaCustomers(IntegrationTestCase):
 		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Acme"}]))
 		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Billing Co"}]), name="Billing Co")
 
+	def test_email_match_with_gstin_is_used_when_core_has_none(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "email_id": "a@x.com", "gstin": "G2"}])
+		self.assertEqual(self.resolve(fake), ("C1", False))
+		self.assertEqual(fake.written(), [])
+
 	def test_create_with_and_without_billing_details(self):
 		fake = FakeTboindia()
 		name, created = self.resolve(fake, gstin="32AAVFT5109L1ZQ", complete=True, name="Acme Pvt")

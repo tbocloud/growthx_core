@@ -67,7 +67,7 @@ def _by_email(client, email, gstin):
 	if name is None:
 		return None
 	theirs = known[name] if name in known else _gstin_of(client, name)
-	if theirs and theirs.strip().upper() != (gstin or "").strip().upper():
+	if gstin and theirs and theirs.strip().upper() != gstin.strip().upper():
 		raise TboindiaError("ambiguous_customer", "email matches a customer with a different GSTIN")
 	return name
 
