@@ -1,6 +1,7 @@
 """A small REST client for tboindia's standard Frappe API (token auth, one session per client)."""
 
 import json
+import re
 from urllib.parse import quote
 
 import frappe
@@ -10,6 +11,19 @@ CONFIG_KEY = "growthx_tboindia_sync"
 TIMEOUT = (10, 30)
 MAX_MESSAGE = 300
 CLOSE_METHOD = "erpnext.selling.doctype.sales_order.sales_order.update_status"
+# http only to this machine (a local tboindia-like test site): exactly localhost or 127.0.0.1 and a port,
+# nothing else (no user info, backslash or path), as write-tboindia-config.py allows.
+LOCAL_HTTP = re.compile(r"http://(?:localhost|127\.0\.0\.1)(?::(\d{1,5}))?/?")
+
+
+def allowed_url(url) -> bool:
+	"""An https URL, or http to localhost or 127.0.0.1 (any port)."""
+	if not isinstance(url, str):
+		return False
+	if url.startswith("https://"):
+		return True
+	local = LOCAL_HTTP.fullmatch(url)
+	return bool(local) and 0 < int(local.group(1) or 80) <= 65535
 
 
 class TboindiaError(Exception):
@@ -65,8 +79,10 @@ class Client:
 	def from_config(cls):
 		conf = frappe.conf.get(CONFIG_KEY) or {}
 		url = conf.get("url") or ""
-		if not (url.startswith("https://") and conf.get("api_key") and conf.get("api_secret")):
-			raise TboindiaError("not_configured", "tboindia sync needs an https URL, key and secret")
+		if not (allowed_url(url) and conf.get("api_key") and conf.get("api_secret")):
+			raise TboindiaError(
+				"not_configured", "tboindia sync needs an https URL (http only to localhost), key and secret"
+			)
 		return cls(url, conf["api_key"], conf["api_secret"])
 
 	def _request(self, method, path, **kwargs):

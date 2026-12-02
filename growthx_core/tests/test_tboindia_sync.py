@@ -221,6 +221,46 @@ class TestTboindiaClient(IntegrationTestCase):
 				client_module.Client.from_config()
 		self.assertEqual(cm.exception.kind, "not_configured")
 
+	def _from_config(self, url):
+		conf = frappe._dict(growthx_tboindia_sync={"url": url, "api_key": "k", "api_secret": "s"})
+		with patch.object(frappe, "conf", conf):
+			return client_module.Client.from_config()
+
+	def test_http_only_to_this_machine(self):
+		"""A local tboindia-like test site (bench serve) is http: localhost or 127.0.0.1, any port. Every
+		other http URL is refused, whatever it hides in user info, a backslash or the host name."""
+		for url in ("http://localhost:8010", "http://127.0.0.1:8010/", "http://localhost"):
+			with self.subTest(url=url):
+				self.assertEqual(self._from_config(url).url, url.rstrip("/"))
+		self.assertEqual(self._from_config("https://erp.example.com/").url, "https://erp.example.com")
+		for url in (
+			"http://erp.example.com",
+			"http://localhost.example.com:8010",
+			"http://127.0.0.1.nip.io",
+			"http://localhost@erp.example.com",
+			"http://erp.example.com@localhost:8010",
+			"http://user:pass@localhost:8010",
+			"http://erp.example.com\\@localhost:8010",
+			"http://localhost:8010\\@erp.example.com",
+			"http://localhost\\.erp.example.com",
+			"http://localhost:8010/erp.example.com",
+			"http://localhost:99999",
+			"http://localhost:0",
+			"http://localhost.:8010",
+			"http://LOCALHOST:8010",
+			"http://0.0.0.0:8010",
+			"http://[::1]:8010",
+			"http://localhost:8010\n",
+			" http://localhost:8010",
+			"ftp://localhost:8010",
+			"localhost:8010",
+			["http://localhost:8010"],
+		):
+			with self.subTest(url=url):
+				with self.assertRaises(client_module.TboindiaError) as cm:
+					self._from_config(url)
+				self.assertEqual(cm.exception.kind, "not_configured")
+
 	def test_find_builds_resource_query(self):
 		with patch(
 			"requests.Session.request", return_value=FakeResponse(200, {"data": [{"name": "C1"}]})
