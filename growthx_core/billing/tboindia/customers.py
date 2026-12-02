@@ -1,17 +1,19 @@
 """Find or create the tboindia Customer for a GrowthX account (spec section 6, step 2).
 
-A matched customer is never written to. Anything uncertain stops with `ambiguous_customer`."""
+A matched customer is never written to. Anything uncertain stops with `ambiguous_customer`. A customer we created (marked in
+`customer_details`) that lost its Address or Contact to a partial failure gets them added, nothing else."""
 
 from growthx_core.billing import billing_details
 from growthx_core.billing.tboindia.client import TboindiaError
 
 REGISTERED = "Registered Regular"
 UNREGISTERED = "Unregistered"
+LIMIT = 50
 
 
 def _customers_by_gstin(client, gstin):
-	rows = client.find("Customer", [["gstin", "=", gstin]], ["name", "gstin"])
-	return {r["name"]: r.get("gstin") for r in rows}
+	rows = client.find("Customer", [["gstin", "=", gstin]], ["name"], limit=LIMIT)
+	return {r["name"] for r in rows}
 
 
 def _customers_by_address_gstin(client, gstin):
@@ -19,13 +21,14 @@ def _customers_by_address_gstin(client, gstin):
 		"Address",
 		[["Address", "gstin", "=", gstin], ["Dynamic Link", "link_doctype", "=", "Customer"]],
 		["name", "`tabDynamic Link`.link_name as customer"],
+		limit=LIMIT,
 	)
 	return {r["customer"] for r in rows if r.get("customer")}
 
 
 def _customers_by_field(client, field, email):
-	rows = client.find("Customer", [[field, "=", email]], ["name", "gstin"])
-	return {r["name"]: r.get("gstin") for r in rows}
+	rows = client.find("Customer", [[field, "=", email]], ["name"], limit=LIMIT)
+	return {r["name"] for r in rows}
 
 
 def _customers_by_contact_email(client, email):
@@ -33,18 +36,33 @@ def _customers_by_contact_email(client, email):
 		"Contact",
 		[["Contact", "email_id", "=", email], ["Dynamic Link", "link_doctype", "=", "Customer"]],
 		["name", "`tabDynamic Link`.link_name as customer"],
+		limit=LIMIT,
 	)
 	return {r["customer"] for r in rows if r.get("customer")}
 
 
 def _customers_by_name(client, customer_name):
-	rows = client.find("Customer", [["customer_name", "=", customer_name]], ["name"])
+	rows = client.find("Customer", [["customer_name", "=", customer_name]], ["name"], limit=LIMIT)
 	return {r["name"] for r in rows}
 
 
-def _gstin_of(client, name):
-	rows = client.find("Customer", [["name", "=", name]], ["name", "gstin"], limit=1)
-	return rows[0].get("gstin") if rows else None
+def _customer_info(client, name):
+	rows = client.find("Customer", [["name", "=", name]], ["name", "gstin", "customer_details"], limit=1)
+	return rows[0] if rows else {}
+
+
+def _linked(client, doctype, customer):
+	rows = client.find(
+		doctype,
+		[["Dynamic Link", "link_doctype", "=", "Customer"], ["Dynamic Link", "link_name", "=", customer]],
+		["name"],
+		limit=1,
+	)
+	return bool(rows)
+
+
+def _marker(account):
+	return f"Created by GrowthX Core for account {account.name}"
 
 
 def _one(names, what):
@@ -54,26 +72,75 @@ def _one(names, what):
 
 
 def _by_gstin(client, gstin):
-	names = set(_customers_by_gstin(client, gstin)) | _customers_by_address_gstin(client, gstin)
-	return _one(names, "GSTIN")
+	return _one(_customers_by_gstin(client, gstin) | _customers_by_address_gstin(client, gstin), "GSTIN")
 
 
 def _by_email(client, email, gstin):
-	known = {}
+	names = _customers_by_contact_email(client, email)
 	for field in ("email_id", "custom_customer_email"):
-		known.update(_customers_by_field(client, field, email))
-	names = set(known) | _customers_by_contact_email(client, email)
+		names |= _customers_by_field(client, field, email)
 	name = _one(names, "email")
 	if name is None:
 		return None
-	theirs = known[name] if name in known else _gstin_of(client, name)
-	if gstin and theirs and theirs.strip().upper() != gstin.strip().upper():
+	theirs = (_customer_info(client, name).get("gstin") or "").strip().upper()
+	if gstin and theirs and theirs != gstin:
 		raise TboindiaError("ambiguous_customer", "email matches a customer with a different GSTIN")
 	return name
 
 
-def _create(client, label, email, details):
-	gstin = details.get("gstin")
+def _by_name(client, account, label, marker):
+	names = set()
+	for candidate in {label, account.account_name}:
+		names |= _customers_by_name(client, candidate)
+	if not names:
+		return None
+	name = _one(names, "name")
+	if _customer_info(client, name).get("customer_details") != marker:
+		raise TboindiaError("ambiguous_customer", f"a customer is already named {label!r}")
+	return name
+
+
+def _address_doc(customer, details, category, gstin):
+	a = details["address"]
+	address = {
+		"doctype": "Address",
+		"address_type": "Billing",
+		"is_primary_address": 1,
+		"address_line1": a["addressLine1"],
+		"address_line2": a.get("addressLine2"),
+		"city": a["city"],
+		"state": a["state"],
+		"pincode": a["pincode"],
+		"country": "India",
+		"gst_category": category,
+		"links": [{"link_doctype": "Customer", "link_name": customer}],
+	}
+	if gstin:
+		address["gstin"] = gstin
+	return address
+
+
+def _contact_doc(customer, label, email):
+	return {
+		"doctype": "Contact",
+		"first_name": label,
+		"email_ids": [{"email_id": email, "is_primary": 1}],
+		"links": [{"link_doctype": "Customer", "link_name": customer}],
+	}
+
+
+def _complete(client, name, label, email, details, gstin, dry_run):
+	"""Add the Address and Contact a partial create left out. Never touches the Customer."""
+	if dry_run:
+		return
+	category = REGISTERED if gstin else UNREGISTERED
+	if details.get("complete") and not _linked(client, "Address", name):
+		client.insert(_address_doc(name, details, category, gstin))
+	if email and not _linked(client, "Contact", name):
+		client.insert(_contact_doc(name, label, email))
+
+
+def _create(client, account, label, email, details, gstin):
 	category = REGISTERED if gstin else UNREGISTERED
 	customer = {
 		"doctype": "Customer",
@@ -82,38 +149,14 @@ def _create(client, label, email, details):
 		"customer_group": "Commercial",
 		"territory": "India",
 		"gst_category": category,
+		"customer_details": _marker(account),
 	}
 	if gstin:
 		customer["gstin"] = gstin
-	name = client.insert(customer)["name"]
-	link = [{"link_doctype": "Customer", "link_name": name}]
-	if details.get("complete"):
-		a = details["address"]
-		address = {
-			"doctype": "Address",
-			"address_type": "Billing",
-			"is_primary_address": 1,
-			"address_line1": a["addressLine1"],
-			"address_line2": a.get("addressLine2"),
-			"city": a["city"],
-			"state": a["state"],
-			"pincode": a["pincode"],
-			"country": "India",
-			"gst_category": category,
-			"links": link,
-		}
-		if gstin:
-			address["gstin"] = gstin
-		client.insert(address)
 	if email:
-		client.insert(
-			{
-				"doctype": "Contact",
-				"first_name": label,
-				"email_ids": [{"email_id": email, "is_primary": 1}],
-				"links": link,
-			}
-		)
+		customer["custom_customer_email"] = email
+	name = client.insert(customer)["name"]
+	_complete(client, name, label, email, details, gstin, False)
 	return name
 
 
@@ -121,17 +164,19 @@ def resolve_customer(client, account, dry_run):
 	"""(tboindia Customer name, created?). In a dry run, (None, True) where it would create."""
 	details = billing_details.get(account)
 	label = details.get("billingName") or account.account_name
-	gstin = details.get("gstin")
-	email = account.contact_email
+	gstin = (details.get("gstin") or "").strip().upper() or None
+	email = (account.contact_email or "").strip().lower() or None
+	marker = _marker(account)
 
 	name = _by_gstin(client, gstin) if gstin else None
 	if name is None and email:
 		name = _by_email(client, email, gstin)
+	if name is None:
+		name = _by_name(client, account, label, marker)
 	if name:
+		if _customer_info(client, name).get("customer_details") == marker:
+			_complete(client, name, label, email, details, gstin, dry_run)
 		return name, False
-	for candidate in {label, account.account_name}:
-		if _customers_by_name(client, candidate):
-			raise TboindiaError("ambiguous_customer", f"a customer is already named {candidate!r}")
 	if dry_run:
 		return None, True
-	return _create(client, label, email, details), True
+	return _create(client, account, label, email, details, gstin), True

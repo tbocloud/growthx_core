@@ -325,6 +325,7 @@ class FakeTboindia:
 		}
 		self.inserted = []
 		self.calls = []
+		self.fail_on = {}  # doctype -> "before" (insert refused) or "after" (stored, response lost)
 
 	def find(self, doctype, filters, fields, limit=5):
 		self.calls.append(("find", doctype))
@@ -352,9 +353,18 @@ class FakeTboindia:
 
 	def insert(self, doc):
 		self.calls.append(("insert", doc["doctype"]))
+		mode = self.fail_on.get(doc["doctype"])
+		if mode == "before":
+			raise client_module.TboindiaError("refused", "HTTP 417: boom")
 		self.inserted.append(doc)
-		name = f"CUST-{len(self.inserted)}" if doc["doctype"] == "Customer" else f"X-{len(self.inserted)}"
-		return {**doc, "name": name}
+		records = self.records[doc["doctype"]]
+		rec = dict(doc, name=f"{doc['doctype'][:4].upper()}-{len(records) + 1}")
+		if doc["doctype"] == "Contact":
+			rec["email_id"] = doc["email_ids"][0]["email_id"]
+		records.append(rec)
+		if mode == "after":
+			raise client_module.TboindiaError("unreachable", "ReadTimeout")
+		return dict(rec)
 
 	def get(self, *a):
 		raise AssertionError("customers must use find, not get")
@@ -369,7 +379,7 @@ class TestTboindiaCustomers(IntegrationTestCase):
 
 		from growthx_core.billing.tboindia import customers
 
-		account = SimpleNamespace(account_name="Acme", contact_email=email, customer=None)
+		account = SimpleNamespace(name="ACC-1", account_name="Acme", contact_email=email, customer=None)
 		details = {
 			"complete": complete,
 			"billingName": name,
@@ -455,6 +465,7 @@ class TestTboindiaCustomers(IntegrationTestCase):
 		name, created = self.resolve(fake, gstin="32AAVFT5109L1ZQ", complete=True, name="Acme Pvt")
 		self.assertEqual((name, created), ("CUST-1", True))
 		link = [{"link_doctype": "Customer", "link_name": "CUST-1"}]
+		marker = "Created by GrowthX Core for account ACC-1"
 		self.assertEqual(
 			fake.inserted,
 			[
@@ -466,6 +477,8 @@ class TestTboindiaCustomers(IntegrationTestCase):
 					"territory": "India",
 					"gst_category": "Registered Regular",
 					"gstin": "32AAVFT5109L1ZQ",
+					"customer_details": marker,
+					"custom_customer_email": "a@x.com",
 				},
 				{
 					"doctype": "Address",
@@ -497,6 +510,10 @@ class TestTboindiaCustomers(IntegrationTestCase):
 			(c["customer_name"], c["customer_type"], c["gst_category"], "gstin" in c),
 			("Acme", "Individual", "Unregistered", False),
 		)
+		fake = FakeTboindia()
+		self.resolve(fake, email=None)
+		self.assertEqual([d["doctype"] for d in fake.inserted], ["Customer"])
+		self.assertNotIn("custom_customer_email", fake.inserted[0])
 
 	def test_matched_customer_never_written(self):
 		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}])
@@ -509,3 +526,50 @@ class TestTboindiaCustomers(IntegrationTestCase):
 		self.assertEqual(fake.written(), [])
 		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}])
 		self.assertEqual(self.resolve(fake, gstin="G1", dry_run=True), ("C1", False))
+
+	def test_email_match_without_gstin_is_used_when_core_gstin_missed(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "email_id": "a@x.com"}])
+		self.assertEqual(self.resolve(fake, gstin="G9"), ("C1", False))
+		self.assertEqual(fake.written(), [])
+
+	def test_inputs_are_normalised(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "32AAVFT5109L1ZQ"}])
+		self.assertEqual(self.resolve(fake, gstin=" 32aavft5109l1zq "), ("C1", False))
+		fake = FakeTboindia(customers=[{"name": "C1", "email_id": "a@x.com"}])
+		self.assertEqual(self.resolve(fake, email=" A@X.com "), ("C1", False))
+		fake = FakeTboindia()
+		self.resolve(fake, gstin=" 32aavft5109l1zq ", email="A@X.com ")
+		self.assertEqual(fake.inserted[0]["gstin"], "32AAVFT5109L1ZQ")
+		self.assertEqual(fake.inserted[0]["custom_customer_email"], "a@x.com")
+
+	def test_a_failed_address_is_completed_on_retry_without_a_second_customer(self):
+		for gstin, email in (("32AAVFT5109L1ZQ", "a@x.com"), (None, "a@x.com"), (None, None)):
+			fake = FakeTboindia()
+			fake.fail_on = {"Address": "before"}
+			with self.assertRaises(client_module.TboindiaError):
+				self.resolve(fake, gstin=gstin, email=email, complete=True)
+			fake.fail_on = {}
+			self.assertEqual(self.resolve(fake, gstin=gstin, email=email, complete=True), ("CUST-1", False))
+			self.assertEqual(len(fake.records["Customer"]), 1)
+			self.assertEqual(len(fake.records["Address"]), 1)
+			self.assertEqual(len(fake.records["Contact"]), 1 if email else 0)
+			self.assertEqual(self.resolve(fake, gstin=gstin, email=email, complete=True), ("CUST-1", False))
+			self.assertEqual(len(fake.records["Address"]), 1)
+
+	def test_a_lost_customer_response_is_found_on_retry(self):
+		fake = FakeTboindia()
+		fake.fail_on = {"Customer": "after"}
+		with self.assertRaises(client_module.TboindiaError):
+			self.resolve(fake, email=None)
+		fake.fail_on = {}
+		self.assertEqual(self.resolve(fake, email=None, complete=True), ("CUST-1", False))
+		self.assertEqual(len(fake.records["Customer"]), 1)
+		self.assertEqual(len(fake.records["Address"]), 1)
+
+	def test_a_customer_without_our_marker_is_never_completed(self):
+		fake = FakeTboindia(
+			customers=[{"name": "C1", "gstin": "G1", "customer_details": "Created for account ACC-2"}]
+		)
+		self.assertEqual(self.resolve(fake, gstin="G1", complete=True), ("C1", False))
+		self.assertEqual(fake.written(), [])
+		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Acme", "customer_details": "x"}]))
