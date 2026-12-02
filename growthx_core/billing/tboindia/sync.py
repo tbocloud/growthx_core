@@ -127,20 +127,24 @@ def process(row_name: str) -> None:
 		return
 	dry_run = current == "dry_run"
 	progress = {}
+	sent = False  # once _send returns, the row already says what happened (done, dry_run)
 	try:
 		with Client.from_config() as client:
 			_send(client, row, dry_run, progress)
+			sent = True
 	except NOT_RECORDED:
 		raise
 	except BaseTimeoutException as e:
 		try:
-			_failed(row, e, progress, dry_run)
+			if not sent:
+				_failed(row, e, progress, dry_run)
 			frappe.db.commit()
 		except Exception:
 			pass  # the connection may have been mid-query: the row is left as it was
 		raise
 	except Exception as e:
-		_failed(row, e, progress, dry_run)
+		if not sent:  # else only closing the HTTP session failed
+			_failed(row, e, progress, dry_run)
 
 
 def _send(client, row, dry_run: bool, progress: dict) -> None:
@@ -234,20 +238,38 @@ def _gst_rate(row, invoice):
 
 
 def _check_totals(order: dict, row, invoice, item_tax: dict) -> None:
-	"""Before an order is submitted: the grand total and GST tboindia computed must be Core's, to the paisa
-	(ERPNext charges another Item Tax Template than the line's when tboindia's item or item group lists
-	one). Expected: Core's invoice when the order has the invoice's GST split (In-state or Out-state), else
-	what ERPNext computes for Core's price at the rate Core charged on the order's tax rows (only the
-	CGST+SGST versus IGST split can differ then). A mismatch is `tax_mismatch`, the order left a draft."""
-	if invoice and orders.TAX_CATEGORIES.get(order.get("taxes_and_charges")) == invoice.tax_category:
+	"""Before an order is submitted (just inserted, or a draft found by its PO number), what tboindia holds
+	must charge Core's GST, to the paisa. ERPNext charges another Item Tax Template than the line's when
+	tboindia's item or item group lists one, and anyone in tboindia can edit a draft.
+
+	The rate is always Core's (its invoice's, else the plan's when paid), never the draft's. The draft must
+	have our In-state or Out-state template, and tax rows that are all "On Net Total" and included in the
+	rate; charged at the rates Core's Item Tax Template gives their accounts (else their own), the rows must
+	add up to Core's rate. Then the totals: Core's invoice's when the draft has the invoice's GST split,
+	else what ERPNext computes for Core's price at those rates (only the CGST+SGST versus IGST split can
+	differ then). Anything else is `tax_mismatch`, and the order is left a draft."""
+	core_rate = _gst_rate(row, invoice)
+	template = order.get("taxes_and_charges")
+	taxes = order.get("taxes") or []
+	rates = [flt(item_tax["rates"].get(t.get("account_head"), t.get("rate"))) for t in taxes]
+	if template not in orders.TAX_CATEGORIES:
+		problem = f"its GST template is {template!r}"
+	elif not taxes or any(
+		t.get("charge_type") != "On Net Total" or not cint(t.get("included_in_print_rate")) for t in taxes
+	):
+		problem = "its tax rows aren't GST included in the rate"
+	elif flt(sum(rates), 3) != flt(core_rate, 3):
+		problem = f"its tax rows charge {sum(rates):g}% GST, Core {flt(core_rate):g}%"
+	else:
+		problem = None
+	if problem:
+		raise TboindiaError("tax_mismatch", f"{order['name']} in tboindia: {problem}. Left as a draft.")
+	if invoice and orders.TAX_CATEGORIES[template] == invoice.tax_category:
 		expected = {
 			"grand_total": flt(invoice.grand_total, 2),
 			"total_taxes_and_charges": flt(invoice.total_taxes_and_charges, 2),
 		}
 	else:
-		rates = [
-			flt(item_tax["rates"].get(t.get("account_head"), t.get("rate"))) for t in order.get("taxes") or []
-		]
 		expected = orders.expected_totals(orders.gross(row, invoice), rates)
 	got = {k: flt(order.get(k), 2) for k in expected}
 	if got != expected:

@@ -724,6 +724,7 @@ class FakeOrders(FakeTboindia):
 
 	def __exit__(self, *exc):
 		self.closed = True
+		self._step("exit")  # e.g. the job's timeout firing just after the work is done
 
 	def _step(self, step):
 		if step in self.fail:
@@ -924,6 +925,46 @@ class TestTboindiaOrders(IntegrationTestCase):
 		self.assertEqual(fake.written(), [])
 		self.assertEqual(row.status, "failed")
 		self.assertTrue(row.last_error.startswith("tax_mismatch: SO-1 "), row.last_error)
+
+	def test_a_draft_edited_in_tboindia_is_not_submitted(self):
+		"""The GST expected is always Core's rate, never what the draft now says: someone clearing the
+		taxes, keeping one row, or changing the template can't get a draft submitted."""
+		made = FakeOrders()
+		made.fail = {"submit": client_module.TboindiaError("unreachable", "ReadTimeout")}
+		self.process(made)
+		good = made.order()
+		sgst = [good["taxes"][0]]
+		drafts = {
+			"taxes cleared": dict(
+				good, taxes=[], net_total=1180, total_taxes_and_charges=0, grand_total=1180
+			),
+			"SGST only": dict(good, taxes=sgst, **erpnext_totals(dict(good, taxes=sgst))),
+			"template changed": dict(good, taxes_and_charges="Output GST Exempt - TBO"),
+			"tax added on top": dict(good, taxes=[dict(t, included_in_print_rate=0) for t in good["taxes"]]),
+		}
+		for what, draft in drafts.items():
+			with self.subTest(what):
+				frappe.db.set_value(sync.DOCTYPE, self.row, {"status": "pending", "last_error": None})
+				fake = FakeOrders(orders=[draft])
+				self.process(fake)
+				row = self.get_row()
+				self.assertEqual(fake.written(), [])
+				self.assertEqual(row.status, "failed")
+				self.assertTrue(row.last_error.startswith("tax_mismatch: SO-1 "), row.last_error)
+
+	def test_a_timeout_after_the_order_is_done_leaves_it_done(self):
+		from rq.timeouts import JobTimeoutException
+
+		fake = FakeOrders()
+		fake.fail = {"exit": JobTimeoutException("Task exceeded maximum timeout value (300 seconds)")}
+		with patch.object(frappe.db, "commit") as commit:
+			with self.assertRaises(JobTimeoutException):
+				self.process(fake)
+		commit.assert_called_once_with()  # what was done is kept
+		row = self.get_row()
+		self.assertEqual(
+			(row.status, row.attempts, row.last_error, row.tboindia_sales_order), ("done", 0, None, "SO-1")
+		)
 
 	def test_order_header_line_and_taxes(self):
 		fake = FakeOrders()
