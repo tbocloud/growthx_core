@@ -1,0 +1,1717 @@
+"""Recording payments in tboindia: the switch, one queue row per payment inside the payment's transaction,
+a failure never stopping the payment and no call to tboindia while a payment is applied; the REST client;
+finding or creating the customer; the Sales Order (totals equal to Core's invoice), sent, submitted and
+closed once, with retries, alerts and dry runs."""
+
+import json
+import unittest
+from datetime import date
+from unittest.mock import patch
+
+import frappe
+from frappe.tests import IntegrationTestCase
+
+from growthx_core import accounts
+from growthx_core.billing import payments
+from growthx_core.billing.tboindia import client as client_module
+from growthx_core.billing.tboindia import customers, orders, sync
+from growthx_core.tests import test_checkout_payu as checkout
+
+PREFIX = "gx-tbo-test"
+PRODUCT = f"{PREFIX}-product"
+PLAN = f"{PREFIX}-plan"
+
+
+def set_mode(value):
+	frappe.db.set_single_value(sync.SETTINGS, "tboindia_sales_orders", value)
+
+
+def make_fixture():
+	"""A product, its ₹1,180 monthly plan (GST included) and a trialing customer account.
+	Returns (plan doc, account name)."""
+	frappe.get_doc(
+		{"doctype": "GX Product", "slug": PRODUCT, "product_name": "Test", "availability": "available"}
+	).insert()
+	plan = frappe.get_doc(
+		{
+			"doctype": "GX Plan",
+			"plan_id": PLAN,
+			"product": PRODUCT,
+			"plan_name": "Test Growth",
+			"billing_interval": "month",
+			"price": 1180,
+			"gst_included": 1,
+			"gst_rate": 18,
+			"is_active": 1,
+		}
+	).insert()
+	user, _ = accounts.create_customer_account(
+		email=f"{PREFIX}-cust@example.com",
+		full_name="Cust Omer",
+		company="Customer tbo",
+		password="Long-Enough-Pass-91",
+	)
+	account = frappe.db.get_value("GX Account", {"user": user})
+	frappe.get_doc(
+		{
+			"doctype": "GX Subscription",
+			"account": account,
+			"plan": PLAN,
+			"product": PRODUCT,
+			"status": "trialing",
+			"price": 1180,
+			"gst_included": 1,
+			"gst_rate": 18,
+		}
+	).insert(ignore_permissions=True)
+	return plan, account
+
+
+class TestTboindiaSync(IntegrationTestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		self.plan, self.account = make_fixture()
+		self.before = set(frappe.get_all(sync.DOCTYPE, pluck="name"))
+		self.enqueue = patch("frappe.enqueue")
+		self.enqueue_mock = self.enqueue.start()
+
+	def tearDown(self):
+		self.enqueue.stop()
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def _pay(self, reference="UTR-1", sales_invoice=None):
+		account = frappe.get_doc("GX Account", self.account)
+		return payments.apply_payment(
+			account, self.plan, reference, date.today(), "manual", amount=1180, sales_invoice=sales_invoice
+		)
+
+	def _rows(self):
+		return [
+			r
+			for r in frappe.get_all(sync.DOCTYPE, {"account": self.account}, ["*"])
+			if r.name not in self.before
+		]
+
+	def test_mode_reads_the_setting_and_anything_else_is_off(self):
+		for value in ("off", "dry_run", "on"):
+			set_mode(value)
+			self.assertEqual(sync.mode(), value)
+		set_mode("")
+		self.assertEqual(sync.mode(), "off")
+
+	def test_off_queues_nothing(self):
+		set_mode("off")
+		self._pay()
+		self.assertEqual(self._rows(), [])
+		self.enqueue_mock.assert_not_called()
+
+	def test_on_queues_one_row_in_the_payment_transaction(self):
+		set_mode("on")
+		sub, _details, _end = self._pay()
+		rows = self._rows()
+		self.assertEqual(len(rows), 1)
+		row = rows[0]
+		self.assertEqual(row.status, "pending")
+		self.assertEqual(row.amount, 1180)
+		self.assertEqual((row.gross_amount, row.gst_rate), (1180, 18))
+		self.assertEqual(row.plan, PLAN)
+		self.assertEqual(row.product, PRODUCT)
+		self.assertEqual(row.subscription, sub.name)
+		self.assertEqual(row.reference, "UTR-1")
+		self.assertEqual(row.key, f"GX-PAY-{row.name}")
+		self.enqueue_mock.assert_not_called()  # only once the payment commits
+		frappe.db.after_commit.run()
+		self.enqueue_mock.assert_called_once_with(
+			"growthx_core.billing.tboindia.sync.process", row_name=row.name, queue="short"
+		)
+		# Part of the payment's transaction: undone with it.
+		frappe.db.rollback()
+		self.assertFalse(frappe.db.exists(sync.DOCTYPE, row.name))
+
+	def test_the_invoice_name_is_the_key_and_a_repeat_adds_no_second_row(self):
+		set_mode("dry_run")
+		account = frappe.get_doc("GX Account", self.account)
+		invoice = f"{PREFIX}-SINV-1"
+		sub = frappe.db.get_value("GX Subscription", {"account": self.account})
+		# No real Sales Invoice in this test: skip the link check on it.
+		with patch.object(frappe.model.document.Document, "_validate_links"):
+			first = sync.queue_payment(account, sub, self.plan, "R", date.today(), "manual", 1180, invoice)
+		self.assertEqual(frappe.db.get_value(sync.DOCTYPE, first, "key"), invoice)
+		again = sync.queue_payment(account, sub, self.plan, "R", date.today(), "manual", 1180, invoice)
+		self.assertEqual(again, first)
+
+	def test_queue_failure_never_blocks_the_payment(self):
+		set_mode("on")
+		started = frappe.utils.now_datetime()
+		with patch.object(sync, "mode", side_effect=[RuntimeError("boom")]):
+			self._pay()
+		self.assertEqual(self._rows(), [])
+		self.assertEqual(
+			frappe.db.get_value("GX Subscription", {"account": self.account}, "status"), "active"
+		)
+		self.assertEqual(frappe.db.get_value("GX Account", self.account, "status"), "active")
+		logged = frappe.get_all(
+			"Error Log", {"method": sync.ALERT, "creation": (">=", started)}, pluck="name"
+		)
+		self.assertEqual(len(logged), 1)
+
+	def test_payment_never_calls_tboindia(self):
+		set_mode("on")
+
+		def fail(*args, **kwargs):
+			raise AssertionError("a payment must not call tboindia")
+
+		with patch("requests.Session.request", side_effect=fail):
+			self._pay()
+		self.assertEqual(len(self._rows()), 1)
+
+	def test_a_bad_plan_price_never_blocks_the_payment(self):
+		set_mode("on")
+		started = frappe.utils.now_datetime()
+		account = frappe.get_doc("GX Account", self.account)
+		with patch("growthx_core.partners.commissions.plan_gross_paise", side_effect=ValueError("bad price")):
+			payments.apply_payment(account, self.plan, "UTR-2", date.today(), "manual", sales_invoice=None)
+		self.assertEqual(
+			frappe.db.get_value("GX Subscription", {"account": self.account}, "status"), "active"
+		)
+		self.assertEqual(self._rows(), [])
+		self.assertEqual(
+			len(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)})), 1
+		)
+
+	def test_mode_lets_any_other_read_error_through(self):
+		"""Only the not-migrated case reads as off: with the switch on, another failure to read it must
+		not silently skip queueing."""
+		clash = frappe.QueryDeadlockError("Deadlock found when trying to get lock")
+		with patch.object(frappe.db, "get_single_value", side_effect=clash):
+			with self.assertRaises(frappe.QueryDeadlockError):
+				sync.mode()
+		with patch.object(frappe.db, "get_single_value", side_effect=RuntimeError("boom")):
+			with self.assertRaises(RuntimeError):
+				sync.mode()
+
+	def test_mode_is_off_until_migrated(self):
+		"""Deployed but not migrated yet: the setting doesn't exist. Payments queue nothing and log nothing."""
+		real = frappe.db.get_single_value
+		started = frappe.utils.now_datetime()
+
+		def not_migrated(doctype, fieldname, *args, **kwargs):
+			if fieldname == "tboindia_sales_orders":
+				raise frappe.ValidationError(
+					"Field tboindia_sales_orders does not exist on GX Billing Settings"
+				)
+			return real(doctype, fieldname, *args, **kwargs)
+
+		with patch.object(frappe.db, "get_single_value", side_effect=not_migrated):
+			self.assertEqual(sync.mode(), "off")
+			self._pay()
+		self.assertEqual(self._rows(), [])
+		self.assertEqual(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)}), [])
+
+	def test_an_enqueue_failure_at_commit_never_fails_the_payment(self):
+		set_mode("on")
+		started = frappe.utils.now_datetime()
+		self.enqueue_mock.side_effect = ConnectionError("redis down")
+		self._pay()
+		frappe.db.after_commit.run()  # what the payment's commit does; must not raise
+		rows = self._rows()
+		self.assertEqual([r.status for r in rows], ["pending"])
+		self.assertEqual(
+			len(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)})), 1
+		)
+
+
+class FakeResponse:
+	def __init__(self, status=200, body=None):
+		self.status_code = status
+		self._body = body if body is not None else {}
+
+	def json(self):
+		return self._body
+
+
+class TestTboindiaClient(IntegrationTestCase):
+	def client(self):
+		return client_module.Client("https://erp.example.com/", "KEY123", "SECRET456")
+
+	def test_not_configured(self):
+		with patch.object(frappe, "conf", frappe._dict()):
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				client_module.Client.from_config()
+		self.assertEqual(cm.exception.kind, "not_configured")
+
+	def test_http_url_refused(self):
+		conf = frappe._dict(
+			growthx_tboindia_sync={"url": "http://erp.example.com", "api_key": "k", "api_secret": "s"}
+		)
+		with patch.object(frappe, "conf", conf):
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				client_module.Client.from_config()
+		self.assertEqual(cm.exception.kind, "not_configured")
+
+	def _from_config(self, url):
+		conf = frappe._dict(growthx_tboindia_sync={"url": url, "api_key": "k", "api_secret": "s"})
+		with patch.object(frappe, "conf", conf):
+			return client_module.Client.from_config()
+
+	def test_http_only_to_this_machine(self):
+		"""A local tboindia-like test site (bench serve) is http: localhost or 127.0.0.1, any port. Every
+		other http URL is refused, whatever it hides in user info, a backslash or the host name."""
+		for url in ("http://localhost:8010", "http://127.0.0.1:8010/", "http://localhost"):
+			with self.subTest(url=url):
+				self.assertEqual(self._from_config(url).url, url.rstrip("/"))
+		self.assertEqual(self._from_config("https://erp.example.com/").url, "https://erp.example.com")
+		for url in (
+			"http://erp.example.com",
+			"http://localhost.example.com:8010",
+			"http://127.0.0.1.nip.io",
+			"http://localhost@erp.example.com",
+			"http://erp.example.com@localhost:8010",
+			"http://user:pass@localhost:8010",
+			"http://erp.example.com\\@localhost:8010",
+			"http://localhost:8010\\@erp.example.com",
+			"http://localhost\\.erp.example.com",
+			"http://localhost:8010/erp.example.com",
+			"http://localhost:99999",
+			"http://localhost:0",
+			"http://localhost.:8010",
+			"http://LOCALHOST:8010",
+			"http://0.0.0.0:8010",
+			"http://[::1]:8010",
+			"http://localhost:8010\n",
+			" http://localhost:8010",
+			"ftp://localhost:8010",
+			"localhost:8010",
+			["http://localhost:8010"],
+		):
+			with self.subTest(url=url):
+				with self.assertRaises(client_module.TboindiaError) as cm:
+					self._from_config(url)
+				self.assertEqual(cm.exception.kind, "not_configured")
+
+	def test_find_builds_resource_query(self):
+		with patch(
+			"requests.Session.request", return_value=FakeResponse(200, {"data": [{"name": "C1"}]})
+		) as req:
+			rows = self.client().find("Customer", [["gstin", "=", "32AAA"]], ["name"], limit=3)
+		self.assertEqual(rows, [{"name": "C1"}])
+		args, kwargs = req.call_args
+		self.assertEqual(args, ("GET", "https://erp.example.com/api/resource/Customer"))
+		self.assertEqual(json.loads(kwargs["params"]["filters"]), [["gstin", "=", "32AAA"]])
+		self.assertEqual(json.loads(kwargs["params"]["fields"]), ["name"])
+		self.assertEqual(kwargs["params"]["limit_page_length"], 3)
+		self.assertEqual(kwargs["timeout"], (10, 30))
+
+	def test_5xx_is_unreachable_and_4xx_is_refused_with_message(self):
+		c = self.client()
+		with patch("requests.Session.request", return_value=FakeResponse(502)):
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				c.get("Customer", "C1")
+		self.assertEqual(cm.exception.kind, "unreachable")
+		body = {
+			"exc_type": "ValidationError",
+			"_server_messages": json.dumps([json.dumps({"message": "x" * 500})]),
+		}
+		with patch("requests.Session.request", return_value=FakeResponse(417, body)):
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				c.insert({"doctype": "Customer"})
+		self.assertEqual(cm.exception.kind, "refused")
+		self.assertIn("ValidationError", cm.exception.message)
+		self.assertLessEqual(len(cm.exception.message), 300)
+
+	def test_secret_never_in_error_text(self):
+		import requests
+
+		c = self.client()
+		self.assertEqual(c.session.headers["Authorization"], "token KEY123:SECRET456")
+		cases = [
+			requests.ConnectionError("failed with Authorization: token KEY123:SECRET456"),
+			FakeResponse(403, {"exc_type": "PermissionError", "_server_messages": "[]"}),
+		]
+		for case in cases:
+			effect = {"side_effect": case} if isinstance(case, Exception) else {"return_value": case}
+			with patch("requests.Session.request", **effect):
+				with self.assertRaises(client_module.TboindiaError) as cm:
+					c.get("Customer", "C1")
+			for text in (str(cm.exception), cm.exception.message):
+				self.assertNotIn("KEY123", text)
+				self.assertNotIn("SECRET456", text)
+
+	def test_submit_and_close_use_frappe_methods(self):
+		c = self.client()
+		calls = [
+			FakeResponse(200, {"data": {"name": "SO1", "docstatus": 0}}),
+			FakeResponse(200, {"message": {"docstatus": 1}}),
+		]
+		with patch("requests.Session.request", side_effect=calls) as req:
+			c.submit("Sales Order", "SO1")
+		self.assertTrue(req.call_args.args[1].endswith("/api/method/frappe.client.submit"))
+		self.assertEqual(json.loads(req.call_args.kwargs["data"]["doc"])["name"], "SO1")
+		with patch("requests.Session.request", return_value=FakeResponse(200, {"message": "Closed"})) as req:
+			c.close_sales_order("SO1")
+		self.assertEqual(req.call_args.kwargs["data"], {"status": "Closed", "name": "SO1"})
+
+	def test_redirect_is_refused_and_never_followed(self):
+		with patch("requests.Session.request", return_value=FakeResponse(302)) as req:
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				self.client().get("Customer", "C1")
+		self.assertEqual(cm.exception.kind, "refused")
+		self.assertEqual(cm.exception.message, "HTTP 302: redirected")
+		self.assertIs(req.call_args.kwargs["allow_redirects"], False)
+
+	def test_408_and_429_are_transient(self):
+		for status in (408, 429):
+			with patch("requests.Session.request", return_value=FakeResponse(status)):
+				with self.assertRaises(client_module.TboindiaError) as cm:
+					self.client().get("Customer", "C1")
+			self.assertEqual(cm.exception.kind, "unreachable")
+
+	def test_context_manager_closes_the_session_and_ignores_env(self):
+		with patch("requests.Session.close") as close:
+			with self.client() as c:
+				self.assertFalse(c.session.trust_env)
+			close.assert_called_once()
+
+	def test_names_are_url_encoded_and_insert_sends_json(self):
+		c = self.client()
+		with patch("requests.Session.request", return_value=FakeResponse(200, {"data": {}})) as req:
+			c.get("Customer", "A/B Traders")
+			self.assertEqual(
+				req.call_args.args[1], "https://erp.example.com/api/resource/Customer/A%2FB%20Traders"
+			)
+			c.insert({"doctype": "Sales Order", "po_no": "GX/1"})
+			self.assertTrue(req.call_args.args[1].endswith("/api/resource/Sales%20Order"))
+			self.assertEqual(req.call_args.kwargs["json"], {"doctype": "Sales Order", "po_no": "GX/1"})
+
+
+BILLING_ADDRESS = {
+	"addressLine1": "1 MG Road",
+	"addressLine2": None,
+	"city": "Kochi",
+	"state": "Kerala",
+	"pincode": "682001",
+	"country": "India",
+}
+
+
+class FakeTboindia:
+	"""In-memory stand-in for Client: records per doctype, child-table filters on Dynamic Link."""
+
+	def __init__(self, customers=(), addresses=(), contacts=()):
+		self.records = {
+			"Customer": [dict(c) for c in customers],
+			"Address": [dict(a) for a in addresses],
+			"Contact": [dict(c) for c in contacts],
+		}
+		self.inserted = []
+		self.calls = []
+		self.fail_on = {}  # doctype -> "before" (insert refused) or "after" (stored, response lost)
+
+	def find(self, doctype, filters, fields, limit=5):
+		self.calls.append(("find", doctype))
+		rows = []
+		for rec in self.records.get(doctype, []):
+			if not all(self._matches(rec, f) for f in filters):
+				continue
+			if any("link_name as customer" in f for f in fields):
+				rows += [
+					{"name": rec["name"], "customer": ln["link_name"]}
+					for ln in rec.get("links", [])
+					if ln["link_doctype"] == "Customer"
+				]
+			else:
+				rows.append({f: rec.get(f) for f in fields})
+		return rows[:limit]
+
+	@staticmethod
+	def _matches(rec, flt):
+		child, field, op, value = flt if len(flt) == 4 else (None, *flt)
+		assert op in ("=",) or (op == "in" and isinstance(value, list))
+		if child == "Dynamic Link":
+			return any(ln.get(field) == value for ln in rec.get("links", []))
+		return rec.get(field) in value if op == "in" else rec.get(field) == value
+
+	def insert(self, doc):
+		self.calls.append(("insert", doc["doctype"]))
+		mode = self.fail_on.get(doc["doctype"])
+		if mode == "before":
+			raise client_module.TboindiaError("refused", "HTTP 417: boom")
+		self.inserted.append(doc)
+		records = self.records[doc["doctype"]]
+		rec = dict(doc, name=f"{doc['doctype'][:4].upper()}-{len(records) + 1}")
+		if doc["doctype"] == "Contact":
+			rec["email_id"] = doc["email_ids"][0]["email_id"]
+		records.append(rec)
+		if mode == "after":
+			raise client_module.TboindiaError("unreachable", "ReadTimeout")
+		return dict(rec)
+
+	def get(self, *a):
+		raise AssertionError("customers must use find, not get")
+
+	def written(self):
+		return [c for c in self.calls if c[0] != "find"]
+
+
+class TestTboindiaCustomers(IntegrationTestCase):
+	def resolve(self, fake, gstin=None, complete=False, name=None, email="a@x.com", dry_run=False):
+		from types import SimpleNamespace
+
+		from growthx_core.billing.tboindia import customers
+
+		account = SimpleNamespace(name="ACC-1", account_name="Acme", contact_email=email, customer=None)
+		details = {
+			"complete": complete,
+			"billingName": name,
+			"address": BILLING_ADDRESS if complete else None,
+			"gstin": gstin,
+		}
+		with patch.object(customers.billing_details, "get", return_value=details):
+			return customers.resolve_customer(fake, account, dry_run)
+
+	def kind(self, fake, **kw):
+		with self.assertRaises(client_module.TboindiaError) as cm:
+			self.resolve(fake, **kw)
+		self.assertEqual(cm.exception.kind, "ambiguous_customer")
+		self.assertEqual(fake.inserted, [])
+
+	def test_match_by_customer_gstin(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}, {"name": "C2", "gstin": "G2"}])
+		self.assertEqual(self.resolve(fake, gstin="G1"), ("C1", False))
+
+	def test_match_by_address_gstin(self):
+		fake = FakeTboindia(
+			customers=[{"name": "C1"}],
+			addresses=[
+				{"name": "A1", "gstin": "G1", "links": [{"link_doctype": "Customer", "link_name": "C1"}]}
+			],
+		)
+		self.assertEqual(self.resolve(fake, gstin="G1"), ("C1", False))
+
+	def test_match_by_email_fields_and_contact(self):
+		link = [{"link_doctype": "Customer", "link_name": "C3"}]
+		fake = FakeTboindia(
+			customers=[
+				{"name": "C1", "email_id": "a@x.com"},
+				{"name": "C2", "custom_customer_email": "b@x.com"},
+				{"name": "C3"},
+			],
+			contacts=[{"name": "K1", "email_id": "c@x.com", "links": link}],
+		)
+		self.assertEqual(self.resolve(fake, email="a@x.com"), ("C1", False))
+		self.assertEqual(self.resolve(fake, email="b@x.com"), ("C2", False))
+		self.assertEqual(self.resolve(fake, email="c@x.com"), ("C3", False))
+		# Core has a GSTIN nobody has: falls through to email
+		self.assertEqual(self.resolve(fake, gstin="G9", email="a@x.com"), ("C1", False))
+
+	def test_conflicts_never_create(self):
+		link = lambda n: [{"link_doctype": "Customer", "link_name": n}]  # noqa: E731
+		self.kind(
+			FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}, {"name": "C2", "gstin": "G1"}]), gstin="G1"
+		)
+		self.kind(
+			FakeTboindia(
+				customers=[{"name": "C1", "gstin": "G1"}],
+				addresses=[{"name": "A", "gstin": "G1", "links": link("C2")}],
+			),
+			gstin="G1",
+		)
+		self.kind(FakeTboindia(customers=[{"name": "C1", "email_id": "a@x.com", "gstin": "G2"}]), gstin="G1")
+		self.kind(
+			FakeTboindia(
+				customers=[{"name": "C1", "gstin": "G2"}],
+				contacts=[{"name": "K", "email_id": "a@x.com", "links": link("C1")}],
+			),
+			gstin="G1",
+		)
+		self.kind(
+			FakeTboindia(
+				customers=[
+					{"name": "C1", "email_id": "a@x.com"},
+					{"name": "C2", "custom_customer_email": "a@x.com"},
+				]
+			)
+		)
+		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Acme"}]))
+		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Billing Co"}]), name="Billing Co")
+
+	def test_email_match_with_gstin_is_used_when_core_has_none(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "email_id": "a@x.com", "gstin": "G2"}])
+		self.assertEqual(self.resolve(fake), ("C1", False))
+		self.assertEqual(fake.written(), [])
+
+	def test_create_with_and_without_billing_details(self):
+		fake = FakeTboindia()
+		name, created = self.resolve(fake, gstin="32AAVFT5109L1ZQ", complete=True, name="Acme Pvt")
+		self.assertEqual((name, created), ("CUST-1", True))
+		link = [{"link_doctype": "Customer", "link_name": "CUST-1"}]
+		marker = "Created by GrowthX Core for account ACC-1"
+		self.assertEqual(
+			fake.inserted,
+			[
+				{
+					"doctype": "Customer",
+					"customer_name": "Acme Pvt",
+					"customer_type": "Company",
+					"customer_group": "Commercial",
+					"territory": "India",
+					"gst_category": "Registered Regular",
+					"gstin": "32AAVFT5109L1ZQ",
+					"customer_details": marker,
+					"custom_customer_email": "a@x.com",
+				},
+				{
+					"doctype": "Address",
+					"address_type": "Billing",
+					"is_primary_address": 1,
+					"address_line1": "1 MG Road",
+					"address_line2": None,
+					"city": "Kochi",
+					"state": "Kerala",
+					"pincode": "682001",
+					"country": "India",
+					"gst_category": "Registered Regular",
+					"gstin": "32AAVFT5109L1ZQ",
+					"links": link,
+				},
+				{
+					"doctype": "Contact",
+					"first_name": "Acme Pvt",
+					"email_ids": [{"email_id": "a@x.com", "is_primary": 1}],
+					"links": link,
+				},
+			],
+		)
+		fake = FakeTboindia()
+		self.assertEqual(self.resolve(fake), ("CUST-1", True))
+		self.assertEqual([d["doctype"] for d in fake.inserted], ["Customer", "Contact"])
+		c = fake.inserted[0]
+		self.assertEqual(
+			(c["customer_name"], c["customer_type"], c["gst_category"], "gstin" in c),
+			("Acme", "Individual", "Unregistered", False),
+		)
+		fake = FakeTboindia()
+		self.resolve(fake, email=None)
+		self.assertEqual([d["doctype"] for d in fake.inserted], ["Customer"])
+		self.assertNotIn("custom_customer_email", fake.inserted[0])
+
+	def test_matched_customer_never_written(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}])
+		self.resolve(fake, gstin="G1")
+		self.assertEqual(fake.written(), [])
+
+	def test_dry_run_writes_nothing(self):
+		fake = FakeTboindia()
+		self.assertEqual(self.resolve(fake, dry_run=True), (None, True))
+		self.assertEqual(fake.written(), [])
+		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}])
+		self.assertEqual(self.resolve(fake, gstin="G1", dry_run=True), ("C1", False))
+
+	def test_email_match_without_gstin_is_used_when_core_gstin_missed(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "email_id": "a@x.com"}])
+		self.assertEqual(self.resolve(fake, gstin="G9"), ("C1", False))
+		self.assertEqual(fake.written(), [])
+
+	def test_inputs_are_normalised(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "32AAVFT5109L1ZQ"}])
+		self.assertEqual(self.resolve(fake, gstin=" 32aavft5109l1zq "), ("C1", False))
+		fake = FakeTboindia(customers=[{"name": "C1", "email_id": "a@x.com"}])
+		self.assertEqual(self.resolve(fake, email=" A@X.com "), ("C1", False))
+		fake = FakeTboindia()
+		self.resolve(fake, gstin=" 32aavft5109l1zq ", email="A@X.com ")
+		self.assertEqual(fake.inserted[0]["gstin"], "32AAVFT5109L1ZQ")
+		self.assertEqual(fake.inserted[0]["custom_customer_email"], "a@x.com")
+
+	def test_a_failed_address_is_completed_on_retry_without_a_second_customer(self):
+		for gstin, email in (("32AAVFT5109L1ZQ", "a@x.com"), (None, "a@x.com"), (None, None)):
+			fake = FakeTboindia()
+			fake.fail_on = {"Address": "before"}
+			with self.assertRaises(client_module.TboindiaError):
+				self.resolve(fake, gstin=gstin, email=email, complete=True)
+			fake.fail_on = {}
+			self.assertEqual(self.resolve(fake, gstin=gstin, email=email, complete=True), ("CUST-1", False))
+			self.assertEqual(len(fake.records["Customer"]), 1)
+			self.assertEqual(len(fake.records["Address"]), 1)
+			self.assertEqual(len(fake.records["Contact"]), 1 if email else 0)
+			self.assertEqual(self.resolve(fake, gstin=gstin, email=email, complete=True), ("CUST-1", False))
+			self.assertEqual(len(fake.records["Address"]), 1)
+
+	def test_a_lost_customer_response_is_found_on_retry(self):
+		fake = FakeTboindia()
+		fake.fail_on = {"Customer": "after"}
+		with self.assertRaises(client_module.TboindiaError):
+			self.resolve(fake, email=None)
+		fake.fail_on = {}
+		self.assertEqual(self.resolve(fake, email=None, complete=True), ("CUST-1", False))
+		self.assertEqual(len(fake.records["Customer"]), 1)
+		self.assertEqual(len(fake.records["Address"]), 1)
+
+	def test_a_customer_without_our_marker_is_never_completed(self):
+		fake = FakeTboindia(
+			customers=[{"name": "C1", "gstin": "G1", "customer_details": "Created for account ACC-2"}]
+		)
+		self.assertEqual(self.resolve(fake, gstin="G1", complete=True), ("C1", False))
+		self.assertEqual(fake.written(), [])
+		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Acme", "customer_details": "x"}]))
+
+	def test_our_customer_is_found_by_marker_after_name_and_email_change(self):
+		fake = FakeTboindia()
+		self.resolve(fake, email="old@x.com", name="Old Name")
+		self.assertEqual(self.resolve(fake, email="new@x.com", name="New Name"), ("CUST-1", False))
+		self.assertEqual(len(fake.records["Customer"]), 1)
+
+	def test_two_customers_with_our_marker_are_ambiguous(self):
+		m = "Created by GrowthX Core for account ACC-1"
+		self.kind(
+			FakeTboindia(
+				customers=[{"name": "C1", "customer_details": m}, {"name": "C2", "customer_details": m}]
+			)
+		)
+
+	def test_our_customer_with_another_gstin_is_ambiguous_and_untouched(self):
+		fake = FakeTboindia()
+		self.resolve(fake, gstin="32AAVFT5109L1ZQ", complete=True)
+		n = len(fake.inserted)
+		with self.assertRaises(client_module.TboindiaError) as cm:
+			self.resolve(fake, gstin="29AAAAA0000A1Z5", complete=True, name="Other")
+		self.assertEqual(cm.exception.kind, "ambiguous_customer")
+		self.assertEqual(len(fake.inserted), n)
+
+	def test_same_name_with_another_accounts_marker_is_ambiguous(self):
+		self.kind(
+			FakeTboindia(
+				customers=[
+					{
+						"name": "C1",
+						"customer_name": "Acme",
+						"customer_details": "Created by GrowthX Core for account ACC-2",
+					}
+				]
+			)
+		)
+
+
+# ---------------------------------------------------------------- orders and sync (Task 4)
+
+ITEM_CODE = f"GX-{PRODUCT.upper()}"
+IN_STATE = "Output GST In-state - TBO"
+OUT_STATE = "Output GST Out-state - TBO"
+# tboindia's GST templates as India Compliance makes them: GST added on top of the rate.
+TEMPLATES = {
+	IN_STATE: [
+		{
+			"idx": 1,
+			"charge_type": "On Net Total",
+			"account_head": "Output Tax SGST - TBO",
+			"description": "SGST",
+			"rate": 9,
+			"cost_center": "Main - TBO",
+			"included_in_print_rate": 0,
+		},
+		{
+			"idx": 2,
+			"charge_type": "On Net Total",
+			"account_head": "Output Tax CGST - TBO",
+			"description": "CGST",
+			"rate": 9,
+			"cost_center": "Main - TBO",
+			"included_in_print_rate": 0,
+		},
+	],
+	OUT_STATE: [
+		{
+			"idx": 1,
+			"charge_type": "On Net Total",
+			"account_head": "Output Tax IGST - TBO",
+			"description": "IGST",
+			"rate": 18,
+			"cost_center": "Main - TBO",
+			"included_in_print_rate": 0,
+		}
+	],
+}
+# tboindia's Item Tax Templates (India Compliance's, one per GST rate): the rate for each GST account.
+ITEM_TAXES = {
+	f"GST {rate:g}% - TBO": {
+		"Output Tax SGST - TBO": rate / 2,
+		"Output Tax CGST - TBO": rate / 2,
+		"Output Tax IGST - TBO": rate,
+	}
+	for rate in (5, 18)
+}
+PAID_ON = date(2026, 11, 30)
+
+
+def erpnext_totals(doc, item_taxes=ITEM_TAXES, charged=None):
+	"""What ERPNext's taxes_and_totals gives a one-line order: each tax row's amount on the line's net
+	amount, rounded to the paisa, at the rate the line's Item Tax Template gives that row's account
+	(_get_tax_rate), else the row's. When the rows are included in the print rate, the net amount is backed
+	out of the rate first, and the paisa or two left over goes into grand_total
+	(adjust_grand_total_for_inclusive_tax), not into the taxes. `charged`: the Item Tax Template ERPNext
+	actually uses, when the item or its group lists one other than the line's."""
+	from frappe.utils import flt
+
+	(item,) = doc["items"]
+	amount = flt(item["rate"]) * flt(item["qty"])
+	taxes = doc.get("taxes") or TEMPLATES[doc["taxes_and_charges"]]  # ERPNext copies the template's rows
+	item_rates = item_taxes.get(charged or item.get("item_tax_template")) or {}
+	rates = [flt(item_rates.get(t["account_head"], t["rate"])) for t in taxes]
+	inclusive = any(t.get("included_in_print_rate") for t in taxes)
+	net = amount / (1 + sum(rates) / 100) if inclusive else amount
+	net_total = flt(net, 2)
+	last_total = flt(net_total + sum(flt(rate / 100 * net, 2) for rate in rates), 2)
+	diff = flt(amount - last_total, 2) if inclusive else 0
+	diff = diff if abs(diff) <= 0.05 else 0
+	grand_total = flt(last_total + diff, 2)
+	return {
+		"net_total": net_total,
+		"total_taxes_and_charges": flt(grand_total - net_total - diff, 2),
+		"grand_total": grand_total,
+	}
+
+
+class FakeOrders(FakeTboindia):
+	"""FakeTboindia plus Items, the GST templates, Item Tax Templates and Sales Orders (checked and totalled
+	as ERPNext does). `fail` maps a step ("find", "insert", "submit", "close") to the TboindiaError it raises."""
+
+	def __init__(
+		self, items=(ITEM_CODE,), orders=(), templates=None, item_taxes=None, charged=None, **kwargs
+	):
+		super().__init__(**kwargs)
+		self.charged = charged  # an Item Tax Template tboindia's item (group) lists: ERPNext uses it
+		self.records["Item"] = [{"name": i, "item_code": i, "disabled": 0} for i in items]
+		self.records["Sales Order"] = [dict(o) for o in orders]
+		self.templates = templates or TEMPLATES
+		self.item_taxes = ITEM_TAXES if item_taxes is None else item_taxes
+		self.records["Item Tax Template"] = [{"name": n, "disabled": 0} for n in self.item_taxes]
+		self.fail = {}
+		self.closed = False
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, *exc):
+		self.closed = True
+		self._step("exit")  # e.g. the job's timeout firing just after the work is done
+
+	def _step(self, step):
+		if step in self.fail:
+			raise self.fail[step]
+
+	def find(self, doctype, filters, fields, limit=5):
+		self._step("find")
+		return super().find(doctype, filters, fields, limit)
+
+	def get(self, doctype, name):
+		self.calls.append(("get", name))
+		if doctype == "Item Tax Template":
+			rates = self.item_taxes[name].items()
+			return {"name": name, "taxes": [{"tax_type": a, "tax_rate": r} for a, r in rates]}
+		if doctype == "Sales Order":
+			return json.loads(json.dumps(self._order(name)))
+		assert doctype == "Sales Taxes and Charges Template", doctype
+		return {"name": name, "taxes": [dict(t) for t in self.templates[name]]}
+
+	def _validate(self, doc):
+		"""ERPNext's Sales Order checks an order from Core could trip: delivery dates (validate_delivery_date),
+		the PO date against them, and one order per PO number and customer (validate_po, with tboindia's
+		allow_against_multiple_purchase_orders off)."""
+		from frappe.utils import getdate
+
+		def refused(message):
+			raise client_module.TboindiaError("refused", f"HTTP 417: ValidationError - {message}")
+
+		dates = [getdate(i["delivery_date"]) for i in doc["items"] if i.get("delivery_date")]
+		if not dates and not doc.get("delivery_date"):
+			refused("Please enter Delivery Date")
+		for i, item in enumerate(doc["items"], 1):
+			delivery = getdate(item.get("delivery_date") or (max(dates) if dates else doc["delivery_date"]))
+			if getdate(doc["transaction_date"]) > delivery:
+				refused("Expected Delivery Date should be after Sales Order Date")
+			if doc.get("po_date") and getdate(doc["po_date"]) > delivery:
+				refused(f"Row #{i}: Expected Delivery Date cannot be before Purchase Order Date")
+		for o in self.records["Sales Order"]:
+			if (o["po_no"], o.get("customer"), o.get("docstatus", 0) < 2) == (
+				doc["po_no"],
+				doc["customer"],
+				True,
+			):
+				refused(
+					f"Sales Order {o['name']} already exists against Customer's Purchase Order {doc['po_no']}"
+				)
+
+	def insert(self, doc):
+		if doc["doctype"] != "Sales Order":
+			return super().insert(doc)
+		self.calls.append(("insert", "Sales Order"))
+		self._step("insert")
+		self._validate(doc)
+		self.inserted.append(doc)
+		orders = self.records["Sales Order"]
+		rec = {
+			**json.loads(json.dumps(doc)),
+			**erpnext_totals(doc, self.item_taxes, self.charged),
+			"name": f"SO-{len(orders) + 1}",
+			"docstatus": 0,
+			"status": "Draft",
+		}
+		orders.append(rec)
+		return dict(rec)
+
+	def _order(self, name):
+		return next(o for o in self.records["Sales Order"] if o["name"] == name)
+
+	def submit(self, doctype, name):
+		assert doctype == "Sales Order", doctype
+		self.calls.append(("submit", name))
+		self._step("submit")
+		self._order(name).update(docstatus=1, status="To Deliver and Bill")
+
+	def close_sales_order(self, name):
+		self.calls.append(("close", name))
+		self._step("close")
+		self._order(name)["status"] = "Closed"
+
+	def written(self):
+		return [c for c in self.calls if c[0] not in ("find", "get")]
+
+	def order(self):
+		(order,) = self.records["Sales Order"]
+		return order
+
+
+class TestTboindiaOrders(IntegrationTestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		self.started = frappe.utils.now_datetime()
+		self.plan, self.account = make_fixture()
+		set_mode("on")
+		self.details = {"complete": False, "billingName": None, "address": None, "gstin": None}
+		self.patches = [
+			patch("frappe.enqueue"),
+			patch.object(customers.billing_details, "get", side_effect=lambda account: self.details),
+		]
+		for p in self.patches:
+			p.start()
+		self.row = self._queue()
+
+	def tearDown(self):
+		for p in reversed(self.patches):
+			p.stop()
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def _queue(self, reference="NEFT-1", amount=1180):
+		account = frappe.get_doc("GX Account", self.account)
+		sub = frappe.db.get_value("GX Subscription", {"account": self.account})
+		return sync.queue_payment(account, sub, self.plan, reference, PAID_ON, "manual", amount, None)
+
+	def process(self, fake, row=None):
+		with patch.object(client_module.Client, "from_config", return_value=fake):
+			sync.process(row or self.row)
+
+	def retry(self, fake):
+		with (
+			patch.object(client_module.Client, "from_config", return_value=fake),
+			patch.object(frappe.db, "commit"),  # the job commits between rows: keep the test rollback-able
+		):
+			sync.retry_pending()
+
+	def get_row(self, row=None):
+		return frappe.db.get_value(sync.DOCTYPE, row or self.row, ["*"], as_dict=True)
+
+	def alerts(self):
+		return frappe.get_all(
+			"Error Log", {"method": sync.ALERT, "creation": (">=", self.started)}, pluck="name"
+		)
+
+	def test_record_payment_without_invoice_uses_plan_price(self):
+		row = self._queue(reference="NEFT-2", amount=1000)  # the admin typed less; the order follows the plan
+		fake = FakeOrders()
+		self.process(fake, row)
+		order = fake.order()
+		self.assertEqual(
+			(order["po_no"], order["po_date"], order["transaction_date"], order["delivery_date"]),
+			(f"GX-PAY-{row}", "2026-11-30", "2026-11-30", "2026-11-30"),
+		)
+		(line,) = order["items"]
+		self.assertEqual((line["item_code"], line["qty"], line["rate"]), (ITEM_CODE, 1, 1180))
+		self.assertEqual(
+			(order["net_total"], order["total_taxes_and_charges"], order["grand_total"]), (1000, 180, 1180)
+		)
+		self.assertEqual(order["taxes_and_charges"], IN_STATE)
+
+	def test_no_invoice_uses_the_price_at_payment_time(self):
+		self.assertEqual(self.get_row().gross_amount, 1180)
+		frappe.db.set_value("GX Plan", PLAN, "price", 2360)  # edited before the order is sent
+		fake = FakeOrders()
+		self.process(fake)
+		order = fake.order()
+		self.assertEqual((order["items"][0]["rate"], order["grand_total"]), (1180, 1180))
+
+	def test_no_invoice_uses_the_gst_rate_at_payment_time(self):
+		self.assertEqual(self.get_row().gst_rate, 18)
+		frappe.db.set_value("GX Plan", PLAN, "gst_rate", 5)  # edited before the order is sent
+		fake = FakeOrders()
+		self.process(fake)
+		order = fake.order()
+		self.assertEqual(order["items"][0]["item_tax_template"], "GST 18% - TBO")
+		self.assertEqual((order["total_taxes_and_charges"], self.get_row().status), (180, "done"))
+
+	def test_an_order_tboindia_totals_differently_stays_a_draft(self):
+		self.plan.db_set("gst_rate", 5)
+		row = self._queue(reference="NEFT-5P")  # a 5 % plan
+		fake = FakeOrders(charged="GST 18% - TBO")  # the item's group lists GST 18%: ERPNext charges that
+		self.process(fake, row)
+		state = self.get_row(row)
+		self.assertEqual((state.status, state.tboindia_sales_order), ("failed", "SO-1"))
+		self.assertTrue(state.last_error.startswith("tax_mismatch: SO-1 "), state.last_error)
+		self.assertEqual(
+			fake.written(), [("insert", "Customer"), ("insert", "Contact"), ("insert", "Sales Order")]
+		)
+		self.assertEqual((fake.order()["docstatus"], fake.order()["status"]), (0, "Draft"))
+		self.assertEqual(len(self.alerts()), 1)
+		# the hourly retry finds the draft by its PO number: still not submitted, no second alert
+		fake.calls = []
+		self.process(fake, row)
+		self.assertEqual(fake.written(), [])
+		self.assertEqual(len(self.alerts()), 1)
+		# someone corrects the draft in tboindia: the next retry submits and closes it
+		fake.order().update(erpnext_totals(fake.order()))
+		self.process(fake, row)
+		self.assertEqual(fake.written(), [("submit", "SO-1"), ("close", "SO-1")])
+		self.assertEqual(self.get_row(row).status, "done")
+
+	def test_a_draft_with_other_totals_found_by_po_no_is_not_submitted(self):
+		made = FakeOrders()
+		made.fail = {"submit": client_module.TboindiaError("unreachable", "ReadTimeout")}
+		self.process(made)  # a draft with Core's totals
+		draft = dict(made.order(), grand_total=1179.99)
+		fake = FakeOrders(orders=[draft])
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual(fake.written(), [])
+		self.assertEqual(row.status, "failed")
+		self.assertTrue(row.last_error.startswith("tax_mismatch: SO-1 "), row.last_error)
+
+	def test_a_draft_edited_in_tboindia_is_not_submitted(self):
+		"""The GST expected is always Core's rate, never what the draft now says: someone clearing the
+		taxes, keeping one row, or changing the template can't get a draft submitted."""
+		made = FakeOrders()
+		made.fail = {"submit": client_module.TboindiaError("unreachable", "ReadTimeout")}
+		self.process(made)
+		good = made.order()
+		sgst = [good["taxes"][0]]
+		drafts = {
+			"taxes cleared": dict(
+				good, taxes=[], net_total=1180, total_taxes_and_charges=0, grand_total=1180
+			),
+			"SGST only": dict(good, taxes=sgst, **erpnext_totals(dict(good, taxes=sgst))),
+			"template changed": dict(good, taxes_and_charges="Output GST Exempt - TBO"),
+			"tax added on top": dict(good, taxes=[dict(t, included_in_print_rate=0) for t in good["taxes"]]),
+		}
+		for what, draft in drafts.items():
+			with self.subTest(what):
+				frappe.db.set_value(sync.DOCTYPE, self.row, {"status": "pending", "last_error": None})
+				fake = FakeOrders(orders=[draft])
+				self.process(fake)
+				row = self.get_row()
+				self.assertEqual(fake.written(), [])
+				self.assertEqual(row.status, "failed")
+				self.assertTrue(row.last_error.startswith("tax_mismatch: SO-1 "), row.last_error)
+
+	def test_a_timeout_after_the_order_is_done_leaves_it_done(self):
+		from rq.timeouts import JobTimeoutException
+
+		fake = FakeOrders()
+		fake.fail = {"exit": JobTimeoutException("Task exceeded maximum timeout value (300 seconds)")}
+		with patch.object(frappe.db, "commit") as commit:
+			with self.assertRaises(JobTimeoutException):
+				self.process(fake)
+		commit.assert_called_once_with()  # what was done is kept
+		row = self.get_row()
+		self.assertEqual(
+			(row.status, row.attempts, row.last_error, row.tboindia_sales_order), ("done", 0, None, "SO-1")
+		)
+
+	def test_order_header_line_and_taxes(self):
+		fake = FakeOrders()
+		self.process(fake)
+		order = fake.order()
+		self.assertEqual(order["company"], "TBO TEAM BACK OFFICE INTERNATIONAL LLP")
+		self.assertEqual((order["customer"], order["currency"]), ("CUST-1", "INR"))
+		line = order["items"][0]
+		self.assertEqual(line["description"], "Test · Test Growth · Monthly")
+		# the plan's GST rate through tboindia's Item Tax Template for it
+		self.assertEqual(line["item_tax_template"], "GST 18% - TBO")
+		self.assertNotIn("item_tax_rate", line)  # ERPNext recomputes it whatever is sent
+		self.assertEqual((order["delivery_date"], line["delivery_date"]), ("2026-11-30", "2026-11-30"))
+		self.assertEqual(order["ignore_pricing_rule"], 1)
+		self.assertNotIn("opportunity", order)
+		self.assertNotIn("selling_price_list", order)
+		self.assertNotIn("customer_address", order)  # the new customer has no address
+		# tboindia's template rows, with GST inside the rate like Core's invoice
+		self.assertEqual(
+			order["taxes"],
+			[
+				{
+					"charge_type": "On Net Total",
+					"account_head": "Output Tax SGST - TBO",
+					"description": "SGST",
+					"rate": 9,
+					"cost_center": "Main - TBO",
+					"included_in_print_rate": 1,
+				},
+				{
+					"charge_type": "On Net Total",
+					"account_head": "Output Tax CGST - TBO",
+					"description": "CGST",
+					"rate": 9,
+					"cost_center": "Main - TBO",
+					"included_in_print_rate": 1,
+				},
+			],
+		)
+		for interval, label in (("one_time", "Lifetime"), ("year", "Yearly")):
+			frappe.db.set_value("GX Plan", PLAN, "billing_interval", interval)
+			row = frappe.db.get_value(sync.DOCTYPE, self.row, ["*"], as_dict=True)
+			item_tax = {"name": "GST 18% - TBO", "rate": 18, "rates": ITEM_TAXES["GST 18% - TBO"]}
+			doc = orders.build_order(row, "C1", None, IN_STATE, TEMPLATES[IN_STATE], item_tax)
+			self.assertEqual(doc["items"][0]["description"], f"Test · Test Growth · {label}")
+
+	def test_template_follows_the_customers_address_in_tboindia(self):
+		email = frappe.db.get_value("GX Account", self.account, "contact_email")
+		link = [{"link_doctype": "Customer", "link_name": "C1"}]
+		karnataka = {"name": "A2", "state": "Karnataka", "is_primary_address": 1, "links": link}
+		kerala = {"name": "A1", "state": "Kerala", "is_primary_address": 0, "links": link}
+		cases = (
+			([kerala, karnataka], OUT_STATE, "A2"),  # the primary address
+			([kerala], IN_STATE, "A1"),  # else the one there is
+			([dict(karnataka, disabled=1)], IN_STATE, None),  # a disabled one doesn't count
+			([], IN_STATE, None),  # no address: in-state
+			# with a GSTIN, its state code decides (Kerala is 32), whatever the state field says
+			([dict(kerala, gstin="29AABCG1234M1ZK")], OUT_STATE, "A1"),
+			([dict(karnataka, gstin="32AABCK1234M1ZT")], IN_STATE, "A2"),
+		)
+		for addresses, template, address in cases:
+			frappe.db.set_value(sync.DOCTYPE, self.row, "status", "pending")
+			fake = FakeOrders(customers=[{"name": "C1", "email_id": email}], addresses=addresses)
+			self.process(fake)
+			order = fake.order()
+			self.assertEqual((order["taxes_and_charges"], order.get("customer_address")), (template, address))
+		self.assertEqual(orders.template_for("Kerala"), IN_STATE)
+		self.assertEqual(orders.template_for("Tamil Nadu"), OUT_STATE)
+		self.assertEqual(orders.template_for(None), IN_STATE)
+		self.assertEqual(orders.template_for("Kerala", " 29aabcg1234m1zk"), OUT_STATE)
+		self.assertEqual(orders.template_for("Karnataka", "32AABCK1234M1ZT"), IN_STATE)
+		# a customer a dry run would create: Core's GSTIN decides the same way
+		set_mode("dry_run")
+		frappe.db.set_value(sync.DOCTYPE, self.row, "status", "pending")
+		self.details = {
+			"complete": True,
+			"billingName": None,
+			"address": dict(BILLING_ADDRESS, state="Kerala"),
+			"gstin": "29AABCG1234M1ZK",
+		}
+		self.process(FakeOrders())
+		self.assertEqual(json.loads(self.get_row().payload)["taxes_and_charges"], OUT_STATE)
+
+	def test_submit_then_close_and_done(self):
+		fake = FakeOrders()
+		self.process(fake)
+		self.assertEqual(
+			fake.written(),
+			[
+				("insert", "Customer"),
+				("insert", "Contact"),
+				("insert", "Sales Order"),
+				("submit", "SO-1"),
+				("close", "SO-1"),
+			],
+		)
+		row = self.get_row()
+		self.assertEqual(
+			(row.status, row.tboindia_sales_order, row.tboindia_customer, row.attempts),
+			("done", "SO-1", "CUST-1", 0),
+		)
+		self.assertEqual(json.loads(row.payload)["po_no"], row.key)
+		self.assertEqual(fake.order()["status"], "Closed")
+		self.assertTrue(fake.closed)
+		fake.calls = []
+		self.process(fake)  # done: never sent again
+		self.assertEqual(fake.calls, [])
+
+	def test_retry_finishes_a_half_done_order(self):
+		fake = FakeOrders()
+		fake.fail = {"submit": client_module.TboindiaError("unreachable", "ReadTimeout")}
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, row.tboindia_sales_order), ("pending", 1, "SO-1"))
+		fake.fail, fake.calls = {}, []
+		self.process(fake)
+		self.assertEqual(fake.written(), [("submit", "SO-1"), ("close", "SO-1")])
+		self.assertEqual(len(fake.records["Sales Order"]), 1)
+		self.assertEqual((self.get_row().status, self.get_row().last_error), ("done", None))
+
+		made = fake.order()  # the order as tboindia holds it
+		for docstatus, status, expected in (
+			(0, "Draft", [("submit", "SO-9"), ("close", "SO-9")]),
+			(1, "To Deliver and Bill", [("close", "SO-9")]),
+			(1, "Closed", []),
+		):
+			frappe.db.set_value(sync.DOCTYPE, self.row, "status", "pending")
+			so = dict(made, name="SO-9", docstatus=docstatus, status=status, customer="C1")
+			fake = FakeOrders(orders=[so])
+			self.process(fake)
+			self.assertEqual(fake.written(), expected)
+			row = self.get_row()
+			self.assertEqual(
+				(row.status, row.tboindia_sales_order, row.tboindia_customer), ("done", "SO-9", "C1")
+			)
+
+	def test_row_already_done_under_lock_is_skipped(self):
+		real = frappe.db.get_value
+		locked = []
+
+		def spy(doctype, *args, **kwargs):
+			if doctype == sync.DOCTYPE and kwargs.get("for_update"):
+				locked.append(args[0])
+			return real(doctype, *args, **kwargs)
+
+		never = patch.object(
+			client_module.Client, "from_config", side_effect=AssertionError("must not call tboindia")
+		)
+		frappe.db.set_value(sync.DOCTYPE, self.row, "status", "done")
+		with never, patch.object(frappe.db, "get_value", side_effect=spy):
+			sync.process(self.row)
+		self.assertEqual(locked, [self.row])  # the status is read under the row's lock
+		for status, current in (("dry_run", "dry_run"), ("pending", "off")):
+			frappe.db.set_value(sync.DOCTYPE, self.row, "status", status)
+			set_mode(current)
+			with never:
+				sync.process(self.row)
+			self.assertEqual((self.get_row().status, self.get_row().attempts), (status, 0))
+
+	def test_unreachable_stays_pending_then_fails_at_cap_with_alert(self):
+		fake = FakeOrders()
+		fake.fail = {"find": client_module.TboindiaError("unreachable", "HTTP 502")}
+		for attempt in range(1, sync.MAX_ATTEMPTS):
+			self.process(fake)
+			row = self.get_row()
+			self.assertEqual(
+				(row.status, row.attempts, row.last_error), ("pending", attempt, "unreachable: HTTP 502")
+			)
+		self.assertEqual(self.alerts(), [])
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts), ("failed", sync.MAX_ATTEMPTS))
+		self.assertEqual(len(self.alerts()), 1)
+		fake.fail, fake.calls = {}, []
+		self.retry(fake)  # given up: the hourly job leaves it alone
+		self.assertEqual(fake.calls, [])
+
+	def test_an_unexpected_error_is_recorded_and_retried(self):
+		with patch.object(orders, "build_order", side_effect=ValueError("boom")):
+			self.process(FakeOrders())
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, row.last_error), ("pending", 1, "ValueError: boom"))
+		self.assertEqual(self.alerts(), [])
+		# a deadlock undid the transaction and its lock: raised, the row isn't written unlocked
+		clash = frappe.QueryDeadlockError("Deadlock found when trying to get lock")
+		with patch.object(customers, "resolve_customer", side_effect=clash):
+			with self.assertRaises(frappe.QueryDeadlockError):
+				self.process(FakeOrders())
+		self.assertEqual(self.get_row().attempts, 1)
+
+	def test_ambiguous_and_item_missing_fail_now_with_alert(self):
+		name = frappe.db.get_value("GX Account", self.account, "account_name")
+		fake = FakeOrders(customers=[{"name": "C1", "customer_name": name}])
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts), ("failed", 1))
+		self.assertTrue(row.last_error.startswith("ambiguous_customer: "), row.last_error)
+		self.assertEqual(len(self.alerts()), 1)
+		self.assertEqual(fake.written(), [])
+
+		second = self._queue(reference="NEFT-3")
+		fake = FakeOrders(items=())
+		self.process(fake, second)
+		row = self.get_row(second)
+		self.assertEqual((row.status, row.attempts), ("failed", 1))
+		self.assertEqual(row.last_error, f"item_missing: {ITEM_CODE} isn't in tboindia")
+		self.assertEqual(len(self.alerts()), 2)
+		self.assertEqual(fake.written(), [])  # checked before any customer is made
+
+		fake = FakeOrders()  # both fixed in tboindia: the hourly retry still takes failed rows
+		self.retry(fake)
+		self.assertEqual([self.get_row(r).status for r in (self.row, second)], ["done", "done"])
+
+	def test_gst_the_order_cant_match_fails_now(self):
+		# tboindia's 18 % Item Tax Template doesn't give the template's accounts 18 % in all
+		wrong = {"GST 18% - TBO": {"Output Tax SGST - TBO": 2.5, "Output Tax CGST - TBO": 2.5}}
+		fake = FakeOrders(item_taxes=wrong)
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts), ("failed", 1))
+		self.assertTrue(row.last_error.startswith("tax_mismatch: "), row.last_error)
+		self.assertEqual(len(self.alerts()), 1)
+		self.assertNotIn(("insert", "Sales Order"), fake.written())
+		# no Item Tax Template for the plan's rate: stopped before anything is written
+		self.plan.db_set("gst_rate", 12)
+		second = self._queue(reference="NEFT-12")
+		fake = FakeOrders()
+		self.process(fake, second)
+		row = self.get_row(second)
+		self.assertEqual(
+			(row.status, row.last_error), ("failed", "tax_mismatch: GST 12% - TBO isn't in tboindia")
+		)
+		self.assertEqual(fake.written(), [])
+
+	def test_a_row_stuck_on_one_error_alerts_once(self):
+		name = frappe.db.get_value("GX Account", self.account, "account_name")
+		ambiguous = FakeOrders(customers=[{"name": "C1", "customer_name": name}])
+		for _ in range(3):
+			self.process(ambiguous)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts), ("failed", 3))
+		self.assertEqual(len(self.alerts()), 1)  # when it first failed, not every hour
+		missing = FakeOrders(items=())
+		self.process(missing)  # another error: alerted again
+		self.assertEqual(len(self.alerts()), 2)
+		for _ in range(5):
+			self.process(missing)
+		self.assertEqual((self.get_row().attempts, len(self.alerts())), (9, 2))
+		self.process(missing)  # the 10th attempt: given up, alerted
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, len(self.alerts())), ("failed", 10, 3))
+
+	def test_a_dry_run_failure_uses_no_attempt(self):
+		set_mode("dry_run")
+		down = FakeOrders()
+		down.fail = {"find": client_module.TboindiaError("unreachable", "HTTP 502")}
+		for _ in range(3):
+			self.process(down)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, row.last_error), ("pending", 0, "unreachable: HTTP 502"))
+		second = self._queue(reference="NEFT-6")
+		self.process(FakeOrders(items=()), second)  # a person must act: failed and alerted, no attempt used
+		row = self.get_row(second)
+		self.assertEqual((row.status, row.attempts, len(self.alerts())), ("failed", 0, 1))
+		set_mode("on")  # switched on: all ten tries are still there
+		for attempt in range(1, sync.MAX_ATTEMPTS):
+			self.process(down)
+			self.assertEqual((self.get_row().status, self.get_row().attempts), ("pending", attempt))
+		self.process(down)
+		self.assertEqual((self.get_row().status, self.get_row().attempts), ("failed", sync.MAX_ATTEMPTS))
+
+	def test_dry_run_stores_payload_and_writes_nothing(self):
+		set_mode("dry_run")
+		self.details = {
+			"complete": True,
+			"billingName": None,
+			"address": dict(BILLING_ADDRESS, state="Karnataka"),
+			"gstin": None,
+		}
+		fake = FakeOrders()
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, row.tboindia_sales_order), ("dry_run", 0, None))
+		payload = json.loads(row.payload)
+		self.assertEqual(
+			(payload["customer"], payload["po_no"], payload["items"][0]["rate"]), (None, row.key, 1180)
+		)
+		# a customer it would create: the state Core holds picks the template
+		self.assertEqual(payload["taxes_and_charges"], OUT_STATE)
+		self.assertEqual(fake.written(), [])
+		self.assertIn(("get", OUT_STATE), fake.calls)
+		fake.calls = []
+		self.process(fake)  # still a dry run: not processed again
+		self.assertEqual(fake.calls, [])
+
+	def test_mode_on_resends_dry_run_rows(self):
+		set_mode("dry_run")
+		fake = FakeOrders()
+		self.process(fake)
+		self.assertEqual(self.get_row().status, "dry_run")
+		fake.calls = []
+		self.retry(fake)  # still a dry run: dry_run rows aren't taken
+		self.assertEqual(fake.calls, [])
+		set_mode("on")
+		self.retry(fake)
+		self.assertEqual(self.get_row().status, "done")
+		self.assertIn(("insert", "Sales Order"), fake.written())
+
+	def test_retry_pending_takes_the_oldest_first_and_at_most_a_batch(self):
+		rows = [self.row] + [self._queue(reference=f"NEFT-R{i}") for i in range(4)]
+		frappe.db.delete(sync.DOCTYPE, {"name": ("not in", rows)})  # only this test's rows
+		frappe.db.set_value(sync.DOCTYPE, rows[1], "attempts", sync.MAX_ATTEMPTS)
+		frappe.db.set_value(sync.DOCTYPE, rows[2], "status", "done")
+		frappe.db.set_value(sync.DOCTYPE, rows[3], "status", "failed")
+		seen = []
+		with (
+			patch.object(sync, "process", side_effect=seen.append),
+			patch.object(sync, "BATCH", 2),
+			patch.object(frappe.db, "commit") as commit,
+		):
+			sync.retry_pending()
+			self.assertEqual(seen, [rows[0], rows[3]])
+			self.assertGreaterEqual(commit.call_count, 2)
+			seen.clear()
+			set_mode("off")
+			sync.retry_pending()
+			self.assertEqual(seen, [])
+
+	def test_retry_pending_goes_on_after_a_row_that_raised(self):
+		second, third = self._queue(reference="NEFT-4"), self._queue(reference="NEFT-5")
+		frappe.db.delete(sync.DOCTYPE, {"name": ("not in", [self.row, second, third])})
+		seen = []
+		raises = {self.row: RuntimeError("boom"), second: frappe.QueryTimeoutError("Lock wait timeout")}
+
+		def process(name):
+			seen.append(name)
+			if name in raises:
+				raise raises[name]
+
+		with (
+			patch.object(sync, "process", side_effect=process),
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.db, "rollback") as rollback,
+		):
+			sync.retry_pending()
+		self.assertEqual(seen, [self.row, second, third])
+		self.assertEqual(rollback.call_count, 2)
+		self.assertEqual(len(self.alerts()), 1)  # a row another worker holds isn't an alert
+
+	def test_retry_pending_stops_starting_rows_after_its_time_budget(self):
+		rows = [self.row] + [self._queue(reference=f"NEFT-T{i}") for i in range(2)]
+		frappe.db.delete(sync.DOCTYPE, {"name": ("not in", rows)})
+		seen = []
+		with (
+			patch.object(sync, "process", side_effect=seen.append),
+			patch.object(sync, "monotonic", side_effect=[0, 10, sync.BUDGET_SECONDS + 1]),
+			patch.object(frappe.db, "commit"),
+		):
+			sync.retry_pending()
+		self.assertEqual(seen, [rows[0]])  # the rest wait for the next hour
+
+	def test_a_job_timeout_is_recorded_then_raised(self):
+		from rq.timeouts import JobTimeoutException
+
+		timeout = JobTimeoutException("Task exceeded maximum timeout value (300 seconds)")
+		with (
+			patch.object(orders, "build_order", side_effect=timeout),
+			patch.object(frappe.db, "commit") as commit,
+		):
+			for attempt in range(1, sync.MAX_ATTEMPTS + 1):
+				commit.reset_mock()
+				with self.assertRaises(JobTimeoutException):
+					self.process(FakeOrders())
+				commit.assert_called_once_with()  # kept, though the job then dies
+				if attempt == 1:
+					row = self.get_row()
+					self.assertEqual(
+						(row.status, row.attempts, row.last_error), ("pending", 1, "job timeout")
+					)
+		# a row that always times out still reaches the cap, with one alert
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, len(self.alerts())), ("failed", sync.MAX_ATTEMPTS, 1))
+		self._queue(reference="NEFT-TO")  # the hourly retry stops at a timeout too
+		with (
+			patch.object(sync, "process", side_effect=timeout),
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.db, "rollback"),
+		):
+			with self.assertRaises(JobTimeoutException):
+				sync.retry_pending()
+
+	def _other_worker(self):
+		"""A second database connection, as a job running at the same time has."""
+		from frappe.database import get_db
+
+		conf = frappe.conf
+		other = get_db(
+			socket=conf.db_socket,
+			host=conf.db_host,
+			port=conf.db_port,
+			user=conf.db_user or conf.db_name,
+			password=conf.db_password,
+			cur_db_name=conf.db_name,
+		)
+		other.connect()
+		self.addCleanup(other.close)
+		return other
+
+	def test_one_worker_at_a_time_per_account(self):
+		"""Two rows of one account sent at the same time (the after-commit job and the hourly retry) must not
+		both create the tboindia customer: the account's lock lets one worker in; the other's row waits,
+		pending, with no attempt used."""
+		other = self._other_worker()
+		lock = sync._lock_name(self.account)
+		self.assertEqual(other.sql("select get_lock(%s, 0)", (lock,))[0][0], 1)  # the other worker's
+		second = self._queue(reference="NEFT-W2")
+		fake = FakeOrders()
+		with patch.object(sync, "LOCK_WAIT_SECONDS", 0):
+			self.process(fake, second)
+		row = self.get_row(second)
+		self.assertEqual((row.status, row.attempts, row.last_error), ("pending", 0, None))
+		self.assertEqual(fake.written(), [])
+		other.sql("select release_lock(%s)", (lock,))
+		self.process(fake)  # the other worker's row: it makes the customer
+		self.process(fake, second)  # then this one finds it
+		self.assertEqual(len(fake.records["Customer"]), 1)
+		self.assertEqual([self.get_row(r).status for r in (self.row, second)], ["done", "done"])
+		self.assertEqual(other.sql("select is_free_lock(%s)", (lock,))[0][0], 1)  # released after each row
+
+	def test_the_lock_name_is_per_site_and_short_enough(self):
+		"""core-test and production share a database server: a named lock is server-wide."""
+		with patch.dict(frappe.local.conf, {"db_name": "_5f2a6c1e9b3d4a70"}):
+			self.assertEqual(sync._lock_name("GXA-00942"), "gx_tboindia__5f2a6c1e9b3d4a70_GXA-00942")
+		with patch.dict(frappe.local.conf, {"db_name": "x" * 60}):
+			long_a, long_b = sync._lock_name("GXA-00001"), sync._lock_name("GXA-00002")
+		self.assertLessEqual(len(long_a), 64)  # MariaDB's limit for a lock name
+		self.assertTrue(long_a.startswith("gx_tboindia_"))
+		self.assertNotEqual(long_a, long_b)
+
+	def test_a_failed_lock_release_doesnt_hide_the_error(self):
+		"""A job timeout mid-statement can break the connection: releasing the lock then fails, and the
+		timeout must still be what's raised (the server frees the lock with the connection)."""
+		from rq.timeouts import JobTimeoutException
+
+		real = frappe.db.sql
+		name = sync._lock_name(self.account)
+		self.addCleanup(lambda: real("select release_lock(%s)", (name,)))
+
+		def broken_release(query, *args, **kwargs):
+			if "release_lock" in str(query):
+				raise frappe.db.OperationalError(2013, "Lost connection to server during query")
+			return real(query, *args, **kwargs)
+
+		with patch.object(frappe.db, "sql", side_effect=broken_release):
+			with self.assertRaises(JobTimeoutException):
+				with sync._account_lock(self.account):
+					raise JobTimeoutException("Task exceeded maximum timeout value (300 seconds)")
+
+	def test_refused_and_not_configured_need_a_person(self):
+		refused = client_module.TboindiaError("refused", "HTTP 417: ValidationError - Credit limit crossed")
+		fake = FakeOrders()
+		fake.fail = {"insert": refused}
+		for attempt in (1, 2):
+			self.process(fake)
+			row = self.get_row()
+			self.assertEqual((row.status, row.attempts), ("failed", attempt))
+			self.assertEqual(len(self.alerts()), 1)  # at once, and once for the same error
+		second = self._queue(reference="NEFT-NC")
+		missing = client_module.TboindiaError("not_configured", "tboindia sync needs a URL, key and secret")
+		with patch.object(client_module.Client, "from_config", side_effect=missing):
+			sync.process(second)
+		row = self.get_row(second)
+		self.assertEqual((row.status, row.attempts, len(self.alerts())), ("failed", 1, 2))
+
+	def test_done_and_dry_run_clear_the_last_error(self):
+		down = FakeOrders()
+		down.fail = {"find": client_module.TboindiaError("unreachable", "HTTP 502")}
+		self.process(down)
+		self.assertEqual(self.get_row().last_error, "unreachable: HTTP 502")
+		set_mode("dry_run")
+		self.process(FakeOrders())
+		self.assertEqual((self.get_row().status, self.get_row().last_error), ("dry_run", None))
+		set_mode("on")
+		self.process(down)
+		self.process(FakeOrders())
+		self.assertEqual((self.get_row().status, self.get_row().last_error), ("done", None))
+
+	def test_a_submitted_order_with_other_totals_is_not_closed(self):
+		made = FakeOrders()
+		made.fail = {"close": client_module.TboindiaError("unreachable", "ReadTimeout")}
+		self.process(made)  # submitted, not closed
+		self.assertEqual((made.order()["docstatus"], made.order()["status"]), (1, "To Deliver and Bill"))
+		fake = FakeOrders(orders=[dict(made.order(), total_taxes_and_charges=0)])  # edited before closing
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual(fake.written(), [])
+		self.assertEqual(row.status, "failed")
+		self.assertTrue(row.last_error.startswith("tax_mismatch: SO-1 "), row.last_error)
+
+	def test_remark_text_exact(self):
+		row = frappe._dict(gateway="payu", reference="TXN-1", sales_invoice="GX/26-27/0016")
+		self.assertEqual(
+			orders.remark(row),
+			"GrowthX payment payu TXN-1; GST invoice GX/26-27/0016 issued by GrowthX Core. "
+			"Record only: do not invoice.",
+		)
+		fake = FakeOrders()
+		self.process(fake)
+		self.assertEqual(
+			fake.order()["terms"],
+			"GrowthX payment manual NEFT-1; GST invoice none issued by GrowthX Core. "
+			"Record only: do not invoice.",
+		)
+
+	def test_hourly_hook(self):
+		from growthx_core import hooks
+
+		self.assertIn("growthx_core.billing.tboindia.sync.retry_pending", hooks.scheduler_events["hourly"])
+
+
+@unittest.skipUnless(checkout.IC, "GST invoices need India Compliance (CI installs it)")
+class TestTboindiaOrderTotals(IntegrationTestCase):
+	"""The order's totals against Core's real GST invoices (made the way checkout makes them)."""
+
+	PRODUCT = "gx-tbo-totals"
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		frappe.set_user("Administrator")
+		checkout.ensure_erpnext_company()
+		checkout.ensure_gst_company()
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		self.patches = [
+			patch.dict(frappe.local.conf, {"growthx_company": checkout.COMPANY}),
+			patch("frappe.enqueue"),
+		]
+		for p in self.patches:
+			p.start()
+		set_mode("on")
+		frappe.get_doc(
+			{
+				"doctype": "GX Product",
+				"slug": self.PRODUCT,
+				"product_name": "Totals",
+				"availability": "available",
+			}
+		).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Item",
+				"item_code": "GX-TBO-TOTALS-CORE",
+				"item_name": "Totals",
+				"item_group": "Services",
+				"stock_uom": "Nos",
+				"is_stock_item": 0,
+				**checkout.item_gst(),
+			}
+		).insert()
+
+	def tearDown(self):
+		for p in reversed(self.patches):
+			p.stop()
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def _paid_invoice(self, i, price, billing, gst_rate=18, days_before=0):
+		"""Core's GST invoice for a plan at `price` and the queue row for its payment, paid `days_before`
+		the invoice was made (a Record payment for an earlier payment)."""
+		from growthx_core.billing import billing_details, payu, tax_invoice
+
+		plan = frappe.get_doc(
+			{
+				"doctype": "GX Plan",
+				"plan_id": f"{self.PRODUCT}-{i}",
+				"product": self.PRODUCT,
+				"plan_name": f"Totals {i}",
+				"billing_interval": "month",
+				"price": price,
+				"gst_included": 1,
+				"gst_rate": gst_rate,
+				"is_active": 1,
+				"item": "GX-TBO-TOTALS-CORE",
+			}
+		).insert()
+		user, _ = accounts.create_customer_account(
+			email=f"{self.PRODUCT}-{i}@example.com",
+			full_name="Totals Test",
+			company=f"Totals Co {i}",
+			password="Long-Enough-Pass-91",
+		)
+		account = frappe.get_doc("GX Account", frappe.db.get_value("GX Account", {"user": user}))
+		sub = frappe.get_doc(
+			{
+				"doctype": "GX Subscription",
+				"account": account.name,
+				"plan": plan.name,
+				"status": "trialing",
+				"price": price,
+			}
+		).insert(ignore_permissions=True)
+		payu.ensure_customer(account)
+		billing_details.save(account, {**checkout.KERALA, **billing})
+		account.reload()
+		si = payu._make_invoice(account, plan, tax_invoice.buyer(account, checkout.COMPANY))
+		paid_on = frappe.utils.add_days(si.posting_date, -days_before)
+		row = sync.queue_payment(account, sub.name, plan, f"PAYU-{i}", paid_on, "payu", price, si.name)
+		return si, row
+
+	def test_order_totals_match_core_invoice(self):
+		karnataka = {
+			"billingName": "Karnataka Traders",
+			"city": "Bengaluru",
+			"state": "Karnataka",
+			"pincode": "560001",
+			"gstin": "29AABCG1234M1ZK",
+		}
+		bengaluru = {"city": "Bengaluru", "state": "Karnataka", "pincode": "560001"}
+		cases = (
+			(150000, {}, IN_STATE, 18),
+			(15, karnataka, OUT_STATE, 18),
+			(10, {}, IN_STATE, 18),  # no GSTIN; ERPNext puts a paisa into Core's grand total here
+			(1999, {}, IN_STATE, 18),  # and takes one out here
+			(999, {}, IN_STATE, 5),  # a 5 % plan
+			(999, bengaluru, OUT_STATE, 5),
+		)
+		for i, (price, billing, template, gst_rate) in enumerate(cases):
+			with self.subTest(price=price, gst_rate=gst_rate, template=template):
+				si, row = self._paid_invoice(i, price, billing, gst_rate)
+				fake = FakeOrders(items=[f"GX-{self.PRODUCT.upper()}"])
+				with patch.object(client_module.Client, "from_config", return_value=fake):
+					sync.process(row)
+				self.assertEqual(frappe.db.get_value(sync.DOCTYPE, row, "status"), "done")
+				order = fake.order()
+				self.assertEqual((order["po_no"], order["po_date"]), (si.name, str(si.posting_date)))
+				self.assertEqual(order["taxes_and_charges"], template)
+				self.assertEqual(order["items"][0]["item_tax_template"], f"GST {gst_rate}% - TBO")
+				self.assertEqual(
+					(order["grand_total"], order["total_taxes_and_charges"], order["net_total"]),
+					(si.grand_total, si.total_taxes_and_charges, si.net_total),
+				)
+
+	def test_a_customer_in_another_state_in_tboindia_only_changes_the_split(self):
+		"""Core invoiced in-state (CGST + SGST 304.94 on ₹1,999); tboindia's customer is in Karnataka: IGST,
+		304.93 there. Same total; the order is still checked, against ERPNext's own computation."""
+		si, row = self._paid_invoice(0, 1999, {})
+		email = frappe.db.get_value(
+			"GX Account", frappe.db.get_value(sync.DOCTYPE, row, "account"), "contact_email"
+		)
+		link = [{"link_doctype": "Customer", "link_name": "C1"}]
+		fake = FakeOrders(
+			items=[f"GX-{self.PRODUCT.upper()}"],
+			customers=[{"name": "C1", "email_id": email}],
+			addresses=[{"name": "A1", "state": "Karnataka", "is_primary_address": 1, "links": link}],
+		)
+		with patch.object(client_module.Client, "from_config", return_value=fake):
+			sync.process(row)
+		self.assertEqual(frappe.db.get_value(sync.DOCTYPE, row, "status"), "done")
+		order = fake.order()
+		self.assertEqual((si.grand_total, si.total_taxes_and_charges), (1999, 304.94))
+		self.assertEqual(
+			(order["taxes_and_charges"], order["grand_total"], order["total_taxes_and_charges"]),
+			(OUT_STATE, 1999, 304.93),
+		)
+
+	def test_a_back_dated_record_payment_is_accepted(self):
+		"""Core dates the invoice the day it's made, so an earlier payment recorded today has a PO date
+		after the payment day. ERPNext refuses a delivery date before the PO date."""
+		si, row = self._paid_invoice(0, 1180, {}, days_before=4)
+		fake = FakeOrders(items=[f"GX-{self.PRODUCT.upper()}"])
+		with patch.object(client_module.Client, "from_config", return_value=fake):
+			sync.process(row)
+		self.assertEqual(frappe.db.get_value(sync.DOCTYPE, row, "status"), "done")
+		order = fake.order()
+		invoiced, paid = str(si.posting_date), str(frappe.utils.add_days(si.posting_date, -4))
+		self.assertEqual(
+			(order["transaction_date"], order["po_date"], order["delivery_date"]), (paid, invoiced, invoiced)
+		)
+		self.assertEqual(order["items"][0]["delivery_date"], invoiced)

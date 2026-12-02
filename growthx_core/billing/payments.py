@@ -21,6 +21,7 @@ from frappe.utils import add_months, add_years, cint, flt, fmt_money, getdate
 
 from growthx_core.api.v1._core import ApiError, validation_error
 from growthx_core.billing import locks, renewals
+from growthx_core.billing.tboindia import sync as tboindia_sync
 from growthx_core.partners import commissions
 from growthx_core.provisioning import runner
 
@@ -178,9 +179,28 @@ def apply_payment(
 		sales_invoice=sales_invoice,
 		subscription=sub.name,
 	)
+	_queue_tboindia_order(account, sub.name, plan, reference, paid_on, gateway, amount, sales_invoice)
 	if late:
 		details += f"; {late}"
 	return sub, details, period_end
+
+
+def _queue_tboindia_order(account, sub_name, plan, reference, paid_on, gateway, amount, sales_invoice):
+	"""Queue the payment for tboindia (growthx_core.billing.tboindia.sync). No call to tboindia is made here,
+	and a problem queueing it never stops the payment: it goes to the Error Log and is swallowed. Only a
+	deadlock is raised (the database has undone the whole payment, savepoint included)."""
+	try:
+		frappe.db.savepoint("gx_tboindia")
+		tboindia_sync.queue_payment(
+			account, sub_name, plan, reference, paid_on, gateway, amount, sales_invoice
+		)
+	except frappe.QueryDeadlockError:
+		raise
+	except Exception:
+		frappe.db.rollback(save_point="gx_tboindia")
+		frappe.log_error(
+			title=tboindia_sync.ALERT, message=f"{account.name} / {reference}\n{frappe.get_traceback()}"
+		)
 
 
 def plan_price(plan) -> str:
