@@ -270,3 +270,35 @@ class TestTboindiaClient(IntegrationTestCase):
 		with patch("requests.Session.request", return_value=FakeResponse(200, {"message": "Closed"})) as req:
 			c.close_sales_order("SO1")
 		self.assertEqual(req.call_args.kwargs["data"], {"status": "Closed", "name": "SO1"})
+
+	def test_redirect_is_refused_and_never_followed(self):
+		with patch("requests.Session.request", return_value=FakeResponse(302)) as req:
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				self.client().get("Customer", "C1")
+		self.assertEqual(cm.exception.kind, "refused")
+		self.assertEqual(cm.exception.message, "HTTP 302: redirected")
+		self.assertIs(req.call_args.kwargs["allow_redirects"], False)
+
+	def test_408_and_429_are_transient(self):
+		for status in (408, 429):
+			with patch("requests.Session.request", return_value=FakeResponse(status)):
+				with self.assertRaises(client_module.TboindiaError) as cm:
+					self.client().get("Customer", "C1")
+			self.assertEqual(cm.exception.kind, "unreachable")
+
+	def test_context_manager_closes_the_session_and_ignores_env(self):
+		with patch("requests.Session.close") as close:
+			with self.client() as c:
+				self.assertFalse(c.session.trust_env)
+			close.assert_called_once()
+
+	def test_names_are_url_encoded_and_insert_sends_json(self):
+		c = self.client()
+		with patch("requests.Session.request", return_value=FakeResponse(200, {"data": {}})) as req:
+			c.get("Customer", "A/B Traders")
+			self.assertEqual(
+				req.call_args.args[1], "https://erp.example.com/api/resource/Customer/A%2FB%20Traders"
+			)
+			c.insert({"doctype": "Sales Order", "po_no": "GX/1"})
+			self.assertTrue(req.call_args.args[1].endswith("/api/resource/Sales%20Order"))
+			self.assertEqual(req.call_args.kwargs["json"], {"doctype": "Sales Order", "po_no": "GX/1"})

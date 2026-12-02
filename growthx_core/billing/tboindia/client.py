@@ -48,8 +48,18 @@ class Client:
 	def __init__(self, url, api_key, api_secret):
 		self.url = url.rstrip("/")
 		self.session = requests.Session()
+		self.session.trust_env = False
 		self.session.headers["Authorization"] = f"token {api_key}:{api_secret}"
 		self.session.headers["Accept"] = "application/json"
+
+	def close(self):
+		self.session.close()
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, *exc):
+		self.close()
 
 	@classmethod
 	def from_config(cls):
@@ -61,10 +71,14 @@ class Client:
 
 	def _request(self, method, path, **kwargs):
 		try:
-			response = self.session.request(method, self.url + path, timeout=TIMEOUT, **kwargs)
+			response = self.session.request(
+				method, self.url + path, timeout=TIMEOUT, allow_redirects=False, **kwargs
+			)
 		except requests.RequestException as e:
 			raise TboindiaError("unreachable", type(e).__name__) from None
-		if response.status_code >= 500:
+		if 300 <= response.status_code < 400:
+			raise TboindiaError("refused", f"HTTP {response.status_code}: redirected")
+		if response.status_code >= 500 or response.status_code in (408, 429):
 			raise TboindiaError("unreachable", f"HTTP {response.status_code}")
 		if response.status_code >= 400:
 			raise TboindiaError(
@@ -81,13 +95,13 @@ class Client:
 			"fields": json.dumps(fields),
 			"limit_page_length": limit,
 		}
-		return self._request("GET", f"/api/resource/{quote(doctype)}", params=params)
+		return self._request("GET", f"/api/resource/{quote(doctype, safe='')}", params=params)
 
 	def get(self, doctype, name):
-		return self._request("GET", f"/api/resource/{quote(doctype)}/{quote(name, safe='')}")
+		return self._request("GET", f"/api/resource/{quote(doctype, safe='')}/{quote(name, safe='')}")
 
 	def insert(self, doc):
-		return self._request("POST", f"/api/resource/{quote(doc['doctype'])}", json=doc)
+		return self._request("POST", f"/api/resource/{quote(doc['doctype'], safe='')}", json=doc)
 
 	def submit(self, doctype, name):
 		doc = self.get(doctype, name)
