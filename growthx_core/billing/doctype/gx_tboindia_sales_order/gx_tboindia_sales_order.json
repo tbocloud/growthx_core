@@ -16,6 +16,7 @@
   "column_break_1",
   "amount",
   "gross_amount",
+  "gst_rate",
   "paid_on",
   "gateway",
   "reference",
@@ -98,6 +99,13 @@
    "read_only": 1
   },
   {
+   "fieldname": "gst_rate",
+   "fieldtype": "Percent",
+   "label": "GST Rate",
+   "description": "The plan's GST rate when the payment was made. The order's when there's no Core invoice.",
+   "read_only": 1
+  },
+  {
    "fieldname": "paid_on",
    "fieldtype": "Date",
    "label": "Paid On",
@@ -166,7 +174,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-02 18:00:00.000000",
+ "modified": "2026-12-02 20:00:00.000000",
  "modified_by": "Administrator",
  "module": "Billing",
  "name": "GX tboindia Sales Order",

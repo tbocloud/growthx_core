@@ -114,7 +114,7 @@ class TestTboindiaSync(IntegrationTestCase):
 		row = rows[0]
 		self.assertEqual(row.status, "pending")
 		self.assertEqual(row.amount, 1180)
-		self.assertEqual(row.gross_amount, 1180)
+		self.assertEqual((row.gross_amount, row.gst_rate), (1180, 18))
 		self.assertEqual(row.plan, PLAN)
 		self.assertEqual(row.product, PRODUCT)
 		self.assertEqual(row.subscription, sub.name)
@@ -674,18 +674,19 @@ ITEM_TAXES = {
 PAID_ON = date(2026, 11, 30)
 
 
-def erpnext_totals(doc, item_taxes=ITEM_TAXES):
+def erpnext_totals(doc, item_taxes=ITEM_TAXES, charged=None):
 	"""What ERPNext's taxes_and_totals gives a one-line order: each tax row's amount on the line's net
 	amount, rounded to the paisa, at the rate the line's Item Tax Template gives that row's account
 	(_get_tax_rate), else the row's. When the rows are included in the print rate, the net amount is backed
 	out of the rate first, and the paisa or two left over goes into grand_total
-	(adjust_grand_total_for_inclusive_tax), not into the taxes."""
+	(adjust_grand_total_for_inclusive_tax), not into the taxes. `charged`: the Item Tax Template ERPNext
+	actually uses, when the item or its group lists one other than the line's."""
 	from frappe.utils import flt
 
 	(item,) = doc["items"]
 	amount = flt(item["rate"]) * flt(item["qty"])
 	taxes = doc.get("taxes") or TEMPLATES[doc["taxes_and_charges"]]  # ERPNext copies the template's rows
-	item_rates = item_taxes.get(item.get("item_tax_template")) or {}
+	item_rates = item_taxes.get(charged or item.get("item_tax_template")) or {}
 	rates = [flt(item_rates.get(t["account_head"], t["rate"])) for t in taxes]
 	inclusive = any(t.get("included_in_print_rate") for t in taxes)
 	net = amount / (1 + sum(rates) / 100) if inclusive else amount
@@ -705,8 +706,11 @@ class FakeOrders(FakeTboindia):
 	"""FakeTboindia plus Items, the GST templates, Item Tax Templates and Sales Orders (checked and totalled
 	as ERPNext does). `fail` maps a step ("find", "insert", "submit", "close") to the TboindiaError it raises."""
 
-	def __init__(self, items=(ITEM_CODE,), orders=(), templates=None, item_taxes=None, **kwargs):
+	def __init__(
+		self, items=(ITEM_CODE,), orders=(), templates=None, item_taxes=None, charged=None, **kwargs
+	):
 		super().__init__(**kwargs)
+		self.charged = charged  # an Item Tax Template tboindia's item (group) lists: ERPNext uses it
 		self.records["Item"] = [{"name": i, "item_code": i, "disabled": 0} for i in items]
 		self.records["Sales Order"] = [dict(o) for o in orders]
 		self.templates = templates or TEMPLATES
@@ -734,6 +738,8 @@ class FakeOrders(FakeTboindia):
 		if doctype == "Item Tax Template":
 			rates = self.item_taxes[name].items()
 			return {"name": name, "taxes": [{"tax_type": a, "tax_rate": r} for a, r in rates]}
+		if doctype == "Sales Order":
+			return json.loads(json.dumps(self._order(name)))
 		assert doctype == "Sales Taxes and Charges Template", doctype
 		return {"name": name, "taxes": [dict(t) for t in self.templates[name]]}
 
@@ -775,7 +781,7 @@ class FakeOrders(FakeTboindia):
 		orders = self.records["Sales Order"]
 		rec = {
 			**json.loads(json.dumps(doc)),
-			**erpnext_totals(doc, self.item_taxes),
+			**erpnext_totals(doc, self.item_taxes, self.charged),
 			"name": f"SO-{len(orders) + 1}",
 			"docstatus": 0,
 			"status": "Draft",
@@ -874,6 +880,51 @@ class TestTboindiaOrders(IntegrationTestCase):
 		order = fake.order()
 		self.assertEqual((order["items"][0]["rate"], order["grand_total"]), (1180, 1180))
 
+	def test_no_invoice_uses_the_gst_rate_at_payment_time(self):
+		self.assertEqual(self.get_row().gst_rate, 18)
+		frappe.db.set_value("GX Plan", PLAN, "gst_rate", 5)  # edited before the order is sent
+		fake = FakeOrders()
+		self.process(fake)
+		order = fake.order()
+		self.assertEqual(order["items"][0]["item_tax_template"], "GST 18% - TBO")
+		self.assertEqual((order["total_taxes_and_charges"], self.get_row().status), (180, "done"))
+
+	def test_an_order_tboindia_totals_differently_stays_a_draft(self):
+		self.plan.db_set("gst_rate", 5)
+		row = self._queue(reference="NEFT-5P")  # a 5 % plan
+		fake = FakeOrders(charged="GST 18% - TBO")  # the item's group lists GST 18%: ERPNext charges that
+		self.process(fake, row)
+		state = self.get_row(row)
+		self.assertEqual((state.status, state.tboindia_sales_order), ("failed", "SO-1"))
+		self.assertTrue(state.last_error.startswith("tax_mismatch: SO-1 "), state.last_error)
+		self.assertEqual(
+			fake.written(), [("insert", "Customer"), ("insert", "Contact"), ("insert", "Sales Order")]
+		)
+		self.assertEqual((fake.order()["docstatus"], fake.order()["status"]), (0, "Draft"))
+		self.assertEqual(len(self.alerts()), 1)
+		# the hourly retry finds the draft by its PO number: still not submitted, no second alert
+		fake.calls = []
+		self.process(fake, row)
+		self.assertEqual(fake.written(), [])
+		self.assertEqual(len(self.alerts()), 1)
+		# someone corrects the draft in tboindia: the next retry submits and closes it
+		fake.order().update(erpnext_totals(fake.order()))
+		self.process(fake, row)
+		self.assertEqual(fake.written(), [("submit", "SO-1"), ("close", "SO-1")])
+		self.assertEqual(self.get_row(row).status, "done")
+
+	def test_a_draft_with_other_totals_found_by_po_no_is_not_submitted(self):
+		made = FakeOrders()
+		made.fail = {"submit": client_module.TboindiaError("unreachable", "ReadTimeout")}
+		self.process(made)  # a draft with Core's totals
+		draft = dict(made.order(), grand_total=1179.99)
+		fake = FakeOrders(orders=[draft])
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual(fake.written(), [])
+		self.assertEqual(row.status, "failed")
+		self.assertTrue(row.last_error.startswith("tax_mismatch: SO-1 "), row.last_error)
+
 	def test_order_header_line_and_taxes(self):
 		fake = FakeOrders()
 		self.process(fake)
@@ -883,10 +934,8 @@ class TestTboindiaOrders(IntegrationTestCase):
 		line = order["items"][0]
 		self.assertEqual(line["description"], "Test · Test Growth · Monthly")
 		# the plan's GST rate through tboindia's Item Tax Template for it
-		self.assertEqual(
-			(line["item_tax_template"], json.loads(line["item_tax_rate"])),
-			("GST 18% - TBO", ITEM_TAXES["GST 18% - TBO"]),
-		)
+		self.assertEqual(line["item_tax_template"], "GST 18% - TBO")
+		self.assertNotIn("item_tax_rate", line)  # ERPNext recomputes it whatever is sent
 		self.assertEqual((order["delivery_date"], line["delivery_date"]), ("2026-11-30", "2026-11-30"))
 		self.assertEqual(order["ignore_pricing_rule"], 1)
 		self.assertNotIn("opportunity", order)
@@ -995,14 +1044,14 @@ class TestTboindiaOrders(IntegrationTestCase):
 		self.assertEqual(len(fake.records["Sales Order"]), 1)
 		self.assertEqual(self.get_row().status, "done")
 
-		key = row.key
+		made = fake.order()  # the order as tboindia holds it
 		for docstatus, status, expected in (
 			(0, "Draft", [("submit", "SO-9"), ("close", "SO-9")]),
 			(1, "To Deliver and Bill", [("close", "SO-9")]),
 			(1, "Closed", []),
 		):
 			frappe.db.set_value(sync.DOCTYPE, self.row, "status", "pending")
-			so = {"name": "SO-9", "po_no": key, "docstatus": docstatus, "status": status, "customer": "C1"}
+			so = dict(made, name="SO-9", docstatus=docstatus, status=status, customer="C1")
 			fake = FakeOrders(orders=[so])
 			self.process(fake)
 			self.assertEqual(fake.written(), expected)
@@ -1099,7 +1148,7 @@ class TestTboindiaOrders(IntegrationTestCase):
 		self.assertEqual(len(self.alerts()), 1)
 		self.assertNotIn(("insert", "Sales Order"), fake.written())
 		# no Item Tax Template for the plan's rate: stopped before anything is written
-		frappe.db.set_value("GX Plan", PLAN, "gst_rate", 12)
+		self.plan.db_set("gst_rate", 12)
 		second = self._queue(reference="NEFT-12")
 		fake = FakeOrders()
 		self.process(fake, second)
@@ -1236,15 +1285,28 @@ class TestTboindiaOrders(IntegrationTestCase):
 			sync.retry_pending()
 		self.assertEqual(seen, [rows[0]])  # the rest wait for the next hour
 
-	def test_a_job_timeout_is_raised_not_recorded(self):
+	def test_a_job_timeout_is_recorded_then_raised(self):
 		from rq.timeouts import JobTimeoutException
 
 		timeout = JobTimeoutException("Task exceeded maximum timeout value (300 seconds)")
-		with patch.object(orders, "build_order", side_effect=timeout):
-			with self.assertRaises(JobTimeoutException):
-				self.process(FakeOrders())
+		with (
+			patch.object(orders, "build_order", side_effect=timeout),
+			patch.object(frappe.db, "commit") as commit,
+		):
+			for attempt in range(1, sync.MAX_ATTEMPTS + 1):
+				commit.reset_mock()
+				with self.assertRaises(JobTimeoutException):
+					self.process(FakeOrders())
+				commit.assert_called_once_with()  # kept, though the job then dies
+				if attempt == 1:
+					row = self.get_row()
+					self.assertEqual(
+						(row.status, row.attempts, row.last_error), ("pending", 1, "job timeout")
+					)
+		# a row that always times out still reaches the cap, with one alert
 		row = self.get_row()
-		self.assertEqual((row.status, row.attempts, row.last_error), ("pending", 0, None))
+		self.assertEqual((row.status, row.attempts, len(self.alerts())), ("failed", sync.MAX_ATTEMPTS, 1))
+		self._queue(reference="NEFT-TO")  # the hourly retry stops at a timeout too
 		with (
 			patch.object(sync, "process", side_effect=timeout),
 			patch.object(frappe.db, "commit"),
@@ -1397,6 +1459,29 @@ class TestTboindiaOrderTotals(IntegrationTestCase):
 					(order["grand_total"], order["total_taxes_and_charges"], order["net_total"]),
 					(si.grand_total, si.total_taxes_and_charges, si.net_total),
 				)
+
+	def test_a_customer_in_another_state_in_tboindia_only_changes_the_split(self):
+		"""Core invoiced in-state (CGST + SGST 304.94 on ₹1,999); tboindia's customer is in Karnataka: IGST,
+		304.93 there. Same total; the order is still checked, against ERPNext's own computation."""
+		si, row = self._paid_invoice(0, 1999, {})
+		email = frappe.db.get_value(
+			"GX Account", frappe.db.get_value(sync.DOCTYPE, row, "account"), "contact_email"
+		)
+		link = [{"link_doctype": "Customer", "link_name": "C1"}]
+		fake = FakeOrders(
+			items=[f"GX-{self.PRODUCT.upper()}"],
+			customers=[{"name": "C1", "email_id": email}],
+			addresses=[{"name": "A1", "state": "Karnataka", "is_primary_address": 1, "links": link}],
+		)
+		with patch.object(client_module.Client, "from_config", return_value=fake):
+			sync.process(row)
+		self.assertEqual(frappe.db.get_value(sync.DOCTYPE, row, "status"), "done")
+		order = fake.order()
+		self.assertEqual((si.grand_total, si.total_taxes_and_charges), (1999, 304.94))
+		self.assertEqual(
+			(order["taxes_and_charges"], order["grand_total"], order["total_taxes_and_charges"]),
+			(OUT_STATE, 1999, 304.93),
+		)
 
 	def test_a_back_dated_record_payment_is_accepted(self):
 		"""Core dates the invoice the day it's made, so an earlier payment recorded today has a PO date

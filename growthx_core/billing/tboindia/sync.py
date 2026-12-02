@@ -42,10 +42,11 @@ ROW_FIELDS = [
 	"sales_invoice",
 	"key",
 	"gross_amount",
+	"gst_rate",
 	"last_error",
 ]
-# Raised, never recorded on the row: the transaction (and the row's lock) is gone, or the job is being killed.
-NOT_RECORDED = (frappe.QueryDeadlockError, frappe.QueryTimeoutError, BaseTimeoutException)
+# Raised, never recorded on the row: the database undid the transaction, the row's lock included.
+NOT_RECORDED = (frappe.QueryDeadlockError, frappe.QueryTimeoutError)
 
 
 def mode() -> str:
@@ -83,7 +84,9 @@ def queue_payment(
 			"plan": plan.name,
 			"product": plan.product,
 			"amount": amount,
-			"gross_amount": gross_amount,  # the price as it was, for an order without an invoice
+			# the price and GST rate as they were, for an order without an invoice
+			"gross_amount": gross_amount,
+			"gst_rate": plan.gst_rate,
 			"paid_on": paid_on,
 			"gateway": gateway,
 			"reference": reference,
@@ -113,8 +116,9 @@ def process(row_name: str) -> None:
 	retry) never both send it: the second one waits, then finds it `done`. Safe to repeat after a partial
 	success: an order already carrying the row's key as its PO number is finished, never made again.
 	A failure is recorded on the row (see _failed) and not raised, except NOT_RECORDED: a deadlock or lock
-	timeout (the database undid the transaction, lock included) or the job's own timeout. The row is then
-	left as it was, for the next run."""
+	timeout (the database undid the transaction, lock included), which leaves the row as it was for the
+	next run. The job's own timeout is recorded and committed, then raised: a row that always times out
+	still reaches MAX_ATTEMPTS and the alert."""
 	row = frappe.db.get_value(DOCTYPE, row_name, ROW_FIELDS, as_dict=True, for_update=True)
 	if not row or row.status == "done":
 		return
@@ -128,6 +132,13 @@ def process(row_name: str) -> None:
 			_send(client, row, dry_run, progress)
 	except NOT_RECORDED:
 		raise
+	except BaseTimeoutException as e:
+		try:
+			_failed(row, e, progress, dry_run)
+			frappe.db.commit()
+		except Exception:
+			pass  # the connection may have been mid-query: the row is left as it was
+		raise
 	except Exception as e:
 		_failed(row, e, progress, dry_run)
 
@@ -135,13 +146,12 @@ def process(row_name: str) -> None:
 def _send(client, row, dry_run: bool, progress: dict) -> None:
 	existing = _existing_order(client, row.key)
 	if existing:
-		_finish(client, row, existing, dry_run)
+		_finish(client, row, existing, dry_run, progress)
 		return
 	# What a person must fix in tboindia is checked before anything is written there.
 	item = _item(client, orders.item_code(row.product))
 	invoice = _invoice(row.sales_invoice)
-	gst_rate = invoice.gst_rate if invoice else frappe.db.get_value("GX Plan", row.plan, "gst_rate")
-	item_tax = _item_tax(client, gst_rate)
+	item_tax = _item_tax(client, _gst_rate(row, invoice))
 	account = frappe.get_doc("GX Account", row.account)
 	customer, _created = customers.resolve_customer(client, account, dry_run)
 	progress["tboindia_customer"] = customer
@@ -153,8 +163,10 @@ def _send(client, row, dry_run: bool, progress: dict) -> None:
 	if dry_run:
 		_set(row.name, status="dry_run", payload=payload, tboindia_customer=customer)
 		return
-	name = client.insert(doc)["name"]
+	draft = client.insert(doc)
+	name = draft["name"]
 	progress["tboindia_sales_order"] = name
+	_check_totals(draft, row, invoice, item_tax)
 	client.submit("Sales Order", name)
 	client.close_sales_order(name)
 	_set(row.name, status="done", payload=payload, tboindia_customer=customer, tboindia_sales_order=name)
@@ -172,8 +184,9 @@ def _existing_order(client, key: str):
 	return (live or rows or [None])[0]
 
 
-def _finish(client, row, so, dry_run: bool) -> None:
-	"""A retry after a partial success: submit and close the order already there."""
+def _finish(client, row, so, dry_run: bool, progress: dict) -> None:
+	"""A retry after a partial success: submit and close the order already there. A draft is submitted
+	only if its totals are right (see _check_totals)."""
 	steps = []
 	if so.get("docstatus") == 0:
 		steps.append("submit")
@@ -183,7 +196,11 @@ def _finish(client, row, so, dry_run: bool) -> None:
 		payload = frappe.as_json({"existing_sales_order": so["name"], "would": steps})
 		_set(row.name, status="dry_run", payload=payload, tboindia_customer=so.get("customer"))
 		return
+	progress.update(tboindia_customer=so.get("customer"), tboindia_sales_order=so["name"])
 	if "submit" in steps:
+		invoice = _invoice(row.sales_invoice)
+		item_tax = _item_tax(client, _gst_rate(row, invoice))
+		_check_totals(client.get("Sales Order", so["name"]), row, invoice, item_tax)
 		client.submit("Sales Order", so["name"])
 	if "close" in steps:
 		client.close_sales_order(so["name"])
@@ -209,6 +226,37 @@ def _item_tax(client, gst_rate) -> dict:
 		)
 	taxes = client.get("Item Tax Template", name).get("taxes") or []
 	return {"name": name, "rate": flt(gst_rate), "rates": {t["tax_type"]: flt(t["tax_rate"]) for t in taxes}}
+
+
+def _gst_rate(row, invoice):
+	"""The GST rate Core charged: its invoice's, else the plan's when it was paid."""
+	return invoice.gst_rate if invoice else flt(row.gst_rate)
+
+
+def _check_totals(order: dict, row, invoice, item_tax: dict) -> None:
+	"""Before an order is submitted: the grand total and GST tboindia computed must be Core's, to the paisa
+	(ERPNext charges another Item Tax Template than the line's when tboindia's item or item group lists
+	one). Expected: Core's invoice when the order has the invoice's GST split (In-state or Out-state), else
+	what ERPNext computes for Core's price at the rate Core charged on the order's tax rows (only the
+	CGST+SGST versus IGST split can differ then). A mismatch is `tax_mismatch`, the order left a draft."""
+	if invoice and orders.TAX_CATEGORIES.get(order.get("taxes_and_charges")) == invoice.tax_category:
+		expected = {
+			"grand_total": flt(invoice.grand_total, 2),
+			"total_taxes_and_charges": flt(invoice.total_taxes_and_charges, 2),
+		}
+	else:
+		rates = [
+			flt(item_tax["rates"].get(t.get("account_head"), t.get("rate"))) for t in order.get("taxes") or []
+		]
+		expected = orders.expected_totals(orders.gross(row, invoice), rates)
+	got = {k: flt(order.get(k), 2) for k in expected}
+	if got != expected:
+		raise TboindiaError(
+			"tax_mismatch",
+			f"{order['name']} in tboindia has total {got['grand_total']:g}, GST "
+			f"{got['total_taxes_and_charges']:g}; Core's are {expected['grand_total']:g}, "
+			f"{expected['total_taxes_and_charges']:g}. Left as a draft.",
+		)
 
 
 def _order_address(client, customer: str | None, account):
@@ -238,7 +286,10 @@ def _invoice(sales_invoice: str | None):
 	if not sales_invoice:
 		return None
 	invoice = frappe.db.get_value(
-		"Sales Invoice", sales_invoice, ["name", "posting_date", "grand_total"], as_dict=True
+		"Sales Invoice",
+		sales_invoice,
+		["name", "posting_date", "grand_total", "total_taxes_and_charges", "tax_category"],
+		as_dict=True,
 	)
 	if not invoice:
 		return None
@@ -270,6 +321,8 @@ def _failed(row, error: Exception, progress: dict, dry_run: bool) -> None:
 	MAX_ATTEMPTS: a row stuck on one error mustn't keep the payments alarm red for hours."""
 	if isinstance(error, TboindiaError):
 		kind, message, trace = error.kind, error.message, ""
+	elif isinstance(error, BaseTimeoutException):
+		kind, message, trace = "job timeout", "", ""
 	else:
 		kind, message, trace = type(error).__name__, str(error), "\n" + frappe.get_traceback()
 	last_error = (f"{kind}: {message}" if message else kind)[:MAX_ERROR]

@@ -7,21 +7,22 @@ into or out of the grand total (₹10 in-state: ₹8.47 + ₹0.76 + ₹0.76, gra
 GST added on top gives that, so the order's line carries the GST-inclusive price and tboindia's own GST
 template rows, marked included in the print rate, with tboindia's Item Tax Template for the GST rate on the
 line (as Core's invoice has Core's): tboindia's ERPNext then makes the same computation as Core's did.
+ERPNext can still charge another Item Tax Template (one tboindia's item or item group lists), so the totals
+tboindia computed are checked before an order is submitted (sync._check_totals, expected_totals).
 """
-
-import json
 
 import frappe
 from frappe.utils import flt, getdate
 
 from growthx_core.billing.tboindia.client import TboindiaError
-from growthx_core.partners import commissions
 
 COMPANY = "TBO TEAM BACK OFFICE INTERNATIONAL LLP"
 COMPANY_STATE = "Kerala"
 COMPANY_STATE_CODE = "32"  # Kerala's GST state code, a GSTIN's first two digits
 IN_STATE = "Output GST In-state - TBO"
 OUT_STATE = "Output GST Out-state - TBO"
+# Core's invoices name the same split by tax category (growthx_core.setup.gst).
+TAX_CATEGORIES = {IN_STATE: "In-State", OUT_STATE: "Out-State"}
 PERIODS = {"one_time": "Lifetime", "month": "Monthly", "year": "Yearly"}
 REMARK = (
 	"GrowthX payment {gateway} {reference}; GST invoice {invoice} issued by GrowthX Core. "
@@ -77,27 +78,35 @@ def inclusive_taxes(template: str, rows: list, item_tax: dict) -> list[dict]:
 	]
 
 
+def gross(row, invoice) -> float:
+	"""The order's price, GST included: Core's invoice total, else the plan's price when it was paid."""
+	return flt(invoice["grand_total"] if invoice else row.gross_amount, 2)
+
+
+def expected_totals(gross_price, rates) -> dict:
+	"""What ERPNext computes for one line at `gross_price` (GST included) with inclusive tax rows charged at
+	`rates` (taxes_and_totals): the net amount backed out, each row's tax on it rounded to the paisa, and
+	the paisa or two left over put into the grand total (adjust_grand_total_for_inclusive_tax)."""
+	net = gross_price / (1 + sum(rates) / 100)
+	net_total = flt(net, 2)
+	last_total = flt(net_total + sum(flt(rate / 100 * net, 2) for rate in rates), 2)
+	diff = flt(gross_price - last_total, 2)
+	diff = diff if abs(diff) <= 0.05 else 0
+	grand_total = flt(last_total + diff, 2)
+	return {"grand_total": grand_total, "total_taxes_and_charges": flt(grand_total - net_total - diff, 2)}
+
+
 def build_order(row, customer, invoice, template, taxes, item_tax, address=None, item=None) -> dict:
 	"""The Sales Order for `Client.insert`.
 
-	row: the GX tboindia Sales Order row; customer: tboindia's Customer (None in a dry run that would create
+	row: the GX tboindia Sales Order row (gross_amount: the price without an invoice); customer: tboindia's Customer (None in a dry run that would create
 	it); invoice: Core's Sales Invoice (grand_total, posting_date) or None; template: tboindia's GST template
 	for the order's address (template_for) and taxes: its rows; item_tax: tboindia's Item Tax Template for
 	the GST rate ({"name", "rate", "rates": {account: rate}}); address: the address in tboindia;
 	item: tboindia's Item name (default `GX-<PRODUCT>`)."""
-	plan = frappe.db.get_value(
-		"GX Plan",
-		row.plan,
-		["plan_name", "billing_interval", "price", "gst_included", "gst_rate"],
-		as_dict=True,
-	)
+	plan = frappe.db.get_value("GX Plan", row.plan, ["plan_name", "billing_interval"], as_dict=True)
 	product = frappe.db.get_value("GX Product", row.product, "product_name") or row.product
 	period = PERIODS.get(plan.billing_interval, plan.billing_interval)
-	if invoice:
-		rate = flt(invoice["grand_total"], 2)
-	else:
-		# The price when the payment was made (a row queued before that was kept: the plan's price now).
-		rate = flt(row.get("gross_amount"), 2) or commissions.to_rupees(commissions.plan_gross_paise(plan))
 	paid_on = getdate(row.paid_on)
 	po_date = getdate(invoice["posting_date"]) if invoice else paid_on
 	# Core dates its invoice the day it's made, which can be after the payment (a Record payment for an
@@ -119,13 +128,12 @@ def build_order(row, customer, invoice, template, taxes, item_tax, address=None,
 			{
 				"item_code": item or item_code(row.product),
 				"qty": 1,
-				"rate": rate,
+				"rate": gross(row, invoice),
 				"description": f"{product} · {plan.plan_name} · {period}",
 				"delivery_date": delivery,
+				# ERPNext keeps it unless tboindia's item or item group lists others (then it charges one of
+				# those, whatever is sent): the totals are checked before submitting
 				"item_tax_template": item_tax["name"],
-				# as ERPNext stores it from the template; sent too, so an Item Tax Template that tboindia's
-				# item or item group lists can't change the rates checked above
-				"item_tax_rate": json.dumps(item_tax["rates"]),
 			}
 		],
 		"terms": remark(row),
