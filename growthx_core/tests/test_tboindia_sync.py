@@ -106,11 +106,10 @@ class TestTboindiaSync(IntegrationTestCase):
 		self.assertEqual(row.subscription, sub.name)
 		self.assertEqual(row.reference, "UTR-1")
 		self.assertEqual(row.key, f"GX-PAY-{row.name}")
+		self.enqueue_mock.assert_not_called()  # only once the payment commits
+		frappe.db.after_commit.run()
 		self.enqueue_mock.assert_called_once_with(
-			"growthx_core.billing.tboindia.sync.process",
-			row_name=row.name,
-			enqueue_after_commit=True,
-			queue="short",
+			"growthx_core.billing.tboindia.sync.process", row_name=row.name, queue="short"
 		)
 		# Part of the payment's transaction: undone with it.
 		frappe.db.rollback()
@@ -152,3 +151,29 @@ class TestTboindiaSync(IntegrationTestCase):
 		with patch("requests.Session.request", side_effect=fail):
 			self._pay()
 		self.assertEqual(len(self._rows()), 1)
+
+	def test_a_bad_plan_price_never_blocks_the_payment(self):
+		set_mode("on")
+		started = frappe.utils.now_datetime()
+		account = frappe.get_doc("GX Account", self.account)
+		with patch("growthx_core.partners.commissions.plan_gross_paise", side_effect=ValueError("bad price")):
+			payments.apply_payment(account, self.plan, "UTR-2", date.today(), "manual", sales_invoice=None)
+		self.assertEqual(
+			frappe.db.get_value("GX Subscription", {"account": self.account}, "status"), "active"
+		)
+		self.assertEqual(self._rows(), [])
+		self.assertEqual(
+			len(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)})), 1
+		)
+
+	def test_an_enqueue_failure_at_commit_never_fails_the_payment(self):
+		set_mode("on")
+		started = frappe.utils.now_datetime()
+		self.enqueue_mock.side_effect = ConnectionError("redis down")
+		self._pay()
+		frappe.db.after_commit.run()  # what the payment's commit does; must not raise
+		rows = self._rows()
+		self.assertEqual([r.status for r in rows], ["pending"])
+		self.assertEqual(
+			len(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)})), 1
+		)

@@ -189,8 +189,6 @@ def _queue_tboindia_order(account, sub_name, plan, reference, paid_on, gateway, 
 	"""Queue the payment for tboindia (growthx_core.billing.tboindia.sync). No call to tboindia is made here,
 	and a problem queueing it never stops the payment: it goes to the Error Log and is swallowed. Only a
 	deadlock is raised (the database has undone the whole payment, savepoint included)."""
-	if amount is None:
-		amount = commissions.to_rupees(commissions.plan_gross_paise(plan))
 	try:
 		frappe.db.savepoint("gx_tboindia")
 		tboindia_sync.queue_payment(

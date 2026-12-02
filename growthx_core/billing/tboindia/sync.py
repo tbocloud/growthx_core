@@ -7,6 +7,8 @@ touches a customer's payment.
 
 import frappe
 
+from growthx_core.partners import commissions
+
 SETTINGS = "GX Billing Settings"
 DOCTYPE = "GX tboindia Sales Order"
 ALERT = "GrowthX: tboindia sales order failed"
@@ -33,6 +35,8 @@ def queue_payment(
 	Returns the row name (the existing one when the payment was queued before), or None when the switch is off."""
 	if mode() == "off":
 		return None
+	if amount is None:
+		amount = commissions.to_rupees(commissions.plan_gross_paise(plan))
 	if sales_invoice:
 		existing = frappe.db.get_value(DOCTYPE, {"key": sales_invoice})
 		if existing:
@@ -53,13 +57,17 @@ def queue_payment(
 			"status": "pending",
 		}
 	).insert(ignore_permissions=True)
-	frappe.enqueue(
-		"growthx_core.billing.tboindia.sync.process",
-		row_name=row.name,
-		enqueue_after_commit=True,
-		queue="short",
-	)
+	# Our own after-commit callback, so a queue that is down can't turn a committed payment into an error.
+	frappe.db.after_commit.add(lambda: _enqueue(row.name))
 	return row.name
+
+
+def _enqueue(row_name: str) -> None:
+	try:
+		frappe.enqueue("growthx_core.billing.tboindia.sync.process", row_name=row_name, queue="short")
+	except Exception:
+		# The row stays pending; the hourly retry picks it up.
+		frappe.log_error(title=ALERT, message=f"{row_name} not queued\n{frappe.get_traceback()}")
 
 
 def process(row_name: str) -> None:
