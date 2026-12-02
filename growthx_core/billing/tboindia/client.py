@@ -13,7 +13,7 @@ CLOSE_METHOD = "erpnext.selling.doctype.sales_order.sales_order.update_status"
 
 
 class TboindiaError(Exception):
-	"""kind: not_configured, unreachable, refused, ambiguous_customer or item_missing."""
+	"""kind: not_configured, unreachable, refused, ambiguous_customer, item_missing or tax_mismatch."""
 
 	def __init__(self, kind, message=""):
 		super().__init__(f"{kind}: {message}" if message else kind)

@@ -1,7 +1,10 @@
-"""Queueing a payment for tboindia: the switch, one row per payment inside the payment's transaction,
-a failure never stopping the payment, and no call to tboindia while a payment is applied."""
+"""Recording payments in tboindia: the switch, one queue row per payment inside the payment's transaction,
+a failure never stopping the payment and no call to tboindia while a payment is applied; the REST client;
+finding or creating the customer; the Sales Order (totals equal to Core's invoice), sent, submitted and
+closed once, with retries, alerts and dry runs."""
 
 import json
+import unittest
 from datetime import date
 from unittest.mock import patch
 
@@ -11,7 +14,8 @@ from frappe.tests import IntegrationTestCase
 from growthx_core import accounts
 from growthx_core.billing import payments
 from growthx_core.billing.tboindia import client as client_module
-from growthx_core.billing.tboindia import sync
+from growthx_core.billing.tboindia import customers, orders, sync
+from growthx_core.tests import test_checkout_payu as checkout
 
 PREFIX = "gx-tbo-test"
 PRODUCT = f"{PREFIX}-product"
@@ -22,44 +26,51 @@ def set_mode(value):
 	frappe.db.set_single_value(sync.SETTINGS, "tboindia_sales_orders", value)
 
 
+def make_fixture():
+	"""A product, its ₹1,180 monthly plan (GST included) and a trialing customer account.
+	Returns (plan doc, account name)."""
+	frappe.get_doc(
+		{"doctype": "GX Product", "slug": PRODUCT, "product_name": "Test", "availability": "available"}
+	).insert()
+	plan = frappe.get_doc(
+		{
+			"doctype": "GX Plan",
+			"plan_id": PLAN,
+			"product": PRODUCT,
+			"plan_name": "Test Growth",
+			"billing_interval": "month",
+			"price": 1180,
+			"gst_included": 1,
+			"gst_rate": 18,
+			"is_active": 1,
+		}
+	).insert()
+	user, _ = accounts.create_customer_account(
+		email=f"{PREFIX}-cust@example.com",
+		full_name="Cust Omer",
+		company="Customer tbo",
+		password="Long-Enough-Pass-91",
+	)
+	account = frappe.db.get_value("GX Account", {"user": user})
+	frappe.get_doc(
+		{
+			"doctype": "GX Subscription",
+			"account": account,
+			"plan": PLAN,
+			"product": PRODUCT,
+			"status": "trialing",
+			"price": 1180,
+			"gst_included": 1,
+			"gst_rate": 18,
+		}
+	).insert(ignore_permissions=True)
+	return plan, account
+
+
 class TestTboindiaSync(IntegrationTestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
-		frappe.get_doc(
-			{"doctype": "GX Product", "slug": PRODUCT, "product_name": "Test", "availability": "available"}
-		).insert()
-		self.plan = frappe.get_doc(
-			{
-				"doctype": "GX Plan",
-				"plan_id": PLAN,
-				"product": PRODUCT,
-				"plan_name": "Test Growth",
-				"billing_interval": "month",
-				"price": 1180,
-				"gst_included": 1,
-				"gst_rate": 18,
-				"is_active": 1,
-			}
-		).insert()
-		user, _ = accounts.create_customer_account(
-			email=f"{PREFIX}-cust@example.com",
-			full_name="Cust Omer",
-			company="Customer tbo",
-			password="Long-Enough-Pass-91",
-		)
-		self.account = frappe.db.get_value("GX Account", {"user": user})
-		frappe.get_doc(
-			{
-				"doctype": "GX Subscription",
-				"account": self.account,
-				"plan": PLAN,
-				"product": PRODUCT,
-				"status": "trialing",
-				"price": 1180,
-				"gst_included": 1,
-				"gst_rate": 18,
-			}
-		).insert(ignore_permissions=True)
+		self.plan, self.account = make_fixture()
 		self.before = set(frappe.get_all(sync.DOCTYPE, pluck="name"))
 		self.enqueue = patch("frappe.enqueue")
 		self.enqueue_mock = self.enqueue.start()
@@ -609,3 +620,620 @@ class TestTboindiaCustomers(IntegrationTestCase):
 				]
 			)
 		)
+
+
+# ---------------------------------------------------------------- orders and sync (Task 4)
+
+ITEM_CODE = f"GX-{PRODUCT.upper()}"
+IN_STATE = "Output GST In-state - TBO"
+OUT_STATE = "Output GST Out-state - TBO"
+# tboindia's GST templates as India Compliance makes them: GST added on top of the rate.
+TEMPLATES = {
+	IN_STATE: [
+		{
+			"idx": 1,
+			"charge_type": "On Net Total",
+			"account_head": "Output Tax SGST - TBO",
+			"description": "SGST",
+			"rate": 9,
+			"cost_center": "Main - TBO",
+			"included_in_print_rate": 0,
+		},
+		{
+			"idx": 2,
+			"charge_type": "On Net Total",
+			"account_head": "Output Tax CGST - TBO",
+			"description": "CGST",
+			"rate": 9,
+			"cost_center": "Main - TBO",
+			"included_in_print_rate": 0,
+		},
+	],
+	OUT_STATE: [
+		{
+			"idx": 1,
+			"charge_type": "On Net Total",
+			"account_head": "Output Tax IGST - TBO",
+			"description": "IGST",
+			"rate": 18,
+			"cost_center": "Main - TBO",
+			"included_in_print_rate": 0,
+		}
+	],
+}
+PAID_ON = date(2026, 11, 30)
+
+
+def erpnext_totals(doc):
+	"""What ERPNext's taxes_and_totals gives a one-line order: each tax row's amount on the line's net
+	amount, rounded to the paisa. When the rows are included in the print rate, the net amount is backed
+	out of the rate first, and the paisa or two left over goes into grand_total
+	(adjust_grand_total_for_inclusive_tax), not into the taxes."""
+	from frappe.utils import flt
+
+	(item,) = doc["items"]
+	amount = flt(item["rate"]) * flt(item["qty"])
+	taxes = doc.get("taxes") or TEMPLATES[doc["taxes_and_charges"]]  # ERPNext copies the template's rows
+	inclusive = any(t.get("included_in_print_rate") for t in taxes)
+	net = amount / (1 + sum(flt(t["rate"]) for t in taxes) / 100) if inclusive else amount
+	net_total = flt(net, 2)
+	last_total = flt(net_total + sum(flt(flt(t["rate"]) / 100 * net, 2) for t in taxes), 2)
+	diff = flt(amount - last_total, 2) if inclusive else 0
+	diff = diff if abs(diff) <= 0.05 else 0
+	grand_total = flt(last_total + diff, 2)
+	return {
+		"net_total": net_total,
+		"total_taxes_and_charges": flt(grand_total - net_total - diff, 2),
+		"grand_total": grand_total,
+	}
+
+
+class FakeOrders(FakeTboindia):
+	"""FakeTboindia plus Items, the GST templates and Sales Orders (totals computed as ERPNext does).
+	`fail` maps a step ("find", "insert", "submit", "close") to the TboindiaError it raises."""
+
+	def __init__(self, items=(ITEM_CODE,), orders=(), templates=None, **kwargs):
+		super().__init__(**kwargs)
+		self.records["Item"] = [{"name": i, "item_code": i, "disabled": 0} for i in items]
+		self.records["Sales Order"] = [dict(o) for o in orders]
+		self.templates = templates or TEMPLATES
+		self.fail = {}
+		self.closed = False
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, *exc):
+		self.closed = True
+
+	def _step(self, step):
+		if step in self.fail:
+			raise self.fail[step]
+
+	def find(self, doctype, filters, fields, limit=5):
+		self._step("find")
+		return super().find(doctype, filters, fields, limit)
+
+	def get(self, doctype, name):
+		assert doctype == "Sales Taxes and Charges Template", doctype
+		self.calls.append(("get", name))
+		return {"name": name, "taxes": [dict(t) for t in self.templates[name]]}
+
+	def insert(self, doc):
+		if doc["doctype"] != "Sales Order":
+			return super().insert(doc)
+		self.calls.append(("insert", "Sales Order"))
+		self._step("insert")
+		self.inserted.append(doc)
+		orders = self.records["Sales Order"]
+		rec = {
+			**json.loads(json.dumps(doc)),
+			**erpnext_totals(doc),
+			"name": f"SO-{len(orders) + 1}",
+			"docstatus": 0,
+			"status": "Draft",
+		}
+		orders.append(rec)
+		return dict(rec)
+
+	def _order(self, name):
+		return next(o for o in self.records["Sales Order"] if o["name"] == name)
+
+	def submit(self, doctype, name):
+		assert doctype == "Sales Order", doctype
+		self.calls.append(("submit", name))
+		self._step("submit")
+		self._order(name).update(docstatus=1, status="To Deliver and Bill")
+
+	def close_sales_order(self, name):
+		self.calls.append(("close", name))
+		self._step("close")
+		self._order(name)["status"] = "Closed"
+
+	def written(self):
+		return [c for c in self.calls if c[0] not in ("find", "get")]
+
+	def order(self):
+		(order,) = self.records["Sales Order"]
+		return order
+
+
+class TestTboindiaOrders(IntegrationTestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		self.started = frappe.utils.now_datetime()
+		self.plan, self.account = make_fixture()
+		set_mode("on")
+		self.details = {"complete": False, "billingName": None, "address": None, "gstin": None}
+		self.patches = [
+			patch("frappe.enqueue"),
+			patch.object(customers.billing_details, "get", side_effect=lambda account: self.details),
+		]
+		for p in self.patches:
+			p.start()
+		self.row = self._queue()
+
+	def tearDown(self):
+		for p in reversed(self.patches):
+			p.stop()
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def _queue(self, reference="NEFT-1", amount=1180):
+		account = frappe.get_doc("GX Account", self.account)
+		sub = frappe.db.get_value("GX Subscription", {"account": self.account})
+		return sync.queue_payment(account, sub, self.plan, reference, PAID_ON, "manual", amount, None)
+
+	def process(self, fake, row=None):
+		with patch.object(client_module.Client, "from_config", return_value=fake):
+			sync.process(row or self.row)
+
+	def retry(self, fake):
+		with (
+			patch.object(client_module.Client, "from_config", return_value=fake),
+			patch.object(frappe.db, "commit"),  # the job commits between rows: keep the test rollback-able
+		):
+			sync.retry_pending()
+
+	def get_row(self, row=None):
+		return frappe.db.get_value(sync.DOCTYPE, row or self.row, ["*"], as_dict=True)
+
+	def alerts(self):
+		return frappe.get_all(
+			"Error Log", {"method": sync.ALERT, "creation": (">=", self.started)}, pluck="name"
+		)
+
+	def test_record_payment_without_invoice_uses_plan_price(self):
+		row = self._queue(reference="NEFT-2", amount=1000)  # the admin typed less; the order follows the plan
+		fake = FakeOrders()
+		self.process(fake, row)
+		order = fake.order()
+		self.assertEqual(
+			(order["po_no"], order["po_date"], order["transaction_date"], order["delivery_date"]),
+			(f"GX-PAY-{row}", "2026-11-30", "2026-11-30", "2026-11-30"),
+		)
+		(line,) = order["items"]
+		self.assertEqual((line["item_code"], line["qty"], line["rate"]), (ITEM_CODE, 1, 1180))
+		self.assertEqual(
+			(order["net_total"], order["total_taxes_and_charges"], order["grand_total"]), (1000, 180, 1180)
+		)
+		self.assertEqual(order["taxes_and_charges"], IN_STATE)
+
+	def test_order_header_line_and_taxes(self):
+		fake = FakeOrders()
+		self.process(fake)
+		order = fake.order()
+		self.assertEqual(order["company"], "TBO TEAM BACK OFFICE INTERNATIONAL LLP")
+		self.assertEqual(order["customer"], "CUST-1")
+		self.assertEqual(order["items"][0]["description"], "Test · Test Growth · Monthly")
+		self.assertEqual(order["ignore_pricing_rule"], 1)
+		self.assertNotIn("opportunity", order)
+		self.assertNotIn("selling_price_list", order)
+		self.assertNotIn("customer_address", order)  # the new customer has no address
+		# tboindia's template rows, with GST inside the rate like Core's invoice
+		self.assertEqual(
+			order["taxes"],
+			[
+				{
+					"charge_type": "On Net Total",
+					"account_head": "Output Tax SGST - TBO",
+					"description": "SGST",
+					"rate": 9,
+					"cost_center": "Main - TBO",
+					"included_in_print_rate": 1,
+				},
+				{
+					"charge_type": "On Net Total",
+					"account_head": "Output Tax CGST - TBO",
+					"description": "CGST",
+					"rate": 9,
+					"cost_center": "Main - TBO",
+					"included_in_print_rate": 1,
+				},
+			],
+		)
+		for interval, label in (("one_time", "Lifetime"), ("year", "Yearly")):
+			frappe.db.set_value("GX Plan", PLAN, "billing_interval", interval)
+			row = frappe.db.get_value(sync.DOCTYPE, self.row, ["*"], as_dict=True)
+			doc = orders.build_order(row, "C1", None, None, TEMPLATES[IN_STATE])
+			self.assertEqual(doc["items"][0]["description"], f"Test · Test Growth · {label}")
+
+	def test_template_follows_the_customers_address_in_tboindia(self):
+		email = frappe.db.get_value("GX Account", self.account, "contact_email")
+		link = [{"link_doctype": "Customer", "link_name": "C1"}]
+		karnataka = {"name": "A2", "state": "Karnataka", "is_primary_address": 1, "links": link}
+		kerala = {"name": "A1", "state": "Kerala", "is_primary_address": 0, "links": link}
+		cases = (
+			([kerala, karnataka], OUT_STATE, "A2"),  # the primary address
+			([kerala], IN_STATE, "A1"),  # else the one there is
+			([dict(karnataka, disabled=1)], IN_STATE, None),  # a disabled one doesn't count
+			([], IN_STATE, None),  # no address: in-state
+		)
+		for addresses, template, address in cases:
+			frappe.db.set_value(sync.DOCTYPE, self.row, "status", "pending")
+			fake = FakeOrders(customers=[{"name": "C1", "email_id": email}], addresses=addresses)
+			self.process(fake)
+			order = fake.order()
+			self.assertEqual((order["taxes_and_charges"], order.get("customer_address")), (template, address))
+		self.assertEqual(orders.template_for("Kerala"), IN_STATE)
+		self.assertEqual(orders.template_for("Tamil Nadu"), OUT_STATE)
+		self.assertEqual(orders.template_for(None), IN_STATE)
+
+	def test_submit_then_close_and_done(self):
+		fake = FakeOrders()
+		self.process(fake)
+		self.assertEqual(
+			fake.written(),
+			[
+				("insert", "Customer"),
+				("insert", "Contact"),
+				("insert", "Sales Order"),
+				("submit", "SO-1"),
+				("close", "SO-1"),
+			],
+		)
+		row = self.get_row()
+		self.assertEqual(
+			(row.status, row.tboindia_sales_order, row.tboindia_customer, row.attempts),
+			("done", "SO-1", "CUST-1", 0),
+		)
+		self.assertEqual(json.loads(row.payload)["po_no"], row.key)
+		self.assertEqual(fake.order()["status"], "Closed")
+		self.assertTrue(fake.closed)
+		fake.calls = []
+		self.process(fake)  # done: never sent again
+		self.assertEqual(fake.calls, [])
+
+	def test_retry_finishes_a_half_done_order(self):
+		fake = FakeOrders()
+		fake.fail = {"submit": client_module.TboindiaError("unreachable", "ReadTimeout")}
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, row.tboindia_sales_order), ("pending", 1, "SO-1"))
+		fake.fail, fake.calls = {}, []
+		self.process(fake)
+		self.assertEqual(fake.written(), [("submit", "SO-1"), ("close", "SO-1")])
+		self.assertEqual(len(fake.records["Sales Order"]), 1)
+		self.assertEqual(self.get_row().status, "done")
+
+		key = row.key
+		for docstatus, status, expected in (
+			(0, "Draft", [("submit", "SO-9"), ("close", "SO-9")]),
+			(1, "To Deliver and Bill", [("close", "SO-9")]),
+			(1, "Closed", []),
+		):
+			frappe.db.set_value(sync.DOCTYPE, self.row, "status", "pending")
+			so = {"name": "SO-9", "po_no": key, "docstatus": docstatus, "status": status, "customer": "C1"}
+			fake = FakeOrders(orders=[so])
+			self.process(fake)
+			self.assertEqual(fake.written(), expected)
+			row = self.get_row()
+			self.assertEqual(
+				(row.status, row.tboindia_sales_order, row.tboindia_customer), ("done", "SO-9", "C1")
+			)
+
+	def test_row_already_done_under_lock_is_skipped(self):
+		real = frappe.db.get_value
+		locked = []
+
+		def spy(doctype, *args, **kwargs):
+			if doctype == sync.DOCTYPE and kwargs.get("for_update"):
+				locked.append(args[0])
+			return real(doctype, *args, **kwargs)
+
+		never = patch.object(
+			client_module.Client, "from_config", side_effect=AssertionError("must not call tboindia")
+		)
+		frappe.db.set_value(sync.DOCTYPE, self.row, "status", "done")
+		with never, patch.object(frappe.db, "get_value", side_effect=spy):
+			sync.process(self.row)
+		self.assertEqual(locked, [self.row])  # the status is read under the row's lock
+		for status, current in (("dry_run", "dry_run"), ("pending", "off")):
+			frappe.db.set_value(sync.DOCTYPE, self.row, "status", status)
+			set_mode(current)
+			with never:
+				sync.process(self.row)
+			self.assertEqual((self.get_row().status, self.get_row().attempts), (status, 0))
+
+	def test_unreachable_stays_pending_then_fails_at_cap_with_alert(self):
+		fake = FakeOrders()
+		fake.fail = {"find": client_module.TboindiaError("unreachable", "HTTP 502")}
+		for attempt in range(1, sync.MAX_ATTEMPTS):
+			self.process(fake)
+			row = self.get_row()
+			self.assertEqual(
+				(row.status, row.attempts, row.last_error), ("pending", attempt, "unreachable: HTTP 502")
+			)
+		self.assertEqual(self.alerts(), [])
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts), ("failed", sync.MAX_ATTEMPTS))
+		self.assertEqual(len(self.alerts()), 1)
+		fake.fail, fake.calls = {}, []
+		self.retry(fake)  # given up: the hourly job leaves it alone
+		self.assertEqual(fake.calls, [])
+
+	def test_an_unexpected_error_is_recorded_and_retried(self):
+		with patch.object(orders, "build_order", side_effect=ValueError("boom")):
+			self.process(FakeOrders())
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, row.last_error), ("pending", 1, "ValueError: boom"))
+		self.assertEqual(self.alerts(), [])
+		# a deadlock undid the transaction and its lock: raised, the row isn't written unlocked
+		clash = frappe.QueryDeadlockError("Deadlock found when trying to get lock")
+		with patch.object(customers, "resolve_customer", side_effect=clash):
+			with self.assertRaises(frappe.QueryDeadlockError):
+				self.process(FakeOrders())
+		self.assertEqual(self.get_row().attempts, 1)
+
+	def test_ambiguous_and_item_missing_fail_now_with_alert(self):
+		name = frappe.db.get_value("GX Account", self.account, "account_name")
+		fake = FakeOrders(customers=[{"name": "C1", "customer_name": name}])
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts), ("failed", 1))
+		self.assertTrue(row.last_error.startswith("ambiguous_customer: "), row.last_error)
+		self.assertEqual(len(self.alerts()), 1)
+		self.assertEqual(fake.written(), [])
+
+		second = self._queue(reference="NEFT-3")
+		fake = FakeOrders(items=())
+		self.process(fake, second)
+		row = self.get_row(second)
+		self.assertEqual((row.status, row.attempts), ("failed", 1))
+		self.assertEqual(row.last_error, f"item_missing: {ITEM_CODE} isn't in tboindia")
+		self.assertEqual(len(self.alerts()), 2)
+		self.assertEqual(fake.written(), [])  # checked before any customer is made
+
+		fake = FakeOrders()  # both fixed in tboindia: the hourly retry still takes failed rows
+		self.retry(fake)
+		self.assertEqual([self.get_row(r).status for r in (self.row, second)], ["done", "done"])
+
+	def test_a_template_that_doesnt_charge_the_plans_gst_fails_now(self):
+		five = {IN_STATE: [dict(TEMPLATES[IN_STATE][0], rate=2.5), dict(TEMPLATES[IN_STATE][1], rate=2.5)]}
+		fake = FakeOrders(templates=five)
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts), ("failed", 1))
+		self.assertTrue(row.last_error.startswith("tax_mismatch: "), row.last_error)
+		self.assertEqual(len(self.alerts()), 1)
+		self.assertNotIn(("insert", "Sales Order"), fake.written())
+
+	def test_dry_run_stores_payload_and_writes_nothing(self):
+		set_mode("dry_run")
+		self.details = {
+			"complete": True,
+			"billingName": None,
+			"address": dict(BILLING_ADDRESS, state="Karnataka"),
+			"gstin": None,
+		}
+		fake = FakeOrders()
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual((row.status, row.attempts, row.tboindia_sales_order), ("dry_run", 0, None))
+		payload = json.loads(row.payload)
+		self.assertEqual(
+			(payload["customer"], payload["po_no"], payload["items"][0]["rate"]), (None, row.key, 1180)
+		)
+		# a customer it would create: the state Core holds picks the template
+		self.assertEqual(payload["taxes_and_charges"], OUT_STATE)
+		self.assertEqual(fake.written(), [])
+		self.assertIn(("get", OUT_STATE), fake.calls)
+		fake.calls = []
+		self.process(fake)  # still a dry run: not processed again
+		self.assertEqual(fake.calls, [])
+
+	def test_mode_on_resends_dry_run_rows(self):
+		set_mode("dry_run")
+		fake = FakeOrders()
+		self.process(fake)
+		self.assertEqual(self.get_row().status, "dry_run")
+		fake.calls = []
+		self.retry(fake)  # still a dry run: dry_run rows aren't taken
+		self.assertEqual(fake.calls, [])
+		set_mode("on")
+		self.retry(fake)
+		self.assertEqual(self.get_row().status, "done")
+		self.assertIn(("insert", "Sales Order"), fake.written())
+
+	def test_retry_pending_takes_the_oldest_first_and_at_most_a_batch(self):
+		rows = [self.row] + [self._queue(reference=f"NEFT-R{i}") for i in range(4)]
+		frappe.db.delete(sync.DOCTYPE, {"name": ("not in", rows)})  # only this test's rows
+		frappe.db.set_value(sync.DOCTYPE, rows[1], "attempts", sync.MAX_ATTEMPTS)
+		frappe.db.set_value(sync.DOCTYPE, rows[2], "status", "done")
+		frappe.db.set_value(sync.DOCTYPE, rows[3], "status", "failed")
+		seen = []
+		with (
+			patch.object(sync, "process", side_effect=seen.append),
+			patch.object(sync, "BATCH", 2),
+			patch.object(frappe.db, "commit") as commit,
+		):
+			sync.retry_pending()
+			self.assertEqual(seen, [rows[0], rows[3]])
+			self.assertGreaterEqual(commit.call_count, 2)
+			seen.clear()
+			set_mode("off")
+			sync.retry_pending()
+			self.assertEqual(seen, [])
+
+	def test_retry_pending_goes_on_after_a_row_that_raised(self):
+		second, third = self._queue(reference="NEFT-4"), self._queue(reference="NEFT-5")
+		frappe.db.delete(sync.DOCTYPE, {"name": ("not in", [self.row, second, third])})
+		seen = []
+		raises = {self.row: RuntimeError("boom"), second: frappe.QueryTimeoutError("Lock wait timeout")}
+
+		def process(name):
+			seen.append(name)
+			if name in raises:
+				raise raises[name]
+
+		with (
+			patch.object(sync, "process", side_effect=process),
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.db, "rollback") as rollback,
+		):
+			sync.retry_pending()
+		self.assertEqual(seen, [self.row, second, third])
+		self.assertEqual(rollback.call_count, 2)
+		self.assertEqual(len(self.alerts()), 1)  # a row another worker holds isn't an alert
+
+	def test_remark_text_exact(self):
+		row = frappe._dict(gateway="payu", reference="TXN-1", sales_invoice="GX/26-27/0016")
+		self.assertEqual(
+			orders.remark(row),
+			"GrowthX payment payu TXN-1; GST invoice GX/26-27/0016 issued by GrowthX Core. "
+			"Record only: do not invoice.",
+		)
+		fake = FakeOrders()
+		self.process(fake)
+		self.assertEqual(
+			fake.order()["terms"],
+			"GrowthX payment manual NEFT-1; GST invoice none issued by GrowthX Core. "
+			"Record only: do not invoice.",
+		)
+
+	def test_hourly_hook(self):
+		from growthx_core import hooks
+
+		self.assertIn("growthx_core.billing.tboindia.sync.retry_pending", hooks.scheduler_events["hourly"])
+
+
+@unittest.skipUnless(checkout.IC, "GST invoices need India Compliance (CI installs it)")
+class TestTboindiaOrderTotals(IntegrationTestCase):
+	"""The order's totals against Core's real GST invoices (made the way checkout makes them)."""
+
+	PRODUCT = "gx-tbo-totals"
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		frappe.set_user("Administrator")
+		checkout.ensure_erpnext_company()
+		checkout.ensure_gst_company()
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		self.patches = [
+			patch.dict(frappe.local.conf, {"growthx_company": checkout.COMPANY}),
+			patch("frappe.enqueue"),
+		]
+		for p in self.patches:
+			p.start()
+		set_mode("on")
+		frappe.get_doc(
+			{
+				"doctype": "GX Product",
+				"slug": self.PRODUCT,
+				"product_name": "Totals",
+				"availability": "available",
+			}
+		).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Item",
+				"item_code": "GX-TBO-TOTALS-CORE",
+				"item_name": "Totals",
+				"item_group": "Services",
+				"stock_uom": "Nos",
+				"is_stock_item": 0,
+				**checkout.item_gst(),
+			}
+		).insert()
+
+	def tearDown(self):
+		for p in reversed(self.patches):
+			p.stop()
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def _paid_invoice(self, i, price, billing):
+		"""Core's GST invoice for a plan at `price` and the queue row for its payment."""
+		from growthx_core.billing import billing_details, payu, tax_invoice
+
+		plan = frappe.get_doc(
+			{
+				"doctype": "GX Plan",
+				"plan_id": f"{self.PRODUCT}-{i}",
+				"product": self.PRODUCT,
+				"plan_name": f"Totals {i}",
+				"billing_interval": "month",
+				"price": price,
+				"gst_included": 1,
+				"gst_rate": 18,
+				"is_active": 1,
+				"item": "GX-TBO-TOTALS-CORE",
+			}
+		).insert()
+		user, _ = accounts.create_customer_account(
+			email=f"{self.PRODUCT}-{i}@example.com",
+			full_name="Totals Test",
+			company=f"Totals Co {i}",
+			password="Long-Enough-Pass-91",
+		)
+		account = frappe.get_doc("GX Account", frappe.db.get_value("GX Account", {"user": user}))
+		sub = frappe.get_doc(
+			{
+				"doctype": "GX Subscription",
+				"account": account.name,
+				"plan": plan.name,
+				"status": "trialing",
+				"price": price,
+			}
+		).insert(ignore_permissions=True)
+		payu.ensure_customer(account)
+		billing_details.save(account, {**checkout.KERALA, **billing})
+		account.reload()
+		si = payu._make_invoice(account, plan, tax_invoice.buyer(account, checkout.COMPANY))
+		row = sync.queue_payment(
+			account, sub.name, plan, f"PAYU-{i}", si.posting_date, "payu", price, si.name
+		)
+		return si, row
+
+	def test_order_totals_match_core_invoice(self):
+		karnataka = {
+			"billingName": "Karnataka Traders",
+			"city": "Bengaluru",
+			"state": "Karnataka",
+			"pincode": "560001",
+			"gstin": "29AABCG1234M1ZK",
+		}
+		cases = (
+			(150000, {}, IN_STATE),
+			(15, karnataka, OUT_STATE),
+			(10, {}, IN_STATE),  # no GSTIN; ERPNext puts a paisa into Core's grand total here
+			(1999, {}, IN_STATE),  # and takes one out here
+		)
+		for i, (price, billing, template) in enumerate(cases):
+			with self.subTest(price=price):
+				si, row = self._paid_invoice(i, price, billing)
+				fake = FakeOrders(items=[f"GX-{self.PRODUCT.upper()}"])
+				with patch.object(client_module.Client, "from_config", return_value=fake):
+					sync.process(row)
+				self.assertEqual(frappe.db.get_value(sync.DOCTYPE, row, "status"), "done")
+				order = fake.order()
+				self.assertEqual((order["po_no"], order["po_date"]), (si.name, str(si.posting_date)))
+				self.assertEqual(order["taxes_and_charges"], template)
+				self.assertEqual(
+					(order["grand_total"], order["total_taxes_and_charges"], order["net_total"]),
+					(si.grand_total, si.total_taxes_and_charges, si.net_total),
+				)

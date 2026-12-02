@@ -310,8 +310,12 @@ scheduler_events = {
 		# Custom domains waiting on the customer's DNS record or on Press's HTTPS certificate
 		"*/10 * * * *": ["growthx_core.provisioning.custom_domains.check_pending"],
 	},
-	# Renewals: reminders, grace, suspension and archiving (does nothing until GX Billing Settings is enabled)
-	"hourly": ["growthx_core.billing.renewals.run"],
+	# Renewals: reminders, grace, suspension and archiving (does nothing until GX Billing Settings is enabled);
+	# tboindia Sales Orders still to send (does nothing while tboindia_sales_orders is off)
+	"hourly": [
+		"growthx_core.billing.renewals.run",
+		"growthx_core.billing.tboindia.sync.retry_pending",
+	],
 	"daily": [
 		"growthx_core.tokens.delete_expired_tokens",
 		"growthx_core.partners.notifications.send_trial_reminders",
