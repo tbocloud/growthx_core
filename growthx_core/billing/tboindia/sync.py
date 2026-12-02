@@ -5,6 +5,7 @@ tboindia happens there. A background job sends the order afterwards, so tboindia
 touches a customer's payment.
 """
 
+import hashlib
 import json
 from contextlib import contextmanager
 from time import monotonic
@@ -59,7 +60,7 @@ def mode() -> str:
 	a deploy and its Migrate, the field doesn't exist yet (and a payment mustn't log an alert for that)."""
 	try:
 		value = frappe.db.get_single_value(SETTINGS, "tboindia_sales_orders", cache=False)
-	except Exception:
+	except frappe.ValidationError:  # "Field … does not exist": anything else is raised as before
 		return "off"
 	return value if value in MODES else "off"
 
@@ -197,6 +198,15 @@ def _send(client, row, dry_run: bool, progress: dict) -> None:
 		)
 
 
+def _lock_name(account: str) -> str:
+	"""The account's lock. Named locks are server-wide and core-test shares production's database server,
+	so the site's database is part of the name; MariaDB allows 64 characters."""
+	name = f"gx_tboindia_{frappe.conf.db_name}_{account}"
+	if len(name) > 64:
+		name = "gx_tboindia_" + hashlib.sha1(name.encode()).hexdigest()
+	return name
+
+
 class _Busy(Exception):
 	"""Another worker holds the account's lock."""
 
@@ -208,13 +218,16 @@ def _account_lock(account: str):
 	would otherwise both find no customer and both create one. A MariaDB named lock, not a lock on the
 	account's rows: it holds no row, so a payment queueing a row for the account never waits on tboindia.
 	Not had within LOCK_WAIT_SECONDS: _Busy (the row is left for the next run)."""
-	name = f"gx_tboindia_{account}"
+	name = _lock_name(account)
 	if frappe.db.sql("select get_lock(%s, %s)", (name, LOCK_WAIT_SECONDS))[0][0] != 1:
 		raise _Busy(account)
 	try:
 		yield
 	finally:
-		frappe.db.sql("select release_lock(%s)", (name,))
+		try:
+			frappe.db.sql("select release_lock(%s)", (name,))
+		except Exception:
+			pass  # a broken connection (a job timeout mid-statement): the server frees the lock with it
 
 
 def _existing_order(client, key: str):

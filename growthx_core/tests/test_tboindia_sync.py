@@ -180,6 +180,17 @@ class TestTboindiaSync(IntegrationTestCase):
 			len(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)})), 1
 		)
 
+	def test_mode_lets_any_other_read_error_through(self):
+		"""Only the not-migrated case reads as off: with the switch on, another failure to read it must
+		not silently skip queueing."""
+		clash = frappe.QueryDeadlockError("Deadlock found when trying to get lock")
+		with patch.object(frappe.db, "get_single_value", side_effect=clash):
+			with self.assertRaises(frappe.QueryDeadlockError):
+				sync.mode()
+		with patch.object(frappe.db, "get_single_value", side_effect=RuntimeError("boom")):
+			with self.assertRaises(RuntimeError):
+				sync.mode()
+
 	def test_mode_is_off_until_migrated(self):
 		"""Deployed but not migrated yet: the setting doesn't exist. Payments queue nothing and log nothing."""
 		real = frappe.db.get_single_value
@@ -1436,7 +1447,7 @@ class TestTboindiaOrders(IntegrationTestCase):
 		both create the tboindia customer: the account's lock lets one worker in; the other's row waits,
 		pending, with no attempt used."""
 		other = self._other_worker()
-		lock = f"gx_tboindia_{self.account}"
+		lock = sync._lock_name(self.account)
 		self.assertEqual(other.sql("select get_lock(%s, 0)", (lock,))[0][0], 1)  # the other worker's
 		second = self._queue(reference="NEFT-W2")
 		fake = FakeOrders()
@@ -1451,6 +1462,35 @@ class TestTboindiaOrders(IntegrationTestCase):
 		self.assertEqual(len(fake.records["Customer"]), 1)
 		self.assertEqual([self.get_row(r).status for r in (self.row, second)], ["done", "done"])
 		self.assertEqual(other.sql("select is_free_lock(%s)", (lock,))[0][0], 1)  # released after each row
+
+	def test_the_lock_name_is_per_site_and_short_enough(self):
+		"""core-test and production share a database server: a named lock is server-wide."""
+		with patch.dict(frappe.local.conf, {"db_name": "_5f2a6c1e9b3d4a70"}):
+			self.assertEqual(sync._lock_name("GXA-00942"), "gx_tboindia__5f2a6c1e9b3d4a70_GXA-00942")
+		with patch.dict(frappe.local.conf, {"db_name": "x" * 60}):
+			long_a, long_b = sync._lock_name("GXA-00001"), sync._lock_name("GXA-00002")
+		self.assertLessEqual(len(long_a), 64)  # MariaDB's limit for a lock name
+		self.assertTrue(long_a.startswith("gx_tboindia_"))
+		self.assertNotEqual(long_a, long_b)
+
+	def test_a_failed_lock_release_doesnt_hide_the_error(self):
+		"""A job timeout mid-statement can break the connection: releasing the lock then fails, and the
+		timeout must still be what's raised (the server frees the lock with the connection)."""
+		from rq.timeouts import JobTimeoutException
+
+		real = frappe.db.sql
+		name = sync._lock_name(self.account)
+		self.addCleanup(lambda: real("select release_lock(%s)", (name,)))
+
+		def broken_release(query, *args, **kwargs):
+			if "release_lock" in str(query):
+				raise frappe.db.OperationalError(2013, "Lost connection to server during query")
+			return real(query, *args, **kwargs)
+
+		with patch.object(frappe.db, "sql", side_effect=broken_release):
+			with self.assertRaises(JobTimeoutException):
+				with sync._account_lock(self.account):
+					raise JobTimeoutException("Task exceeded maximum timeout value (300 seconds)")
 
 	def test_refused_and_not_configured_need_a_person(self):
 		refused = client_module.TboindiaError("refused", "HTTP 417: ValidationError - Credit limit crossed")
