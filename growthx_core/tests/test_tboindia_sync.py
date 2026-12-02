@@ -180,6 +180,24 @@ class TestTboindiaSync(IntegrationTestCase):
 			len(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)})), 1
 		)
 
+	def test_mode_is_off_until_migrated(self):
+		"""Deployed but not migrated yet: the setting doesn't exist. Payments queue nothing and log nothing."""
+		real = frappe.db.get_single_value
+		started = frappe.utils.now_datetime()
+
+		def not_migrated(doctype, fieldname, *args, **kwargs):
+			if fieldname == "tboindia_sales_orders":
+				raise frappe.ValidationError(
+					"Field tboindia_sales_orders does not exist on GX Billing Settings"
+				)
+			return real(doctype, fieldname, *args, **kwargs)
+
+		with patch.object(frappe.db, "get_single_value", side_effect=not_migrated):
+			self.assertEqual(sync.mode(), "off")
+			self._pay()
+		self.assertEqual(self._rows(), [])
+		self.assertEqual(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)}), [])
+
 	def test_an_enqueue_failure_at_commit_never_fails_the_payment(self):
 		set_mode("on")
 		started = frappe.utils.now_datetime()
@@ -1123,7 +1141,7 @@ class TestTboindiaOrders(IntegrationTestCase):
 		self.process(fake)
 		self.assertEqual(fake.written(), [("submit", "SO-1"), ("close", "SO-1")])
 		self.assertEqual(len(fake.records["Sales Order"]), 1)
-		self.assertEqual(self.get_row().status, "done")
+		self.assertEqual((self.get_row().status, self.get_row().last_error), ("done", None))
 
 		made = fake.order()  # the order as tboindia holds it
 		for docstatus, status, expected in (
@@ -1395,6 +1413,85 @@ class TestTboindiaOrders(IntegrationTestCase):
 		):
 			with self.assertRaises(JobTimeoutException):
 				sync.retry_pending()
+
+	def _other_worker(self):
+		"""A second database connection, as a job running at the same time has."""
+		from frappe.database import get_db
+
+		conf = frappe.conf
+		other = get_db(
+			socket=conf.db_socket,
+			host=conf.db_host,
+			port=conf.db_port,
+			user=conf.db_user or conf.db_name,
+			password=conf.db_password,
+			cur_db_name=conf.db_name,
+		)
+		other.connect()
+		self.addCleanup(other.close)
+		return other
+
+	def test_one_worker_at_a_time_per_account(self):
+		"""Two rows of one account sent at the same time (the after-commit job and the hourly retry) must not
+		both create the tboindia customer: the account's lock lets one worker in; the other's row waits,
+		pending, with no attempt used."""
+		other = self._other_worker()
+		lock = f"gx_tboindia_{self.account}"
+		self.assertEqual(other.sql("select get_lock(%s, 0)", (lock,))[0][0], 1)  # the other worker's
+		second = self._queue(reference="NEFT-W2")
+		fake = FakeOrders()
+		with patch.object(sync, "LOCK_WAIT_SECONDS", 0):
+			self.process(fake, second)
+		row = self.get_row(second)
+		self.assertEqual((row.status, row.attempts, row.last_error), ("pending", 0, None))
+		self.assertEqual(fake.written(), [])
+		other.sql("select release_lock(%s)", (lock,))
+		self.process(fake)  # the other worker's row: it makes the customer
+		self.process(fake, second)  # then this one finds it
+		self.assertEqual(len(fake.records["Customer"]), 1)
+		self.assertEqual([self.get_row(r).status for r in (self.row, second)], ["done", "done"])
+		self.assertEqual(other.sql("select is_free_lock(%s)", (lock,))[0][0], 1)  # released after each row
+
+	def test_refused_and_not_configured_need_a_person(self):
+		refused = client_module.TboindiaError("refused", "HTTP 417: ValidationError - Credit limit crossed")
+		fake = FakeOrders()
+		fake.fail = {"insert": refused}
+		for attempt in (1, 2):
+			self.process(fake)
+			row = self.get_row()
+			self.assertEqual((row.status, row.attempts), ("failed", attempt))
+			self.assertEqual(len(self.alerts()), 1)  # at once, and once for the same error
+		second = self._queue(reference="NEFT-NC")
+		missing = client_module.TboindiaError("not_configured", "tboindia sync needs a URL, key and secret")
+		with patch.object(client_module.Client, "from_config", side_effect=missing):
+			sync.process(second)
+		row = self.get_row(second)
+		self.assertEqual((row.status, row.attempts, len(self.alerts())), ("failed", 1, 2))
+
+	def test_done_and_dry_run_clear_the_last_error(self):
+		down = FakeOrders()
+		down.fail = {"find": client_module.TboindiaError("unreachable", "HTTP 502")}
+		self.process(down)
+		self.assertEqual(self.get_row().last_error, "unreachable: HTTP 502")
+		set_mode("dry_run")
+		self.process(FakeOrders())
+		self.assertEqual((self.get_row().status, self.get_row().last_error), ("dry_run", None))
+		set_mode("on")
+		self.process(down)
+		self.process(FakeOrders())
+		self.assertEqual((self.get_row().status, self.get_row().last_error), ("done", None))
+
+	def test_a_submitted_order_with_other_totals_is_not_closed(self):
+		made = FakeOrders()
+		made.fail = {"close": client_module.TboindiaError("unreachable", "ReadTimeout")}
+		self.process(made)  # submitted, not closed
+		self.assertEqual((made.order()["docstatus"], made.order()["status"]), (1, "To Deliver and Bill"))
+		fake = FakeOrders(orders=[dict(made.order(), total_taxes_and_charges=0)])  # edited before closing
+		self.process(fake)
+		row = self.get_row()
+		self.assertEqual(fake.written(), [])
+		self.assertEqual(row.status, "failed")
+		self.assertTrue(row.last_error.startswith("tax_mismatch: SO-1 "), row.last_error)
 
 	def test_remark_text_exact(self):
 		row = frappe._dict(gateway="payu", reference="TXN-1", sales_invoice="GX/26-27/0016")

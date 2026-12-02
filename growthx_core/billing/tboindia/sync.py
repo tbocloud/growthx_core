@@ -6,6 +6,7 @@ touches a customer's payment.
 """
 
 import json
+from contextlib import contextmanager
 from time import monotonic
 
 import frappe
@@ -27,8 +28,12 @@ BATCH = 50  # rows per hourly run
 BUDGET_SECONDS = 200
 LIMIT = 50
 MAX_ERROR = 500
-# Errors a person must fix in tboindia (or Core); the row fails at once and alerts.
-NEEDS_A_PERSON = ("ambiguous_customer", "item_missing", "tax_mismatch")
+# Errors a person must look at; the row fails at once and alerts (still retried hourly, alerted again only if
+# the error changes). `refused` is any 4xx from tboindia (a validation, a permission, a credit limit), and
+# `not_configured` a missing or bad growthx_tboindia_sync: neither goes away by waiting.
+NEEDS_A_PERSON = ("ambiguous_customer", "item_missing", "tax_mismatch", "refused", "not_configured")
+# How long a worker waits for another one sending an order for the same account (see _account_lock).
+LOCK_WAIT_SECONDS = 30
 ROW_FIELDS = [
 	"name",
 	"status",
@@ -50,8 +55,12 @@ NOT_RECORDED = (frappe.QueryDeadlockError, frappe.QueryTimeoutError)
 
 
 def mode() -> str:
-	"""`off`, `dry_run` or `on` (anything else reads as off)."""
-	value = frappe.db.get_single_value(SETTINGS, "tboindia_sales_orders", cache=False)
+	"""`off`, `dry_run` or `on` (anything else reads as off). Off too while the setting can't be read: between
+	a deploy and its Migrate, the field doesn't exist yet (and a payment mustn't log an alert for that)."""
+	try:
+		value = frappe.db.get_single_value(SETTINGS, "tboindia_sales_orders", cache=False)
+	except Exception:
+		return "off"
 	return value if value in MODES else "off"
 
 
@@ -113,8 +122,10 @@ def process(row_name: str) -> None:
 	close it, then mark the row `done`. In a dry run only read, and store the order on the row (`dry_run`).
 
 	The row stays locked until the caller commits, so two workers (the after-commit job and the hourly
-	retry) never both send it: the second one waits, then finds it `done`. Safe to repeat after a partial
-	success: an order already carrying the row's key as its PO number is finished, never made again.
+	retry) never both send it: the second one waits for the lock, and finds it `done` if it gets the lock
+	within innodb_lock_wait_timeout; otherwise its job fails with a lock timeout and leaves the row to the
+	next run. Two rows of one account are sent one at a time (see _account_lock). Safe to repeat after a
+	partial success: an order already carrying the row's key as its PO number is finished, never made again.
 	A failure is recorded on the row (see _failed) and not raised, except NOT_RECORDED: a deadlock or lock
 	timeout (the database undid the transaction, lock included), which leaves the row as it was for the
 	next run. The job's own timeout is recorded and committed, then raised: a row that always times out
@@ -134,6 +145,8 @@ def process(row_name: str) -> None:
 			sent = True
 	except NOT_RECORDED:
 		raise
+	except _Busy:
+		pass  # another worker is sending this account's order: left pending, no attempt used
 	except BaseTimeoutException as e:
 		try:
 			if not sent:
@@ -157,23 +170,51 @@ def _send(client, row, dry_run: bool, progress: dict) -> None:
 	invoice = _invoice(row.sales_invoice)
 	item_tax = _item_tax(client, _gst_rate(row, invoice))
 	account = frappe.get_doc("GX Account", row.account)
-	customer, _created = customers.resolve_customer(client, account, dry_run)
-	progress["tboindia_customer"] = customer
-	address, state, gstin = _order_address(client, customer, account)
-	template = orders.template_for(state, gstin)
-	taxes = client.get("Sales Taxes and Charges Template", template).get("taxes")
-	doc = orders.build_order(row, customer, invoice, template, taxes, item_tax, address, item)
-	payload = frappe.as_json(doc)
-	if dry_run:
-		_set(row.name, status="dry_run", payload=payload, tboindia_customer=customer)
-		return
-	draft = client.insert(doc)
-	name = draft["name"]
-	progress["tboindia_sales_order"] = name
-	_check_totals(draft, row, invoice, item_tax)
-	client.submit("Sales Order", name)
-	client.close_sales_order(name)
-	_set(row.name, status="done", payload=payload, tboindia_customer=customer, tboindia_sales_order=name)
+	with _account_lock(row.account):
+		customer = customers.resolve_customer(client, account, dry_run)[0]  # [1]: created; not needed
+		progress["tboindia_customer"] = customer
+		address, state, gstin = _order_address(client, customer, account)
+		template = orders.template_for(state, gstin)
+		taxes = client.get("Sales Taxes and Charges Template", template).get("taxes")
+		doc = orders.build_order(row, customer, invoice, template, taxes, item_tax, address, item)
+		payload = frappe.as_json(doc)
+		if dry_run:
+			_set(row.name, status="dry_run", payload=payload, tboindia_customer=customer, last_error=None)
+			return
+		draft = client.insert(doc)
+		name = draft["name"]
+		progress["tboindia_sales_order"] = name
+		_check_totals(draft, row, invoice, item_tax)
+		client.submit("Sales Order", name)
+		client.close_sales_order(name)
+		_set(
+			row.name,
+			status="done",
+			payload=payload,
+			tboindia_customer=customer,
+			tboindia_sales_order=name,
+			last_error=None,
+		)
+
+
+class _Busy(Exception):
+	"""Another worker holds the account's lock."""
+
+
+@contextmanager
+def _account_lock(account: str):
+	"""One worker at a time per account, from finding or creating its tboindia customer to the order: two
+	rows of one account sent at once (the after-commit job and the hourly retry run on different queues)
+	would otherwise both find no customer and both create one. A MariaDB named lock, not a lock on the
+	account's rows: it holds no row, so a payment queueing a row for the account never waits on tboindia.
+	Not had within LOCK_WAIT_SECONDS: _Busy (the row is left for the next run)."""
+	name = f"gx_tboindia_{account}"
+	if frappe.db.sql("select get_lock(%s, %s)", (name, LOCK_WAIT_SECONDS))[0][0] != 1:
+		raise _Busy(account)
+	try:
+		yield
+	finally:
+		frappe.db.sql("select release_lock(%s)", (name,))
 
 
 def _existing_order(client, key: str):
@@ -189,8 +230,8 @@ def _existing_order(client, key: str):
 
 
 def _finish(client, row, so, dry_run: bool, progress: dict) -> None:
-	"""A retry after a partial success: submit and close the order already there. A draft is submitted
-	only if its totals are right (see _check_totals)."""
+	"""A retry after a partial success: submit and close the order already there. A draft is submitted, or
+	a submitted order closed, only if it charges Core's GST (see _check_totals)."""
 	steps = []
 	if so.get("docstatus") == 0:
 		steps.append("submit")
@@ -198,17 +239,26 @@ def _finish(client, row, so, dry_run: bool, progress: dict) -> None:
 		steps.append("close")
 	if dry_run:
 		payload = frappe.as_json({"existing_sales_order": so["name"], "would": steps})
-		_set(row.name, status="dry_run", payload=payload, tboindia_customer=so.get("customer"))
+		_set(
+			row.name, status="dry_run", payload=payload, tboindia_customer=so.get("customer"), last_error=None
+		)
 		return
 	progress.update(tboindia_customer=so.get("customer"), tboindia_sales_order=so["name"])
-	if "submit" in steps:
+	if steps:
 		invoice = _invoice(row.sales_invoice)
 		item_tax = _item_tax(client, _gst_rate(row, invoice))
 		_check_totals(client.get("Sales Order", so["name"]), row, invoice, item_tax)
+	if "submit" in steps:
 		client.submit("Sales Order", so["name"])
 	if "close" in steps:
 		client.close_sales_order(so["name"])
-	_set(row.name, status="done", tboindia_customer=so.get("customer"), tboindia_sales_order=so["name"])
+	_set(
+		row.name,
+		status="done",
+		tboindia_customer=so.get("customer"),
+		tboindia_sales_order=so["name"],
+		last_error=None,
+	)
 
 
 def _item(client, code: str) -> str:

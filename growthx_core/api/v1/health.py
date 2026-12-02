@@ -143,7 +143,9 @@ def _scheduler_inactive() -> bool:
 @endpoint(methods=("GET",), auth=False, rate_limit=RateLimit(60, 60))
 def payments():
 	"""For DevOps' payment alert: 200 when online payment looks healthy, 503 with `problems` when not.
-	Counts only; no customer, invoice or payment data. With online payment off it stays 200."""
+	Counts only; no customer, invoice or payment data. With online payment off it stays 200, except for
+	an Error Log of PAYMENT_ERROR_TITLES in the last hour: "GrowthX: tboindia sales order failed" comes
+	from any payment, a Record payment too, so it makes it 503 (payment_errors) even then."""
 	now = now_datetime()
 	errors = _payment_errors(now - PAYMENT_ERRORS_WINDOW)
 	needs_attention = frappe.db.count("GX Checkout", {"status": "needs_attention"})
