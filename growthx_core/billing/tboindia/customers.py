@@ -75,29 +75,38 @@ def _by_gstin(client, gstin):
 	return _one(_customers_by_gstin(client, gstin) | _customers_by_address_gstin(client, gstin), "GSTIN")
 
 
+def _check_gstin(theirs, gstin):
+	theirs = (theirs or "").strip().upper()
+	if gstin and theirs and theirs != gstin:
+		raise TboindiaError("ambiguous_customer", "the matched customer has a different GSTIN")
+
+
+def _ours(client, marker, gstin):
+	rows = client.find("Customer", [["customer_details", "=", marker]], ["name", "gstin"], limit=LIMIT)
+	if len(rows) > 1:
+		raise TboindiaError("ambiguous_customer", "several customers carry this account's marker")
+	if not rows:
+		return None
+	_check_gstin(rows[0].get("gstin"), gstin)
+	return rows[0]["name"]
+
+
 def _by_email(client, email, gstin):
 	names = _customers_by_contact_email(client, email)
 	for field in ("email_id", "custom_customer_email"):
 		names |= _customers_by_field(client, field, email)
 	name = _one(names, "email")
-	if name is None:
-		return None
-	theirs = (_customer_info(client, name).get("gstin") or "").strip().upper()
-	if gstin and theirs and theirs != gstin:
-		raise TboindiaError("ambiguous_customer", "email matches a customer with a different GSTIN")
+	if name is not None:
+		_check_gstin(_customer_info(client, name).get("gstin"), gstin)
 	return name
 
 
-def _by_name(client, account, label, marker):
+def _by_name(client, account, label):
 	names = set()
 	for candidate in {label, account.account_name}:
 		names |= _customers_by_name(client, candidate)
-	if not names:
-		return None
-	name = _one(names, "name")
-	if _customer_info(client, name).get("customer_details") != marker:
+	if names:
 		raise TboindiaError("ambiguous_customer", f"a customer is already named {label!r}")
-	return name
 
 
 def _address_doc(customer, details, category, gstin):
@@ -168,15 +177,16 @@ def resolve_customer(client, account, dry_run):
 	email = (account.contact_email or "").strip().lower() or None
 	marker = _marker(account)
 
+	name = _ours(client, marker, gstin)
+	if name:
+		_complete(client, name, label, email, details, gstin, dry_run)
+		return name, False
 	name = _by_gstin(client, gstin) if gstin else None
 	if name is None and email:
 		name = _by_email(client, email, gstin)
-	if name is None:
-		name = _by_name(client, account, label, marker)
 	if name:
-		if _customer_info(client, name).get("customer_details") == marker:
-			_complete(client, name, label, email, details, gstin, dry_run)
 		return name, False
+	_by_name(client, account, label)
 	if dry_run:
 		return None, True
 	return _create(client, account, label, email, details, gstin), True

@@ -573,3 +573,39 @@ class TestTboindiaCustomers(IntegrationTestCase):
 		self.assertEqual(self.resolve(fake, gstin="G1", complete=True), ("C1", False))
 		self.assertEqual(fake.written(), [])
 		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Acme", "customer_details": "x"}]))
+
+	def test_our_customer_is_found_by_marker_after_name_and_email_change(self):
+		fake = FakeTboindia()
+		self.resolve(fake, email="old@x.com", name="Old Name")
+		self.assertEqual(self.resolve(fake, email="new@x.com", name="New Name"), ("CUST-1", False))
+		self.assertEqual(len(fake.records["Customer"]), 1)
+
+	def test_two_customers_with_our_marker_are_ambiguous(self):
+		m = "Created by GrowthX Core for account ACC-1"
+		self.kind(
+			FakeTboindia(
+				customers=[{"name": "C1", "customer_details": m}, {"name": "C2", "customer_details": m}]
+			)
+		)
+
+	def test_our_customer_with_another_gstin_is_ambiguous_and_untouched(self):
+		fake = FakeTboindia()
+		self.resolve(fake, gstin="32AAVFT5109L1ZQ", complete=True)
+		n = len(fake.inserted)
+		with self.assertRaises(client_module.TboindiaError) as cm:
+			self.resolve(fake, gstin="29AAAAA0000A1Z5", complete=True, name="Other")
+		self.assertEqual(cm.exception.kind, "ambiguous_customer")
+		self.assertEqual(len(fake.inserted), n)
+
+	def test_same_name_with_another_accounts_marker_is_ambiguous(self):
+		self.kind(
+			FakeTboindia(
+				customers=[
+					{
+						"name": "C1",
+						"customer_name": "Acme",
+						"customer_details": "Created by GrowthX Core for account ACC-2",
+					}
+				]
+			)
+		)
