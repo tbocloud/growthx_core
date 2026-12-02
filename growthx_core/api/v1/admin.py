@@ -708,8 +708,9 @@ def _stop_billing(tenant, account: str, details: str) -> str:
 # ---------------------------------------------------------------- renewals
 
 MAX_GRACE_DAYS = 60
-# Sync states (Press-side job's report) that need an admin: the site wasn't found, was held back, or failed.
-SYNC_PROBLEMS = ("Not found", "Not on platform", "held", "error")
+# Sync states that need an admin: the Press-side job's report (the site wasn't found, was held back, or failed),
+# or Core's own matching (site_sync: no longer on the platform's list; another tenant already is that site).
+SYNC_PROBLEMS = ("Not found", "Not on platform", "held", "error", "Duplicate")
 # Sync states (lower-cased) meaning the site may still be switched off on Press: terminate waits (Ruling 20).
 SYNC_STILL_OFF = ("suspended", "held")
 

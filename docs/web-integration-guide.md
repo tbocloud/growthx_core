@@ -429,7 +429,8 @@ GET {GROWTHX_API_URL}.billing.checkout_status?txnid=PAYU…
   `422 validation_failed` (no subscription for the plan's product), `429`.
 - `checkout_status`: `404` for someone else's or an unknown `txnid`/`reference`.
 - **`503 payment_unavailable`**: online payment is off (Core has no PayU gateway account configured, e.g.
-  production until PayU approves the domains). Show "online payment isn't available; pay by bank transfer".
+  production until PayU approves the domains). Show "Online payment isn't open yet" with the support address
+  (website PR #97). Never offer bank transfer: it is paused (Arun, 28 Nov 2026), customers pay online only.
 
 **ERPNext Direct customers** (their own ERPNext site, added by an admin with `admin.add_direct_site`): their
 subscription starts `past_due` (or `trialing` until a later billing start) and `customer.sites` lists the site

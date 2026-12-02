@@ -138,6 +138,16 @@ def add_direct_site():
 		)
 
 	account_name = direct.existing_customer(email)
+	# The Press site this address is (its name or a custom domain), when the platform's list is known.
+	platform_site = site_sync.match_platform_site(host)
+	if platform_site and site_sync.imported_tenant_on(platform_site, other_than_account=account_name):
+		# Another customer's site, added by another of its addresses: the sync job would see it twice.
+		raise ApiError(
+			409,
+			"site_exists",
+			"This site is already added in GrowthX for another customer.",
+			fields={"site": "Already added for another customer."},
+		)
 	if account_name and accounts.live_site(account_name, plan.product):
 		raise _already_added()
 
@@ -213,8 +223,25 @@ def add_direct_site():
 		}
 	).insert(ignore_permissions=True)
 	sub.db_set("tenant", tenant.name, update_modified=False)
-	platform_site = site_sync.match_platform_site(host)
-	if platform_site:
+	# This customer's own tenant on another product may already be this Press site (another customer's was
+	# refused above). One tenant a site, as in site_sync.match_all: the older one keeps it, unless it is
+	# suspended, when both are listed so the sync job holds the site. A plain read: a tenant another request
+	# adds at the same moment isn't seen here, and the next match_all (every sync run) sorts that out.
+	owner = platform_site and site_sync.imported_tenant_on(platform_site)
+	if owner:
+		warnings.append("duplicate_press_site")
+		owner_status, owner_account = frappe.db.get_value("GX Tenant", owner, ["status", "account"])
+	if owner and owner_status != "suspended":
+		tenant.db_set(
+			{
+				"sync_status": site_sync.DUPLICATE,
+				"sync_message": site_sync.duplicate_message(
+					owner, same_account=owner_account == account.name
+				),
+			},
+			update_modified=False,
+		)
+	elif platform_site:
 		tenant.db_set("platform_site", platform_site, update_modified=False)
 	elif site_sync.platform_list_known():
 		# The job's list of Press sites is known and this address is not on it: it will never be suspended.
