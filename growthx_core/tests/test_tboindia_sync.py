@@ -1,6 +1,7 @@
 """Queueing a payment for tboindia: the switch, one row per payment inside the payment's transaction,
 a failure never stopping the payment, and no call to tboindia while a payment is applied."""
 
+import json
 from datetime import date
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from frappe.tests import IntegrationTestCase
 
 from growthx_core import accounts
 from growthx_core.billing import payments
+from growthx_core.billing.tboindia import client as client_module
 from growthx_core.billing.tboindia import sync
 
 PREFIX = "gx-tbo-test"
@@ -177,3 +179,94 @@ class TestTboindiaSync(IntegrationTestCase):
 		self.assertEqual(
 			len(frappe.get_all("Error Log", {"method": sync.ALERT, "creation": (">=", started)})), 1
 		)
+
+
+class FakeResponse:
+	def __init__(self, status=200, body=None):
+		self.status_code = status
+		self._body = body if body is not None else {}
+
+	def json(self):
+		return self._body
+
+
+class TestTboindiaClient(IntegrationTestCase):
+	def client(self):
+		return client_module.Client("https://erp.example.com/", "KEY123", "SECRET456")
+
+	def test_not_configured(self):
+		with patch.object(frappe, "conf", frappe._dict()):
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				client_module.Client.from_config()
+		self.assertEqual(cm.exception.kind, "not_configured")
+
+	def test_http_url_refused(self):
+		conf = frappe._dict(
+			growthx_tboindia_sync={"url": "http://erp.example.com", "api_key": "k", "api_secret": "s"}
+		)
+		with patch.object(frappe, "conf", conf):
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				client_module.Client.from_config()
+		self.assertEqual(cm.exception.kind, "not_configured")
+
+	def test_find_builds_resource_query(self):
+		with patch(
+			"requests.Session.request", return_value=FakeResponse(200, {"data": [{"name": "C1"}]})
+		) as req:
+			rows = self.client().find("Customer", [["gstin", "=", "32AAA"]], ["name"], limit=3)
+		self.assertEqual(rows, [{"name": "C1"}])
+		args, kwargs = req.call_args
+		self.assertEqual(args, ("GET", "https://erp.example.com/api/resource/Customer"))
+		self.assertEqual(json.loads(kwargs["params"]["filters"]), [["gstin", "=", "32AAA"]])
+		self.assertEqual(json.loads(kwargs["params"]["fields"]), ["name"])
+		self.assertEqual(kwargs["params"]["limit_page_length"], 3)
+		self.assertEqual(kwargs["timeout"], (10, 30))
+
+	def test_5xx_is_unreachable_and_4xx_is_refused_with_message(self):
+		c = self.client()
+		with patch("requests.Session.request", return_value=FakeResponse(502)):
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				c.get("Customer", "C1")
+		self.assertEqual(cm.exception.kind, "unreachable")
+		body = {
+			"exc_type": "ValidationError",
+			"_server_messages": json.dumps([json.dumps({"message": "x" * 500})]),
+		}
+		with patch("requests.Session.request", return_value=FakeResponse(417, body)):
+			with self.assertRaises(client_module.TboindiaError) as cm:
+				c.insert({"doctype": "Customer"})
+		self.assertEqual(cm.exception.kind, "refused")
+		self.assertIn("ValidationError", cm.exception.message)
+		self.assertLessEqual(len(cm.exception.message), 300)
+
+	def test_secret_never_in_error_text(self):
+		import requests
+
+		c = self.client()
+		self.assertEqual(c.session.headers["Authorization"], "token KEY123:SECRET456")
+		cases = [
+			requests.ConnectionError("failed with Authorization: token KEY123:SECRET456"),
+			FakeResponse(403, {"exc_type": "PermissionError", "_server_messages": "[]"}),
+		]
+		for case in cases:
+			effect = {"side_effect": case} if isinstance(case, Exception) else {"return_value": case}
+			with patch("requests.Session.request", **effect):
+				with self.assertRaises(client_module.TboindiaError) as cm:
+					c.get("Customer", "C1")
+			for text in (str(cm.exception), cm.exception.message):
+				self.assertNotIn("KEY123", text)
+				self.assertNotIn("SECRET456", text)
+
+	def test_submit_and_close_use_frappe_methods(self):
+		c = self.client()
+		calls = [
+			FakeResponse(200, {"data": {"name": "SO1", "docstatus": 0}}),
+			FakeResponse(200, {"message": {"docstatus": 1}}),
+		]
+		with patch("requests.Session.request", side_effect=calls) as req:
+			c.submit("Sales Order", "SO1")
+		self.assertTrue(req.call_args.args[1].endswith("/api/method/frappe.client.submit"))
+		self.assertEqual(json.loads(req.call_args.kwargs["data"]["doc"])["name"], "SO1")
+		with patch("requests.Session.request", return_value=FakeResponse(200, {"message": "Closed"})) as req:
+			c.close_sales_order("SO1")
+		self.assertEqual(req.call_args.kwargs["data"], {"status": "Closed", "name": "SO1"})
