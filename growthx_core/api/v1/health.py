@@ -23,6 +23,7 @@ PAYMENT_ERROR_TITLES = (
 	"GrowthX: checkout %",
 	"GrowthX: could not flag checkout%",
 	"GrowthX: online payment unavailable%",
+	"GrowthX: tboindia sales order failed%",
 )
 
 

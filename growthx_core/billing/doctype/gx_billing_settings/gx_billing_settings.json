@@ -24,7 +24,9 @@
   "sync_max_suspensions_per_run",
   "platform_section",
   "platform_sites",
-  "platform_sites_at"
+  "platform_sites_at",
+  "tboindia_section",
+  "tboindia_sales_orders"
  ],
  "fields": [
   {
@@ -153,6 +155,19 @@
    "fieldtype": "Datetime",
    "label": "Platform Sites At",
    "read_only": 1
+  },
+  {
+   "fieldname": "tboindia_section",
+   "fieldtype": "Section Break",
+   "label": "tboindia"
+  },
+  {
+   "fieldname": "tboindia_sales_orders",
+   "fieldtype": "Select",
+   "label": "tboindia Sales Orders",
+   "options": "off\ndry_run\non",
+   "default": "off",
+   "description": "Record each completed payment as a Sales Order in tboindia. dry_run builds the order and stores it on the queue row without sending it."
   }
  ],
  "index_web_pages_for_search": 0,
