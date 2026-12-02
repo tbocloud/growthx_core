@@ -302,3 +302,205 @@ class TestTboindiaClient(IntegrationTestCase):
 			c.insert({"doctype": "Sales Order", "po_no": "GX/1"})
 			self.assertTrue(req.call_args.args[1].endswith("/api/resource/Sales%20Order"))
 			self.assertEqual(req.call_args.kwargs["json"], {"doctype": "Sales Order", "po_no": "GX/1"})
+
+
+BILLING_ADDRESS = {
+	"addressLine1": "1 MG Road",
+	"addressLine2": None,
+	"city": "Kochi",
+	"state": "Kerala",
+	"pincode": "682001",
+	"country": "India",
+}
+
+
+class FakeTboindia:
+	"""In-memory stand-in for Client: records per doctype, child-table filters on Dynamic Link."""
+
+	def __init__(self, customers=(), addresses=(), contacts=()):
+		self.records = {
+			"Customer": [dict(c) for c in customers],
+			"Address": [dict(a) for a in addresses],
+			"Contact": [dict(c) for c in contacts],
+		}
+		self.inserted = []
+		self.calls = []
+
+	def find(self, doctype, filters, fields, limit=5):
+		self.calls.append(("find", doctype))
+		rows = []
+		for rec in self.records.get(doctype, []):
+			if not all(self._matches(rec, f) for f in filters):
+				continue
+			if any("link_name as customer" in f for f in fields):
+				rows += [
+					{"name": rec["name"], "customer": ln["link_name"]}
+					for ln in rec.get("links", [])
+					if ln["link_doctype"] == "Customer"
+				]
+			else:
+				rows.append({f: rec.get(f) for f in fields})
+		return rows[:limit]
+
+	@staticmethod
+	def _matches(rec, flt):
+		child, field, op, value = flt if len(flt) == 4 else (None, *flt)
+		assert op in ("=",) or (op == "in" and isinstance(value, list))
+		if child == "Dynamic Link":
+			return any(ln.get(field) == value for ln in rec.get("links", []))
+		return rec.get(field) in value if op == "in" else rec.get(field) == value
+
+	def insert(self, doc):
+		self.calls.append(("insert", doc["doctype"]))
+		self.inserted.append(doc)
+		name = f"CUST-{len(self.inserted)}" if doc["doctype"] == "Customer" else f"X-{len(self.inserted)}"
+		return {**doc, "name": name}
+
+	def get(self, *a):
+		raise AssertionError("customers must use find, not get")
+
+	def written(self):
+		return [c for c in self.calls if c[0] != "find"]
+
+
+class TestTboindiaCustomers(IntegrationTestCase):
+	def resolve(self, fake, gstin=None, complete=False, name=None, email="a@x.com", dry_run=False):
+		from types import SimpleNamespace
+
+		from growthx_core.billing.tboindia import customers
+
+		account = SimpleNamespace(account_name="Acme", contact_email=email, customer=None)
+		details = {
+			"complete": complete,
+			"billingName": name,
+			"address": BILLING_ADDRESS if complete else None,
+			"gstin": gstin,
+		}
+		with patch.object(customers.billing_details, "get", return_value=details):
+			return customers.resolve_customer(fake, account, dry_run)
+
+	def kind(self, fake, **kw):
+		with self.assertRaises(client_module.TboindiaError) as cm:
+			self.resolve(fake, **kw)
+		self.assertEqual(cm.exception.kind, "ambiguous_customer")
+		self.assertEqual(fake.inserted, [])
+
+	def test_match_by_customer_gstin(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}, {"name": "C2", "gstin": "G2"}])
+		self.assertEqual(self.resolve(fake, gstin="G1"), ("C1", False))
+
+	def test_match_by_address_gstin(self):
+		fake = FakeTboindia(
+			customers=[{"name": "C1"}],
+			addresses=[
+				{"name": "A1", "gstin": "G1", "links": [{"link_doctype": "Customer", "link_name": "C1"}]}
+			],
+		)
+		self.assertEqual(self.resolve(fake, gstin="G1"), ("C1", False))
+
+	def test_match_by_email_fields_and_contact(self):
+		link = [{"link_doctype": "Customer", "link_name": "C3"}]
+		fake = FakeTboindia(
+			customers=[
+				{"name": "C1", "email_id": "a@x.com"},
+				{"name": "C2", "custom_customer_email": "b@x.com"},
+				{"name": "C3"},
+			],
+			contacts=[{"name": "K1", "email_id": "c@x.com", "links": link}],
+		)
+		self.assertEqual(self.resolve(fake, email="a@x.com"), ("C1", False))
+		self.assertEqual(self.resolve(fake, email="b@x.com"), ("C2", False))
+		self.assertEqual(self.resolve(fake, email="c@x.com"), ("C3", False))
+		# Core has a GSTIN nobody has: falls through to email
+		self.assertEqual(self.resolve(fake, gstin="G9", email="a@x.com"), ("C1", False))
+
+	def test_conflicts_never_create(self):
+		link = lambda n: [{"link_doctype": "Customer", "link_name": n}]  # noqa: E731
+		self.kind(
+			FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}, {"name": "C2", "gstin": "G1"}]), gstin="G1"
+		)
+		self.kind(
+			FakeTboindia(
+				customers=[{"name": "C1", "gstin": "G1"}],
+				addresses=[{"name": "A", "gstin": "G1", "links": link("C2")}],
+			),
+			gstin="G1",
+		)
+		self.kind(FakeTboindia(customers=[{"name": "C1", "email_id": "a@x.com", "gstin": "G2"}]), gstin="G1")
+		self.kind(
+			FakeTboindia(
+				customers=[{"name": "C1", "gstin": "G2"}],
+				contacts=[{"name": "K", "email_id": "a@x.com", "links": link("C1")}],
+			),
+			gstin="G1",
+		)
+		self.kind(
+			FakeTboindia(
+				customers=[
+					{"name": "C1", "email_id": "a@x.com"},
+					{"name": "C2", "custom_customer_email": "a@x.com"},
+				]
+			)
+		)
+		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Acme"}]))
+		self.kind(FakeTboindia(customers=[{"name": "C1", "customer_name": "Billing Co"}]), name="Billing Co")
+
+	def test_create_with_and_without_billing_details(self):
+		fake = FakeTboindia()
+		name, created = self.resolve(fake, gstin="32AAVFT5109L1ZQ", complete=True, name="Acme Pvt")
+		self.assertEqual((name, created), ("CUST-1", True))
+		link = [{"link_doctype": "Customer", "link_name": "CUST-1"}]
+		self.assertEqual(
+			fake.inserted,
+			[
+				{
+					"doctype": "Customer",
+					"customer_name": "Acme Pvt",
+					"customer_type": "Company",
+					"customer_group": "Commercial",
+					"territory": "India",
+					"gst_category": "Registered Regular",
+					"gstin": "32AAVFT5109L1ZQ",
+				},
+				{
+					"doctype": "Address",
+					"address_type": "Billing",
+					"is_primary_address": 1,
+					"address_line1": "1 MG Road",
+					"address_line2": None,
+					"city": "Kochi",
+					"state": "Kerala",
+					"pincode": "682001",
+					"country": "India",
+					"gst_category": "Registered Regular",
+					"gstin": "32AAVFT5109L1ZQ",
+					"links": link,
+				},
+				{
+					"doctype": "Contact",
+					"first_name": "Acme Pvt",
+					"email_ids": [{"email_id": "a@x.com", "is_primary": 1}],
+					"links": link,
+				},
+			],
+		)
+		fake = FakeTboindia()
+		self.assertEqual(self.resolve(fake), ("CUST-1", True))
+		self.assertEqual([d["doctype"] for d in fake.inserted], ["Customer", "Contact"])
+		c = fake.inserted[0]
+		self.assertEqual(
+			(c["customer_name"], c["customer_type"], c["gst_category"], "gstin" in c),
+			("Acme", "Individual", "Unregistered", False),
+		)
+
+	def test_matched_customer_never_written(self):
+		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}])
+		self.resolve(fake, gstin="G1")
+		self.assertEqual(fake.written(), [])
+
+	def test_dry_run_writes_nothing(self):
+		fake = FakeTboindia()
+		self.assertEqual(self.resolve(fake, dry_run=True), (None, True))
+		self.assertEqual(fake.written(), [])
+		fake = FakeTboindia(customers=[{"name": "C1", "gstin": "G1"}])
+		self.assertEqual(self.resolve(fake, gstin="G1", dry_run=True), ("C1", False))
