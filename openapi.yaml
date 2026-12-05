@@ -1869,8 +1869,9 @@ paths:
       tags: [customer]
       summary: Save the billing address and (optional) GSTIN, or outside India (optional) tax ID
       description: |
-        Replaces the billing details: send every field (`billingName`, `addressLine2` and `gstin` may be null).
-        `billingName` is the customer name on the invoice, e.g. the legal name on the GST registration; null
+        Replaces the billing details: send every field that applies (`billingName`, `addressLine2` and `gstin`
+        may be null; outside India `state`, `pincode` and `taxId` may be null or absent). `billingName` is the
+        customer name on the invoice, e.g. the legal name on the GST registration; null
         means the account's company name. Problems come back as `422 validation_failed` with `fields`, every
         field's at once.
 
@@ -1887,7 +1888,13 @@ paths:
         text) and the postal code (`pincode`) are optional, and so is `taxId` (VAT / tax registration number),
         printed on the invoice. `gstin` must be null or absent. The client is invoiced for an export of services,
         without GST, under GrowthX's LUT (see `billing.create_checkout`). Saving an Indian address again clears
-        the tax ID.
+        the tax ID. The server trims the tax ID and the postal code and evens out their spaces before checking
+        them (" 300-0000 " is saved as "300-0000").
+
+        **Billing outside India opens with the LUT.** Until GrowthX's LUT for the current financial year is in
+        Core's settings (it is left empty until go-live), saving an address outside India is refused with `503
+        payment_unavailable`, message "Billing outside India isn't available yet.", and nothing is saved. An
+        Indian address is never affected.
 
         Messages, by field:
         - `country`: "Choose a country from the list."
@@ -1896,8 +1903,8 @@ paths:
           it empty."
         - `pincode` (outside India): "Enter the postal code with letters, digits, spaces and hyphens only, at most
           20 characters."
-        - `state` (outside India): "Region or state must be at most 140 characters." / "Region or state can't
-          contain < or >."
+        - `state` (outside India): "Region or state must be text." / "Region or state must be at most 140
+          characters." / "Region or state can't contain < or >."
         - `gstin` (outside India): "A GSTIN is only for an address in India. Leave it empty."
         - the Indian fields as before (e.g. "Choose a state or union territory from the list.", "Enter the
           6-digit PIN code.", "Enter the 15-character GSTIN in capitals, without spaces.").
@@ -1959,7 +1966,7 @@ paths:
         **Outside India (export of services):** for a billing address outside India the invoice is an export of
         services without payment of GST, under GrowthX's LUT: GST category Overseas, place of supply 96-Other
         Countries, no GST, so the total is the plan price, in rupees as for everyone (the client's card converts
-        it). `amount.gstIncluded` is `false`. The invoice carries the LUT declaration and ARN. Without an LUT in
+        it). `amount.gstIncluded` is `false` and `amount.export` is `true` (never render "+ GST"). The invoice carries the LUT declaration and ARN. Without an LUT in
         Core's settings for the invoice's financial year, Core never issues the invoice: `503
         payment_unavailable`, as for any other missing set-up. Changing the country replaces an unpaid checkout
         (same `409 payment_in_progress` rule).
@@ -3864,7 +3871,7 @@ paths:
                 billingName: { type: string, nullable: true }
                 billingAddress:
                   type: object
-                  description: Same fields as `customer.update_billing_details` (addressLine1, addressLine2, city, state, pincode; and country and taxId for an address outside India)
+                  description: Same fields as `customer.update_billing_details` (addressLine1, addressLine2, city, state, pincode; and country and taxId for an address outside India, refused with `503 payment_unavailable` "Billing outside India isn't available yet." until GrowthX's LUT for the current financial year is in Core's settings)
                   additionalProperties: true
                 paidOffline:
                   type: object
@@ -3892,6 +3899,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
+        "503":
+          description: "`payment_unavailable`: a `billingAddress` outside India before GrowthX's LUT for the current financial year is in Core's settings (\"Billing outside India isn't available yet.\"); nothing is created"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /growthx_core.api.v1.admin.send_payment_link:
     post:
@@ -5248,7 +5260,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     PaymentUnavailable:
-      description: "`payment_unavailable`: the payment gateway is not configured or not reachable, or Core can't issue the invoice exactly (GST not set up; for a billing address outside India, no LUT for the invoice's financial year). Show a friendly message and let the user try later."
+      description: "`payment_unavailable`: the payment gateway is not configured or not reachable, or Core can't issue the invoice exactly (GST not set up; for a billing address outside India, no LUT for the invoice's financial year), or billing outside India isn't open yet (saving an address outside India before the LUT is in Core's settings: \"Billing outside India isn't available yet.\"). Show a friendly message and let the user try later."
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -5762,7 +5774,10 @@ components:
 
     BillingDetailsInput:
       type: object
-      required: [billingName, addressLine1, addressLine2, city, state, pincode, gstin]
+      required: [billingName, addressLine1, addressLine2, city]
+      description: >-
+        `state` and `pincode` are required for an address in India (send them; `gstin` too, null for none), and
+        optional (null or absent) outside India.
       properties:
         billingName:
           type: string
@@ -5794,9 +5809,11 @@ components:
         taxId:
           type: string
           nullable: true
-          maxLength: 30
-          pattern: "^[A-Za-z0-9][A-Za-z0-9 -]*$"
-          description: Outside India only, optional (null for none). VAT / tax registration number; letters, digits, spaces and hyphens. In India it must be null or absent.
+          pattern: "^\\s*[A-Za-z0-9][A-Za-z0-9\\s-]*$"
+          description: >-
+            Outside India only, optional (null for none). VAT / tax registration number; letters, digits, spaces
+            and hyphens, at most 30 characters once the server has trimmed it and evened out its spaces (it saves
+            it that way). In India it must be null or absent.
 
     PaymentProvider:
       type: string
@@ -5817,8 +5834,18 @@ components:
             name: { type: string }
             interval: { $ref: "#/components/schemas/BillingInterval" }
         amount:
-          allOf: [{ $ref: "#/components/schemas/Price" }]
-          description: What the customer pays (the invoice total, GST included; on an export invoice, a client outside India, no GST and `gstIncluded` false)
+          allOf:
+            - { $ref: "#/components/schemas/Price" }
+            - type: object
+              required: [export]
+              properties:
+                export:
+                  type: boolean
+                  example: false
+                  description: >-
+                    True on an export invoice (a client billed outside India), false otherwise. `gstIncluded` false
+                    with `export` true means no GST at all (an export of services): never render "+ GST".
+          description: What the customer pays (the invoice total, GST included; on an export invoice, a client outside India, no GST, `gstIncluded` false and `export` true)
         invoice: { $ref: "#/components/schemas/Invoice" }
         description: { type: string, example: GrowthX Solar Lifetime }
         prefill:

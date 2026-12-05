@@ -100,7 +100,8 @@ def create_checkout():
 		"provider": "payu",
 		"reference": checkout.name,
 		"plan": {"id": plan.name, "name": plan.plan_name, "interval": plan.billing_interval},
-		"amount": price(invoice.grand_total, not export),
+		# `export`: no GST at all (an export of services); never to be shown as "+ GST"
+		"amount": {**price(invoice.grand_total, not export), "export": export},
 		"invoice": s.invoice(invoice),
 		"description": f"{product_name} {plan.plan_name}",
 		"prefill": {

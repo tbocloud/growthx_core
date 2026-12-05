@@ -48,6 +48,14 @@ def _call(module, fn, data=None, as_admin=True):
 
 
 class TestPartnerCommissions(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		if IC:  # a Fiscal Year, for the LUT a billing address outside India needs
+			from growthx_core.tests.test_checkout_payu import ensure_erpnext_company
+
+			ensure_erpnext_company()
+
 	def setUp(self):
 		frappe.set_user("Administrator")
 		frappe.get_doc(
@@ -238,8 +246,10 @@ class TestPartnerCommissions(IntegrationTestCase):
 	def _bill(self, account, address):
 		"""Save the account's billing details (this address, else Kerala's)."""
 		from growthx_core.billing import billing_details, payu
-		from growthx_core.tests.test_checkout_payu import KERALA
+		from growthx_core.tests.test_checkout_payu import KERALA, set_lut
 
+		if address.get("country"):
+			set_lut()  # billing outside India is open
 		doc = frappe.get_doc("GX Account", account)
 		payu.ensure_customer(doc)
 		billing_details.save(doc, {**KERALA, **address})
@@ -630,6 +640,31 @@ class TestPartnerCommissions(IntegrationTestCase):
 		self.assertEqual(status, 200, summary)
 		self.assertEqual(summary["activeCustomers"], 2)
 		self.assertEqual(summary["monthlyRecurringCommission"]["amount"], 20000 + 23600)
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_admin_mrr_counts_a_client_billed_outside_india_in_full(self):
+		"""Rs 1,180 a month each: Rs 1,000 for the client in India (GST off), Rs 1,180 for the one billed outside
+		India (no GST), as in the partner's own summary, in every admin figure."""
+		from growthx_core.tests.test_checkout_payu import DUBAI
+
+		india = self._customer("two", self.partner)
+		before = _call(admin, "summary")[1]["mrr"]["amount"]
+		self._bill(self.customer, DUBAI)
+		self._bill(india, {})
+		for account in (self.customer, india):
+			frappe.db.set_value("GX Account", account, "status", "active")
+			frappe.db.set_value("GX Subscription", {"account": account}, "status", "active")
+		expected = {self.customer: 118000, india: 100000}
+		self.assertEqual(_call(admin, "summary")[1]["mrr"]["amount"] - before, 218000)
+		status, body = _call(admin, "customers", {"q": f"{PREFIX}-cust-", "pageSize": 50})
+		self.assertEqual(status, 200, body)
+		self.assertEqual({c["id"]: c["mrr"]["amount"] for c in body["items"]}, expected)
+		for account, amount in expected.items():
+			self.assertEqual(_call(admin, "customer", {"id": account})[1]["mrr"]["amount"], amount)
+		status, detail = _call(admin, "partner", {"id": self.partner})
+		self.assertEqual(status, 200, detail)
+		self.assertEqual(detail["mrr"]["amount"], 218000)
+		self.assertEqual({c["id"]: c["mrr"]["amount"] for c in detail["customers"]}, expected)
 
 	def test_commission_history_and_the_partner_ledger(self):
 		self._commission(100, "approved", paid_on=nowdate())

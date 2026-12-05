@@ -1,10 +1,17 @@
 """Find or create the tboindia Customer for a GrowthX account (spec section 6, step 2).
 
 A matched customer is never written to. Anything uncertain stops with `ambiguous_customer`. A customer we created (marked in
-`customer_details`) that lost its Address or Contact to a partial failure gets them added, nothing else.
+`customer_details`) that lost its Address or Contact to a partial failure gets them added.
 
 A client billed outside India (Core's billing details) is created as a Company with GST category Overseas and its
-tax ID, in territory Rest Of The World, with an Overseas address in its country, as in Core."""
+tax ID, in territory Rest Of The World, with an Overseas address in its country, as in Core.
+
+A client whose billing crossed India's border (to or from another country) needs its tboindia customer to follow:
+tboindia's India Compliance refuses an export order (place of supply 96-Other Countries) for an Indian address,
+and an order with GST for an Overseas one. Our own customer gets a new primary Address from Core's billing details
+(the old one is kept, no longer primary) and its GST category, tax ID and territory. A matched customer that isn't
+ours is never written to: the sale stops with `customer_country_mismatch`, before anything is written, for a person
+to fix in tboindia. A change within India (state, GSTIN) is left as before: the order follows tboindia's address."""
 
 from growthx_core.billing import billing_details
 from growthx_core.billing.tboindia.client import TboindiaError
@@ -12,6 +19,8 @@ from growthx_core.billing.tboindia.client import TboindiaError
 REGISTERED = "Registered Regular"
 UNREGISTERED = "Unregistered"
 OVERSEAS = "Overseas"
+TERRITORY_INDIA = "India"
+TERRITORY_ABROAD = "Rest Of The World"
 LIMIT = 50
 
 
@@ -51,7 +60,9 @@ def _customers_by_name(client, customer_name):
 
 
 def _customer_info(client, name):
-	rows = client.find("Customer", [["name", "=", name]], ["name", "gstin", "customer_details"], limit=1)
+	rows = client.find(
+		"Customer", [["name", "=", name]], ["name", "gstin", "customer_details", "gst_category"], limit=1
+	)
 	return rows[0] if rows else {}
 
 
@@ -119,6 +130,75 @@ def _overseas(details) -> bool:
 	return bool(details.get("complete")) and country != billing_details.COUNTRY
 
 
+def _primary_address(client, customer):
+	"""The customer's address an order is for, as ERPNext picks it: the primary one, else the one it has."""
+	rows = client.find(
+		"Address",
+		[["Dynamic Link", "link_doctype", "=", "Customer"], ["Dynamic Link", "link_name", "=", customer]],
+		["name", "country", "gst_category", "is_primary_address", "disabled"],
+		limit=LIMIT,
+	)
+	rows = [r for r in rows if not r.get("disabled")]
+	return next((r for r in rows if r.get("is_primary_address")), rows[0] if rows else None)
+
+
+def _abroad(address) -> bool:
+	"""A tboindia Address outside India (or Overseas, as India Compliance requires of one)."""
+	country = address.get("country") or billing_details.COUNTRY
+	return country != billing_details.COUNTRY or address.get("gst_category") == OVERSEAS
+
+
+def _align(client, name, details, gstin, dry_run):
+	"""Our customer, when Core bills the client on the other side of India's border than its tboindia primary
+	address (or GST category) says: a new primary Address from Core's details, then the Customer's GST category,
+	tax ID (none in India), GSTIN and territory. Each step is checked again on a retry after a partial failure."""
+	if dry_run or not details.get("complete"):
+		return
+	overseas = _overseas(details)
+	category = _category(details, gstin)
+	address = _primary_address(client, name)
+	if address and _abroad(address) != overseas:
+		client.update("Address", address["name"], {"is_primary_address": 0})
+		client.insert(_address_doc(name, details, category, gstin))
+	if (_customer_info(client, name).get("gst_category") == OVERSEAS) != overseas:
+		client.update(
+			"Customer",
+			name,
+			{
+				"gst_category": category,
+				"gstin": gstin,
+				"tax_id": details.get("taxId") if overseas else None,
+				"territory": TERRITORY_ABROAD if overseas else TERRITORY_INDIA,
+			},
+		)
+
+
+def _check_country(name, label, abroad, export):
+	"""The sale (an export or not) and the customer's address must be on the same side of India's border:
+	tboindia's India Compliance would refuse the order. `abroad`: the customer's address is outside India."""
+	if export is None or abroad == export:
+		return
+	where = "another country" if abroad else "India"
+	sale = "outside India" if export else "in India"
+	if name is None:  # Core's billing details changed since the payment
+		raise TboindiaError(
+			"customer_country_mismatch",
+			f"a new customer in tboindia would have an address in {where} (Core's billing details now); Core"
+			f" billed {label} {sale} for this payment",
+		)
+	raise TboindiaError(
+		"customer_country_mismatch",
+		f"{name} in tboindia has an address in {where}; Core bills {label} {sale}",
+	)
+
+
+def _theirs_abroad(client, name) -> bool:
+	address = _primary_address(client, name)
+	if address:
+		return _abroad(address)
+	return _customer_info(client, name).get("gst_category") == OVERSEAS
+
+
 def _category(details, gstin):
 	if _overseas(details):
 		return OVERSEAS
@@ -173,7 +253,7 @@ def _create(client, account, label, email, details, gstin):
 		"customer_name": label,
 		"customer_type": "Company" if gstin or overseas else "Individual",
 		"customer_group": "Commercial",
-		"territory": "Rest Of The World" if overseas else "India",
+		"territory": TERRITORY_ABROAD if overseas else TERRITORY_INDIA,
 		"gst_category": category,
 		"customer_details": _marker(account),
 	}
@@ -188,8 +268,10 @@ def _create(client, account, label, email, details, gstin):
 	return name
 
 
-def resolve_customer(client, account, dry_run):
-	"""(tboindia Customer name, created?). In a dry run, (None, True) where it would create."""
+def resolve_customer(client, account, dry_run, export=None):
+	"""(tboindia Customer name, created?). In a dry run, (None, True) where it would create. `export`: the sale
+	is an export (no GST), or not; its customer's address must be on the same side of India's border
+	(`customer_country_mismatch` otherwise). None: not checked."""
 	details = billing_details.get(account)
 	label = details.get("billingName") or account.account_name
 	gstin = (details.get("gstin") or "").strip().upper() or None
@@ -199,13 +281,19 @@ def resolve_customer(client, account, dry_run):
 	name = _ours(client, marker, gstin)
 	if name:
 		_complete(client, name, label, email, details, gstin, dry_run)
+		_align(client, name, details, gstin, dry_run)
+		# as _align leaves it (or would, in a dry run)
+		abroad = _overseas(details) if details.get("complete") else _theirs_abroad(client, name)
+		_check_country(name, label, abroad, export)
 		return name, False
 	name = _by_gstin(client, gstin) if gstin else None
 	if name is None and email:
 		name = _by_email(client, email, gstin)
 	if name:
+		_check_country(name, label, _theirs_abroad(client, name), export)
 		return name, False
 	_by_name(client, account, label)
+	_check_country(None, label, _overseas(details), export)
 	if dry_run:
 		return None, True
 	return _create(client, account, label, email, details, gstin), True

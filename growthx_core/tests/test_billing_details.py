@@ -9,7 +9,7 @@ from frappe.tests import IntegrationTestCase
 from growthx_core import accounts
 from growthx_core.api.v1 import customer
 from growthx_core.billing import billing_details
-from growthx_core.tests.test_checkout_payu import IC, _call
+from growthx_core.tests.test_checkout_payu import IC, _call, ensure_erpnext_company, lut_year, set_lut
 
 KERALA_GSTIN = "32AABCK1234M1ZT"
 SELLER_GSTIN = "32AAVFT5109L1ZQ"
@@ -45,8 +45,14 @@ DUBAI = {
 
 @unittest.skipUnless(IC, "needs India Compliance (CI installs it)")
 class TestBillingDetails(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		ensure_erpnext_company()  # a Fiscal Year, for the LUT's
+
 	def setUp(self):
 		frappe.set_user("Administrator")
+		set_lut()  # billing outside India is open (see test_billing_outside_india_waits_for_the_lut)
 		self.user, _ = accounts.create_customer_account(
 			email=f"gx-billing-{uuid.uuid4().hex[:8]}@example.com",
 			full_name="Billing Test",
@@ -270,9 +276,76 @@ class TestBillingDetails(IntegrationTestCase):
 		for text in ("Business Bay Tower", "Dubai<br>", "United Arab Emirates"):
 			self.assertIn(text, html)
 		self.assertNotIn("PIN Code", html)
+		# no empty line after the country (the standard template's, for phone, fax and email)
+		self.assertTrue(html.rstrip().endswith("United Arab Emirates<br>"), html)
 		self.assertEqual(
 			self._audit(), ["Noor Solar FZ-LLC, Dubai, United Arab Emirates, tax ID 100123456700003"]
 		)
+
+	def test_billing_outside_india_waits_for_the_lut(self):
+		"""The LUT is the go-live switch: no address outside India can be saved without the one its invoices
+		need (for this financial year). An Indian address never needs it."""
+		refused = (503, "payment_unavailable", "Billing outside India isn't available yet.")
+		for what, arn, year in (
+			("no LUT", None, None),
+			("last year's", "AD3203269999999", lut_year(-1)),
+			("next year's", "AD3203269999999", lut_year(1)),
+		):
+			with self.subTest(what):
+				frappe.db.set_single_value(
+					"GX Billing Settings", {"lut_arn": arn, "lut_financial_year": year}
+				)
+				status, body = self._save(**DUBAI)
+				self.assertEqual((status, body["error"]["code"], body["error"]["message"]), refused)
+				address = self._get()[1]["address"]  # nothing saved: none yet, or the Indian one as it was
+				self.assertIn(address and address["country"], (None, "India"))
+				status, body = self._save()  # India: unaffected
+				self.assertEqual((status, body["address"]["country"]), (200, "India"), body)
+		set_lut()
+		status, body = self._save(**DUBAI)
+		self.assertEqual((status, body["gstCategory"]), (200, "overseas"), body)
+		status, body = self._save()
+		self.assertEqual((status, body["gstCategory"]), (200, "unregistered"), body)
+
+	def test_a_country_template_is_never_made_the_default_or_announced(self):
+		"""On a site with no default Address Template, Frappe makes the first one the default and says so: the
+		message must not reach the customer's response."""
+		frappe.db.set_value("Address Template", {"is_default": 1}, "is_default", 0)  # rolled back
+		frappe.db.delete("Address Template", {"country": "Oman"})
+		frappe.local.message_log = []
+		status, body = self._save(**{**DUBAI, "country": "Oman", "city": "Muscat", "state": None})
+		self.assertEqual(status, 200, body)
+		self.assertEqual(frappe.local.message_log, [])
+		self.assertTrue(frappe.db.exists("Address Template", "Oman"))
+
+	def test_export_customers_picks_the_address_address_name_picks(self):
+		"""A customer with several billing addresses: the primary one, else the first made, in both."""
+		self._save(**DUBAI)
+		customer = self._customer()
+		dubai = billing_details.address_name(customer)
+		india = frappe.get_doc(
+			{
+				"doctype": "Address",
+				"address_type": "Billing",
+				"address_line1": "1 MG Road",
+				"city": "Kochi",
+				"state": "Kerala",
+				"pincode": "682001",
+				"country": "India",
+				"gst_category": "Unregistered",
+				"links": [{"link_doctype": "Customer", "link_name": customer}],
+			}
+		).insert(ignore_permissions=True)
+		for primary, expected in ((dubai, dubai), (india.name, india.name), (None, dubai)):
+			with self.subTest(primary=primary):
+				for name in (dubai, india.name):
+					frappe.db.set_value("Address", name, "is_primary_address", int(name == primary))
+				self.assertEqual(billing_details.address_name(customer), expected)
+				export = expected == dubai
+				self.assertEqual(billing_details.is_export(customer), export)
+				self.assertEqual(
+					billing_details.export_customers([customer]), {customer} if export else set()
+				)
 
 	def test_country_names_are_erpnexts_and_absent_means_india(self):
 		status, body = self._save(**{**DUBAI, "country": " united arab emirates ", "taxId": None})

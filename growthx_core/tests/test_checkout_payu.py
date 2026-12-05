@@ -52,6 +52,23 @@ LUT_TEXT = "Supply meant for export of services under LUT without payment of int
 FORM = {"url": "https://test.payu.in/_payment", "params": {"key": "k", "txnid": "PAYUtest", "hash": "h"}}
 
 
+def lut_year(offset: int = 0) -> str:
+	"""This financial year as GX Billing Settings holds it ("2026-27"), or `offset` years from it."""
+	from growthx_core.setup import gst
+
+	short = gst.naming_fiscal_year(frappe._dict(posting_date=nowdate()))
+	start = 2000 + int(short[:2]) + offset
+	return f"{start}-{(start + 1) % 100:02d}"
+
+
+def set_lut(arn=TEST_ARN, year=None):
+	"""GX Billing Settings' LUT (the go-live switch for billing outside India), for this financial year unless
+	`year` says otherwise. Needs a Fiscal Year (ensure_erpnext_company)."""
+	frappe.db.set_single_value(
+		"GX Billing Settings", {"lut_arn": arn, "lut_financial_year": lut_year() if year is None else year}
+	)
+
+
 def item_gst() -> dict:
 	"""India Compliance requires an HSN/SAC code on sales items."""
 	if not IC:
@@ -1394,12 +1411,7 @@ class TestCheckoutPayU(IntegrationTestCase):
 
 	def _lut(self, arn=TEST_ARN, year=None):
 		"""GX Billing Settings' LUT, for this financial year unless `year` (e.g. "2025-26") says otherwise."""
-		from growthx_core.setup import gst
-
-		if year is None:
-			short = gst.naming_fiscal_year(frappe._dict(posting_date=nowdate(), company=COMPANY))
-			year = f"20{short}"
-		frappe.db.set_single_value("GX Billing Settings", {"lut_arn": arn, "lut_financial_year": year})
+		set_lut(arn, year)
 
 	def _refused_checkout(self) -> str:
 		"""A checkout refused with 503 payment_unavailable; returns the reason it logged (deferred, so read
@@ -1441,7 +1453,7 @@ class TestCheckoutPayU(IntegrationTestCase):
 		self.assertIn("United Arab Emirates", si.address_display)
 		self.assertEqual(
 			(body["amount"], body["invoice"]["subtotal"]["amount"], body["invoice"]["tax"]["amount"]),
-			({"amount": 15000000, "currency": "INR", "gstIncluded": False}, 15000000, 0),
+			({"amount": 15000000, "currency": "INR", "gstIncluded": False, "export": True}, 15000000, 0),
 		)
 		# the same invoice again on the next call
 		_, again = self._checkout()
@@ -1464,10 +1476,12 @@ class TestCheckoutPayU(IntegrationTestCase):
 		)
 
 	def test_no_export_invoice_without_an_lut_for_this_financial_year(self):
+		self._lut()  # saving the address needs it (billing_details._require_lut); then it goes or lapses
 		self._billing(**DUBAI)
 		cases = (
 			("no LUT", None, None, "has no LUT"),
 			("last year's", TEST_ARN, "2001-02", "is for 2001-02, not this financial year"),
+			("next year's", TEST_ARN, lut_year(1), f"is for {lut_year(1)}, not this financial year"),
 		)
 		for what, arn, year, reason in cases:
 			with self.subTest(what):
@@ -1500,6 +1514,11 @@ class TestCheckoutPayU(IntegrationTestCase):
 		self._billing()
 		with self.assertRaisesRegex(payu.Unavailable, r"GST 0(\.0)? is not 18"):
 			tax_invoice.check(si, tax_invoice.buyer(account, COMPANY), self.plan)
+		# an export line India Compliance didn't make Zero-Rated is refused (GSTR-1 would misreport it)
+		si.items[0].gst_treatment = "Taxable"
+		with self.assertRaisesRegex(payu.Unavailable, "lines are Taxable, not Zero-Rated"):
+			tax_invoice.check(si, export_buyer, self.plan)
+		si.items[0].gst_treatment = "Zero-Rated"
 		# and an export invoice with GST rows is refused for the export buyer
 		si.taxes[:] = [frappe._dict(tax_amount=22881.36)]
 		si.total_taxes_and_charges = 22881.36
@@ -1539,7 +1558,7 @@ class TestCheckoutPayU(IntegrationTestCase):
 				previous = body
 		si = self._invoice(previous)
 		self.assertEqual((si.place_of_supply, si.total_taxes_and_charges), ("32-Kerala", 22881.36))
-		self.assertTrue(body["amount"]["gstIncluded"])
+		self.assertEqual((body["amount"]["gstIncluded"], body["amount"]["export"]), (True, False))
 		# unchanged details keep the same invoice, abroad too
 		self._billing(**DUBAI)
 		_, abroad = self._checkout()
@@ -1564,7 +1583,10 @@ class TestCheckoutPayU(IntegrationTestCase):
 		self.assertIn(f"invoice {si.name}", self._payment_audit())
 
 	def test_record_payment_for_a_client_outside_india_without_an_lut_makes_no_invoice(self):
+		self._lut()
 		self._billing(**DUBAI)
+		# the LUT taken out again (or never renewed for the new year)
+		frappe.db.set_single_value("GX Billing Settings", {"lut_arn": None, "lut_financial_year": None})
 		with patch.dict(frappe.local.conf, {"growthx_bank_account": self._bank()}):
 			status, res = self._record_payment(reference="NEFT-NOLUT")
 		self.assertEqual(status, 200, res)

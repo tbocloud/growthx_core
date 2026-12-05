@@ -15,6 +15,11 @@ GST (billing.tax_invoice): the address takes a free-text region (`state`) and po
 both optional, and no GSTIN; the Address and the Customer get GST category Overseas, and the optional
 tax ID (VAT/TRN, `taxId`) goes on the Customer's standard tax_id, which ERPNext copies onto each invoice.
 Back in India, the tax ID is cleared.
+
+Billing outside India opens with the LUT: saving another country needs the LUT an export invoice needs
+(GX Billing Settings' ARN for this financial year, billing.tax_invoice.lut). Without it the save is refused
+(503 payment_unavailable, "Billing outside India isn't available yet."), so no overseas details exist before
+go-live, whoever saves them (the customer, or the admin's add_direct_site).
 """
 
 import re
@@ -162,6 +167,8 @@ def save(account, data: dict) -> dict:
 	billing_name = values.pop("billing_name") or account.account_name
 	country = values.pop("country")
 	tax_id = values.pop("tax_id")
+	if country != COUNTRY:
+		_require_lut()
 	if country == COUNTRY:
 		gst_category = REGISTERED if values["gstin"] else UNREGISTERED
 	else:
@@ -212,17 +219,48 @@ def save(account, data: dict) -> dict:
 	return get(account)
 
 
+def _require_lut():
+	"""Billing outside India needs the LUT its invoices need (tax_invoice.lut): 503 without it."""
+	from growthx_core.billing import payu, tax_invoice
+
+	company = frappe.conf.get("growthx_company") or frappe.defaults.get_global_default("company")
+	try:
+		tax_invoice.lut(company)
+	except payu.Unavailable as e:
+		frappe.log_error(
+			title="GrowthX: billing outside India isn't available", message=str(e), defer_insert=True
+		)
+		raise ApiError(503, "payment_unavailable", "Billing outside India isn't available yet.") from None
+
+
 def _address_template(country: str):
 	"""ERPNext prints an address with its country's Address Template, else the default one, India
 	Compliance's: that leaves out the region of an address outside India and calls its postal code a PIN
 	code. A country without its own gets Frappe's standard template (the lines, city, region, postal code
 	and country)."""
+	from frappe.contacts.doctype.address_template.address_template import get_default_address_template
+
 	if frappe.db.exists("Address Template", country):
 		return
+	doc = frappe.get_doc(
+		{
+			"doctype": "Address Template",
+			"country": country,
+			"is_default": 0,
+			# without the standard template's empty line after the country (for phone, fax and email: none)
+			"template": get_default_address_template().replace(
+				"{{ country }}<br>\n<br>\n", "{{ country }}<br>\n"
+			),
+		}
+	)
+	muted = frappe.flags.mute_messages
+	frappe.flags.mute_messages = True  # Frappe's note when it makes a site's first template the default
 	try:
-		frappe.get_doc({"doctype": "Address Template", "country": country}).insert(ignore_permissions=True)
+		doc.insert(ignore_permissions=True)
 	except frappe.DuplicateEntryError:
 		pass  # another request made it meanwhile
+	finally:
+		frappe.flags.mute_messages = muted
 
 
 def _validate(data: dict) -> dict:

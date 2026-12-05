@@ -32,7 +32,16 @@ MAX_ERROR = 500
 # Errors a person must look at; the row fails at once and alerts (still retried hourly, alerted again only if
 # the error changes). `refused` is any 4xx from tboindia (a validation, a permission, a credit limit), and
 # `not_configured` a missing or bad growthx_tboindia_sync: neither goes away by waiting.
-NEEDS_A_PERSON = ("ambiguous_customer", "item_missing", "tax_mismatch", "refused", "not_configured")
+# `customer_country_mismatch`: a matched tboindia customer (not ours, never written to) is on the other side of
+# India's border than the sale (an export or not), or Core's billing details crossed it since the payment.
+NEEDS_A_PERSON = (
+	"ambiguous_customer",
+	"item_missing",
+	"tax_mismatch",
+	"refused",
+	"not_configured",
+	"customer_country_mismatch",
+)
 # How long a worker waits for another one sending an order for the same account (see _account_lock).
 LOCK_WAIT_SECONDS = 30
 ROW_FIELDS = [
@@ -49,6 +58,7 @@ ROW_FIELDS = [
 	"key",
 	"gross_amount",
 	"gst_rate",
+	"export",
 	"last_error",
 ]
 # Raised, never recorded on the row: the database undid the transaction, the row's lock included.
@@ -97,6 +107,7 @@ def queue_payment(
 			# the price and GST rate as they were, for an order without an invoice
 			"gross_amount": gross_amount,
 			"gst_rate": plan.gst_rate,
+			"export": _sold_as_export(account, sales_invoice),
 			"paid_on": paid_on,
 			"gateway": gateway,
 			"reference": reference,
@@ -108,6 +119,17 @@ def queue_payment(
 	# Our own after-commit callback, so a queue that is down can't turn a committed payment into an error.
 	frappe.db.after_commit.add(lambda: _enqueue(row.name))
 	return row.name
+
+
+def _sold_as_export(account, sales_invoice: str | None) -> int:
+	"""1 for an export payment (no GST), as decided when it was paid: Core's invoice is an export of services;
+	without an invoice, the account is billed outside India (as its commission, partners.commissions)."""
+	if sales_invoice:
+		invoice = frappe.db.get_value(
+			"Sales Invoice", sales_invoice, ["gst_category", "place_of_supply"], as_dict=True
+		)
+		return int(bool(invoice) and tax_invoice.is_export(invoice))
+	return int(billing_details.is_export(account.customer))
 
 
 def _enqueue(row_name: str) -> None:
@@ -173,7 +195,8 @@ def _send(client, row, dry_run: bool, progress: dict) -> None:
 	item_tax = None if export else _item_tax(client, _gst_rate(row, invoice))
 	account = frappe.get_doc("GX Account", row.account)
 	with _account_lock(row.account):
-		customer = customers.resolve_customer(client, account, dry_run)[0]  # [1]: created; not needed
+		# [1]: created; not needed
+		customer = customers.resolve_customer(client, account, dry_run, export)[0]
 		progress["tboindia_customer"] = customer
 		address, state, gstin = _order_address(client, customer, account)
 		if export:  # no GST: no template
@@ -306,11 +329,16 @@ def _gst_rate(row, invoice):
 
 
 def _export(row, invoice) -> bool:
-	"""An export payment, without GST: Core's invoice is an export of services; without an invoice, the account
-	is billed outside India (its billing details now: an order is normally sent minutes after the payment)."""
-	if invoice:
-		return invoice.export
-	return billing_details.is_export(frappe.db.get_value("GX Account", row.account, "customer"))
+	"""An export payment, without GST, as the row was queued (see _sold_as_export): never what the client's
+	billing details say by the time the order is sent. Core's invoice must agree."""
+	export = bool(cint(row.export))
+	if invoice and invoice.export != export:
+		raise TboindiaError(
+			"tax_mismatch",
+			f"{invoice.name} is {'an export' if invoice.export else 'invoiced with GST'}, the queued payment"
+			f" {'with GST' if invoice.export else 'an export'}",
+		)
+	return export
 
 
 def _check_totals(order: dict, row, invoice, item_tax: dict | None, export: bool = False) -> None:
@@ -358,6 +386,8 @@ def _check_totals(order: dict, row, invoice, item_tax: dict | None, export: bool
 def _check_export_totals(order: dict, row, invoice) -> None:
 	if order.get("taxes"):
 		problem = "it has tax rows, and Core's sale is an export without GST"
+	elif cint(order.get("is_export_with_gst")):
+		problem = "it is an export with GST, and Core's sale is an export without GST"
 	elif order.get("place_of_supply") != orders.EXPORT_PLACE_OF_SUPPLY:
 		problem = (
 			f"its place of supply is {order.get('place_of_supply')!r}, not {orders.EXPORT_PLACE_OF_SUPPLY}"

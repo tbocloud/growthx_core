@@ -11,8 +11,8 @@ ERPNext can still charge another Item Tax Template (one tboindia's item or item 
 tboindia computed are checked before an order is submitted (sync._check_totals, expected_totals).
 
 An export payment (Core's invoice is an export of services, without GST: a client outside India) makes an order
-with no tax rows and no Item Tax Template, its line at Core's total, and place of supply 96-Other Countries, which
-tboindia's India Compliance allows only for an Overseas address.
+with no tax rows and no Item Tax Template, its line at Core's total, place of supply 96-Other Countries (which
+tboindia's India Compliance allows only for an Overseas address) and is_export_with_gst off.
 """
 
 import frappe
@@ -148,7 +148,7 @@ def build_order(
 	}
 	if export:
 		del order["taxes_and_charges"], order["items"][0]["item_tax_template"]
-		order["place_of_supply"] = EXPORT_PLACE_OF_SUPPLY
+		order.update(place_of_supply=EXPORT_PLACE_OF_SUPPLY, is_export_with_gst=0)
 	if address:
 		order["customer_address"] = address
 	return order

@@ -17,9 +17,10 @@ the place of supply and the GSTIN; for an export, also the tax ID and the LUT de
 checkout is replaced.
 
 A billing address outside India makes an export of services without payment of GST, under TBO's LUT
-(India Compliance: GST category Overseas, place of supply 96-Other Countries, is_export_with_gst off). The
-invoice has no GST rows, so its total is the plan price with no GST; the line keeps the plan's item, SAC
-and Item Tax Template, and India Compliance makes it Zero-Rated. The LUT declaration (LUT_WORDING and the
+(India Compliance: GST category Overseas, place of supply 96-Other Countries, is_export_with_gst off; Core
+sets all three on the invoice, and saves the Address as Overseas, which India Compliance requires of an address
+outside India). The invoice has no GST rows, so its total is the plan price with no GST; the line keeps the
+plan's item, SAC and Item Tax Template, and India Compliance makes it Zero-Rated (check requires it). The LUT declaration (LUT_WORDING and the
 ARN) goes in the invoice's Terms, as issued, and the PDF prints it. The LUT is GX Billing Settings' ARN and
 financial year: an export invoice is refused (Unavailable) without one for the invoice's financial year,
 or with SEZ / Overseas transactions off in GST Settings.
@@ -41,6 +42,7 @@ PRINT_FORMAT = "GrowthX Tax Invoice"
 TAX_TOLERANCE = 0.05
 OVERSEAS = "Overseas"
 EXPORT_PLACE_OF_SUPPLY = "96-Other Countries"
+ZERO_RATED = "Zero-Rated"  # India Compliance's gst_treatment of an export line (GSTR-1)
 # Rule 46's wording, until the accountant gives the exact text.
 LUT_WORDING = "Supply meant for export of services under LUT without payment of integrated tax"
 SETTINGS = "GX Billing Settings"
@@ -228,7 +230,14 @@ def apply(si, details, plan, company: str):
 	if is_export(details):
 		# No GST rows (with none, the line's Item Tax Template charges nothing), and none added by ERPNext
 		# from the Item Tax Template either (Accounts Settings' add_taxes_from_item_tax_template).
-		si.update({"is_export_with_gst": 0, "terms": details.lut})
+		si.update(
+			{
+				"gst_category": details.gst_category,
+				"place_of_supply": details.place_of_supply,
+				"is_export_with_gst": 0,
+				"terms": details.lut,
+			}
+		)
 		si.set("taxes", [])
 		si.flags.dont_auto_add_taxes = True
 		return
@@ -247,6 +256,9 @@ def check(si, details, plan):
 		problems.append(f"total {si.grand_total} (rounded {si.rounded_total}) is not the plan price {price}")
 	if export and (si.taxes or flt(si.total_taxes_and_charges) or cint(si.is_export_with_gst)):
 		problems.append(f"an export invoice has GST {si.total_taxes_and_charges} in {len(si.taxes)} rows")
+	elif export and any(row.get("gst_treatment") != ZERO_RATED for row in si.items):
+		treatments = sorted({row.get("gst_treatment") or "none" for row in si.items})
+		problems.append(f"an export invoice's lines are {', '.join(treatments)}, not {ZERO_RATED}")
 	elif abs(flt(si.total_taxes_and_charges) - expected_tax) > TAX_TOLERANCE:
 		problems.append(
 			f"GST {si.total_taxes_and_charges} is not {plan.gst_rate}% of {price} ({expected_tax})"
