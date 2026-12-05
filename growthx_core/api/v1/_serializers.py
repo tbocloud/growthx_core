@@ -99,7 +99,8 @@ def admin_plan(p) -> dict:
 	}
 
 
-def site(t) -> dict:
+def site(t, usage: dict | None = None) -> dict:
+	"""`usage` (database and disk size, from billing.site_usage) is null for a site with none."""
 	return {
 		"id": t.name,
 		"productSlug": t.product,
@@ -110,6 +111,7 @@ def site(t) -> dict:
 		"subscriptionId": t.subscription or None,
 		"createdAt": iso(t.creation),
 		"readyAt": iso(t.ready_at),
+		"usage": usage,
 	}
 
 
@@ -130,8 +132,8 @@ def _steps(tenant_doc, admin=False) -> list:
 	return rows
 
 
-def site_detail(tenant_doc) -> dict:
-	return {**site(tenant_doc), "steps": _steps(tenant_doc)}
+def site_detail(tenant_doc, usage: dict | None = None) -> dict:
+	return {**site(tenant_doc, usage), "steps": _steps(tenant_doc)}
 
 
 def admin_tenant(t, customer_name: str | None = None) -> dict:

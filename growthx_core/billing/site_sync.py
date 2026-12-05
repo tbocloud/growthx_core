@@ -9,6 +9,7 @@ state each imported tenant should be in, and records what the job says it did. A
 never changed by a report. Core's own sites (`core_sites`) are never listed, whatever a tenant says.
 """
 
+import json
 from urllib.parse import urlsplit
 
 import frappe
@@ -218,7 +219,11 @@ def _platform_list() -> list | None:
 	try:
 		rows = frappe.parse_json(raw) if raw else []
 	except ValueError:
-		return None
+		try:
+			# frappe's parser refuses an integer beyond 64 bits, which would unlist every site for one bad value
+			rows = json.loads(raw)
+		except ValueError:
+			return None
 	return rows if isinstance(rows, list) else None
 
 

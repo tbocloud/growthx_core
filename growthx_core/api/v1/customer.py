@@ -24,7 +24,7 @@ from growthx_core.api.v1._core import (
 	validation_error,
 )
 from growthx_core.billing import billing_details as billing_details_store
-from growthx_core.billing import payu, tax_invoice
+from growthx_core.billing import payu, site_usage, tax_invoice
 from growthx_core.billing.doctype.gx_subscription.gx_subscription import sync_account_status
 from growthx_core.billing.locks import lock_account
 from growthx_core.provisioning import apps, custom_domains, runner, site_login
@@ -39,6 +39,7 @@ SITE_FIELDS = [
 	"subscription",
 	"creation",
 	"ready_at",
+	"platform_site",
 ]
 # A clash with a payment being applied or the renewal job, which clears in minutes: a deadlock, a lock wait
 # that timed out (QueryTimeoutError: the job holds the account lock through its Press calls), or a document
@@ -86,12 +87,16 @@ def sites():
 		limit_start=(page - 1) * page_size,
 		limit_page_length=page_size,
 	)
-	return page_meta(page, page_size, frappe.db.count("GX Tenant", filters), [s.site(r) for r in rows])
+	usages = site_usage.usages_for(rows)
+	return page_meta(
+		page, page_size, frappe.db.count("GX Tenant", filters), [s.site(r, usages[r.name]) for r in rows]
+	)
 
 
 @endpoint(methods=("GET",), roles=("customer",))
 def site():
-	return s.site_detail(_own_tenant(get_str(query(), "id", required=True)))
+	tenant = _own_tenant(get_str(query(), "id", required=True))
+	return s.site_detail(tenant, site_usage.usages_for([tenant])[tenant.name])
 
 
 @endpoint(methods=("POST",), roles=("customer",))

@@ -5475,6 +5475,24 @@ components:
         subscriptionId: { type: string, nullable: true }
         createdAt: { type: string, format: date-time }
         readyAt: { type: string, format: date-time, nullable: true }
+        usage:
+          nullable: true
+          description: |
+            The site's database and disk size, for ERPNext Direct sites (`origin: imported`) the platform reports on. `null` when
+            there is nothing to show (not an imported site, not on the platform's list, or no measurement yet): show nothing.
+            Limits are optional per plan (GX Plan "Storage limits"); nothing is enforced.
+          allOf:
+            - $ref: "#/components/schemas/SiteUsage"
+
+    SiteUsage:
+      type: object
+      required: [databaseMb, diskMb, measuredAt, databaseLimitMb, diskLimitMb]
+      properties:
+        databaseMb: { type: integer, minimum: 0, example: 4567 }
+        diskMb: { type: integer, minimum: 0, description: "Public plus private files; backups aren't counted", example: 22340 }
+        measuredAt: { type: string, format: date-time, description: When Press measured it (UTC) }
+        databaseLimitMb: { type: integer, nullable: true, description: "The plan's database limit in MB (GB x 1024, rounded); null: no limit", example: 10240 }
+        diskLimitMb: { type: integer, nullable: true, description: "The plan's disk limit in MB (GB x 1024, rounded); null: no limit", example: null }
 
     ProvisioningStep:
       type: object
