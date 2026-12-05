@@ -22,7 +22,10 @@
   "gateway_plan_id",
   "section_break_1",
   "description",
-  "features"
+  "features",
+  "storage_limits_section",
+  "database_limit_gb",
+  "disk_limit_gb"
  ],
  "fields": [
   {
@@ -137,11 +140,30 @@
    "fieldname": "features",
    "fieldtype": "Small Text",
    "label": "Features"
+  },
+  {
+   "collapsible": 1,
+   "description": "Shown to the customer next to their site's size. Empty or 0: no limit. Nothing is enforced.",
+   "fieldname": "storage_limits_section",
+   "fieldtype": "Section Break",
+   "label": "Storage limits"
+  },
+  {
+   "fieldname": "database_limit_gb",
+   "fieldtype": "Float",
+   "label": "Database limit (GB)",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "disk_limit_gb",
+   "fieldtype": "Float",
+   "label": "Disk limit (GB)",
+   "non_negative": 1
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-03 12:00:00.000000",
+ "modified": "2026-12-05 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "GrowthX Core",
  "name": "GX Plan",
