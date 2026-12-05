@@ -13,7 +13,17 @@ The plan price includes GST, so the invoice total is always the plan price:
   different amount, or get an invoice without the GST.
 
 `buyer_snapshot` is what an unpaid invoice must still match (the billing name, the address as printed,
-the place of supply and the GSTIN); otherwise the checkout is replaced.
+the place of supply and the GSTIN; for an export, also the tax ID and the LUT declaration); otherwise the
+checkout is replaced.
+
+A billing address outside India makes an export of services without payment of GST, under TBO's LUT
+(India Compliance: GST category Overseas, place of supply 96-Other Countries, is_export_with_gst off; Core
+sets all three on the invoice, and saves the Address as Overseas, which India Compliance requires of an address
+outside India). The invoice has no GST rows, so its total is the plan price with no GST; the line keeps the
+plan's item, SAC and Item Tax Template, and India Compliance makes it Zero-Rated (check requires it). The LUT declaration (LUT_WORDING and the
+ARN) goes in the invoice's Terms, as issued, and the PDF prints it. The LUT is GX Billing Settings' ARN and
+financial year: an export invoice is refused (Unavailable) without one for the invoice's financial year,
+or with SEZ / Overseas transactions off in GST Settings.
 
 The PDF is GrowthX's own print format, "GrowthX Tax Invoice" (billing/print_format), also the Sales
 Invoice default in the desk (setup.gst). India Compliance's "GST Tax Invoice" doesn't print the
@@ -24,12 +34,18 @@ the date. No letterhead.
 """
 
 import frappe
-from frappe.utils import cint, flt
+from frappe.utils import cint, flt, nowdate
 
 PRINT_FORMAT = "GrowthX Tax Invoice"
 # GST on each line is rounded to the paisa, so the computed tax may differ from the exact split by a
 # paisa or two.
 TAX_TOLERANCE = 0.05
+OVERSEAS = "Overseas"
+EXPORT_PLACE_OF_SUPPLY = "96-Other Countries"
+ZERO_RATED = "Zero-Rated"  # India Compliance's gst_treatment of an export line (GSTR-1)
+# Rule 46's wording, until the accountant gives the exact text.
+LUT_WORDING = "Supply meant for export of services under LUT without payment of integrated tax"
+SETTINGS = "GX Billing Settings"
 
 
 def _unavailable(reason: str):
@@ -55,8 +71,10 @@ def buyer(account, company: str) -> frappe._dict:
 		raise _unavailable(f"{company} has no company address; run growthx_core.setup.gst.run")
 
 	address = frappe.db.get_value(
-		"Address", customer_address, ["address_title", "state", "gstin"], as_dict=True
+		"Address", customer_address, ["address_title", "state", "gstin", "country"], as_dict=True
 	)
+	if (address.country or billing_details.COUNTRY) != billing_details.COUNTRY:
+		return _export_buyer(account, company, customer_address, address, company_address)
 	company_state = frappe.db.get_value("Address", company_address, "state")
 	codes = billing_details.states()
 	if address.state not in codes:
@@ -79,13 +97,72 @@ def buyer(account, company: str) -> frappe._dict:
 	)
 
 
+def _export_buyer(account, company: str, customer_address: str, address, company_address: str):
+	"""buyer() for a billing address outside India: an export of services under the LUT, without GST."""
+	from frappe.contacts.doctype.address.address import render_address
+
+	declaration = lut(company)
+	if not frappe.db.get_single_value("GST Settings", "enable_overseas_transactions", cache=False):
+		raise _unavailable(
+			"GST Settings has SEZ / Overseas transactions off: no export invoices;"
+			" run growthx_core.setup.gst.run"
+		)
+	return frappe._dict(
+		customer_name=address.address_title or account.account_name,
+		customer_address=customer_address,
+		address_display=render_address(customer_address, check_permissions=False),
+		company_address=company_address,
+		gstin=None,
+		gst_category=OVERSEAS,
+		place_of_supply=EXPORT_PLACE_OF_SUPPLY,
+		tax_category="",
+		taxes_and_charges="",
+		tax_id=frappe.db.get_value("Customer", account.customer, "tax_id") or None,
+		lut=declaration,
+	)
+
+
+def is_export(doc) -> bool:
+	"""An export invoice, or buyer(): GST category Overseas and place of supply 96-Other Countries (India
+	Compliance's export; is_export_with_gst is always off on ours)."""
+	return doc.get("gst_category") == OVERSEAS and doc.get("place_of_supply") == EXPORT_PLACE_OF_SUPPLY
+
+
+def lut(company: str) -> str:
+	"""The LUT declaration for an export invoice made today: LUT_WORDING and GX Billing Settings' ARN, which
+	must be for today's financial year (as the invoice number writes it, "26-27"). Unavailable otherwise."""
+	from growthx_core.billing.doctype.gx_billing_settings.gx_billing_settings import short_year
+	from growthx_core.setup import gst
+
+	try:
+		arn = frappe.db.get_single_value(SETTINGS, "lut_arn", cache=False)
+		year = frappe.db.get_single_value(SETTINGS, "lut_financial_year", cache=False)
+	except frappe.ValidationError:  # "Field … does not exist": before the Migrate that adds them
+		arn = year = None
+	if not arn or not year:
+		raise _unavailable("GX Billing Settings has no LUT (ARN and financial year): no export invoices")
+	try:
+		current = gst.naming_fiscal_year(frappe._dict(posting_date=nowdate(), company=company))
+	except frappe.ValidationError as e:  # no Fiscal Year for today
+		raise _unavailable(str(e)) from e
+	if short_year(year) != current:
+		raise _unavailable(
+			f"the LUT in GX Billing Settings is for {year}, not this financial year ({current}):"
+			" no export invoices"
+		)
+	return f"{LUT_WORDING}\nLUT ARN {arn}"
+
+
 def buyer_snapshot(details) -> tuple:
-	"""What an invoice for this buyer() says about them: billing name, address, place of supply, GSTIN."""
+	"""What an invoice for this buyer() says about them: billing name, address, place of supply, GSTIN, and
+	for an export the tax ID and the LUT declaration."""
 	return (
 		details.customer_name,
 		details.address_display,
 		details.place_of_supply,
 		details.gstin or None,
+		details.get("tax_id") or None,
+		details.get("lut") or None,
 	)
 
 
@@ -101,12 +178,23 @@ def invoice_snapshot(si) -> tuple | None:
 				"place_of_supply",
 				"billing_address_gstin",
 				"taxes_and_charges",
+				"gst_category",
+				"tax_id",
+				"terms",
 			],
 			as_dict=True,
 		)
-	if not si or not si.taxes_and_charges:
+	export = bool(si) and is_export(si)
+	if not si or not (si.taxes_and_charges or export):
 		return None
-	return (si.customer_name, si.address_display, si.place_of_supply, si.billing_address_gstin or None)
+	return (
+		si.customer_name,
+		si.address_display,
+		si.place_of_supply,
+		si.billing_address_gstin or None,
+		(si.tax_id or None) if export else None,
+		(si.terms or None) if export else None,
+	)
 
 
 def sync_customer_name(customer: str, details):
@@ -139,19 +227,39 @@ def apply(si, details, plan, company: str):
 	)
 	for row in si.items:
 		row.item_tax_template = item_tax_template
+	if is_export(details):
+		# No GST rows (with none, the line's Item Tax Template charges nothing), and none added by ERPNext
+		# from the Item Tax Template either (Accounts Settings' add_taxes_from_item_tax_template).
+		si.update(
+			{
+				"gst_category": details.gst_category,
+				"place_of_supply": details.place_of_supply,
+				"is_export_with_gst": 0,
+				"terms": details.lut,
+			}
+		)
+		si.set("taxes", [])
+		si.flags.dont_auto_add_taxes = True
+		return
 	si.set("taxes", get_taxes_and_charges("Sales Taxes and Charges Template", details.taxes_and_charges))
 
 
 def check(si, details, plan):
 	"""After insert, before submit: the invoice must be exactly the plan price, with the plan's GST,
-	for the buyer it was made for."""
+	for the buyer it was made for. No GST only for a buyer outside India, on an export invoice."""
 	price = flt(plan.price, 2)
-	expected_tax = flt(price - price / (1 + flt(plan.gst_rate) / 100), 2)
+	export = is_export(details)
+	expected_tax = 0 if export else flt(price - price / (1 + flt(plan.gst_rate) / 100), 2)
 	total = flt(si.rounded_total or si.grand_total, 2)
 	problems = []
 	if flt(si.grand_total, 2) != price or total != price:
 		problems.append(f"total {si.grand_total} (rounded {si.rounded_total}) is not the plan price {price}")
-	if abs(flt(si.total_taxes_and_charges) - expected_tax) > TAX_TOLERANCE:
+	if export and (si.taxes or flt(si.total_taxes_and_charges) or cint(si.is_export_with_gst)):
+		problems.append(f"an export invoice has GST {si.total_taxes_and_charges} in {len(si.taxes)} rows")
+	elif export and any(row.get("gst_treatment") != ZERO_RATED for row in si.items):
+		treatments = sorted({row.get("gst_treatment") or "none" for row in si.items})
+		problems.append(f"an export invoice's lines are {', '.join(treatments)}, not {ZERO_RATED}")
+	elif abs(flt(si.total_taxes_and_charges) - expected_tax) > TAX_TOLERANCE:
 		problems.append(
 			f"GST {si.total_taxes_and_charges} is not {plan.gst_rate}% of {price} ({expected_tax})"
 		)

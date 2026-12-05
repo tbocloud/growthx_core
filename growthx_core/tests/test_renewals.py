@@ -145,6 +145,35 @@ class TestSettingsRules(IntegrationTestCase):
 		settings.save()
 		self.assertEqual(frappe.get_single("GX Billing Settings").suspend_after_days, 6)
 
+	def test_the_lut_is_both_or_neither_and_well_formed(self):
+		"""The LUT for export invoices (billing.tax_invoice): an ARN and the financial year it covers."""
+		billing_settings.fill_defaults()
+		for arn, year in (
+			("AD3203269999999", ""),
+			("", "2026-27"),
+			("AD320326999999", "2026-27"),  # 14 characters
+			("ad3203269999999", "2026-27"),
+			("AD32032 6999999", "2026-27"),
+			("AD3203269999999", "2026-28"),
+			("AD3203269999999", "26-27"),
+		):
+			settings = frappe.get_single("GX Billing Settings")
+			settings.update({"lut_arn": arn, "lut_financial_year": year})
+			with self.assertRaises(frappe.ValidationError, msg=f"{arn!r} {year!r}"):
+				settings.save()
+		settings = frappe.get_single("GX Billing Settings")
+		settings.update({"lut_arn": " AD3203269999999 ", "lut_financial_year": "2026-27 "})
+		settings.save()
+		stored = frappe.get_single("GX Billing Settings")
+		self.assertEqual((stored.lut_arn, stored.lut_financial_year), ("AD3203269999999", "2026-27"))
+		self.assertEqual(
+			[billing_settings.short_year(y) for y in ("2026-27", "2099-00", "2026-28", "26-27", None)],
+			["26-27", "99-00", None, None, None],
+		)
+		settings.update({"lut_arn": "", "lut_financial_year": " "})  # neither: no export invoices
+		settings.save()
+		self.assertIsNone(frappe.get_single("GX Billing Settings").lut_arn)
+
 	def test_the_platform_report_does_not_block_an_open_form(self):
 		billing_settings.fill_defaults()
 		frappe.get_single("GX Billing Settings").save()
@@ -1079,6 +1108,21 @@ class TestRenewalJob(RenewalsCase):
 		self.assertEqual(self._status(account), "suspended")
 		self._run("2026-12-26 10:00:00")
 		self.assertEqual((self._status(sub), self._status(account)), ("canceled", "churned"))
+
+	def test_a_client_billed_outside_india_is_told_no_gst(self):
+		"""An export of services has no GST: the price in the email says so, never "incl. GST"."""
+		_, sub, tenant = self._gx_customer("active", current_period_end="2026-12-26")
+		customer = frappe.db.get_value("GX Account", sub.account, "customer")
+		with patch.object(renewal_emails.billing_details, "is_export", return_value=True) as is_export:
+			self._run("2026-12-19 10:00:00")
+		is_export.assert_called_with(customer)
+		message = self.sendmail.call_args.kwargs["message"]
+		plan = frappe.get_doc("GX Plan", PLAN)
+		price = frappe.utils.fmt_money(plan.price, currency="INR")
+		self.assertIn(f"{price} no GST (export of services)", message)
+		self.assertNotIn("incl. GST", message)
+		self.assertEqual(payments.plan_price(plan, True), f"{price} no GST (export of services)")
+		self.assertEqual(payments.plan_price(plan), f"{price} incl. GST")  # in India, as before
 
 	def test_emails_name_the_site_plan_price_and_billing_page(self):
 		_, sub, tenant = self._gx_customer("active", current_period_end="2026-12-26")

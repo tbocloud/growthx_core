@@ -17,6 +17,7 @@
   "amount",
   "gross_amount",
   "gst_rate",
+  "export",
   "paid_on",
   "gateway",
   "reference",
@@ -106,6 +107,14 @@
    "read_only": 1
   },
   {
+   "default": "0",
+   "fieldname": "export",
+   "fieldtype": "Check",
+   "label": "Export (no GST)",
+   "description": "An export of services (a client billed outside India, no GST), as decided when the payment was made: the order has no tax rows and place of supply 96-Other Countries.",
+   "read_only": 1
+  },
+  {
    "fieldname": "paid_on",
    "fieldtype": "Date",
    "label": "Paid On",
@@ -174,7 +183,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-02 20:00:00.000000",
+ "modified": "2026-12-05 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Billing",
  "name": "GX tboindia Sales Order",

@@ -7,6 +7,7 @@ from frappe.utils import (
 	add_months,
 	add_years,
 	cint,
+	flt,
 	fmt_money,
 	get_datetime,
 	getdate,
@@ -39,7 +40,7 @@ from growthx_core.api.v1._core import (
 	validation_error,
 	web_url,
 )
-from growthx_core.billing import manual_invoice, payments, payu
+from growthx_core.billing import billing_details, manual_invoice, payments, payu
 from growthx_core.billing import renewals as renewal_jobs
 from growthx_core.billing.doctype.gx_subscription.gx_subscription import sync_account_status_after_cancel
 from growthx_core.billing.locks import lock_account
@@ -59,22 +60,40 @@ def _count(doctype, filters, or_filters) -> int:
 	return len(frappe.get_all(doctype, filters=filters, or_filters=or_filters, pluck="name"))
 
 
-def _mrr(sub) -> float:
-	"""Monthly recurring revenue of one subscription, excluding GST."""
-	return monthly(net_of_gst(sub.price, sub.gst_included, sub.gst_rate), sub.billing_interval)
+def _mrr(sub, export: bool = False) -> float:
+	"""Monthly recurring revenue of one subscription, excluding GST. `export`: the account is billed outside
+	India, with no GST (an export of services), so the whole price counts, as in the partner's own summary
+	(api.v1.partner)."""
+	net = flt(sub.price) if export else net_of_gst(sub.price, sub.gst_included, sub.gst_rate)
+	return monthly(net, sub.billing_interval)
+
+
+def _export_accounts(account_names) -> set[str]:
+	"""Those of these GX Accounts billed outside India (billing_details.export_customers)."""
+	names = list({a for a in account_names or () if a})
+	if not names:
+		return set()
+	customers = dict(
+		frappe.get_all("GX Account", {"name": ("in", names)}, ["name", "customer"], as_list=True)
+	)
+	export = billing_details.export_customers(customers.values())
+	return {account for account, customer in customers.items() if customer in export}
 
 
 @endpoint(methods=("GET",), roles=("admin",))
 def summary():
 	active_subs = frappe.get_all(
-		"GX Subscription", {"status": "active"}, ["price", "gst_included", "gst_rate", "billing_interval"]
+		"GX Subscription",
+		{"status": "active"},
+		["account", "price", "gst_included", "gst_rate", "billing_interval"],
 	)
+	export = _export_accounts(sub.account for sub in active_subs)
 	account = frappe.qb.DocType("GX Account")
 	counts = dict(
 		frappe.qb.from_(account).select(account.status, Count(account.name)).groupby(account.status).run()
 	)
 	return {
-		"mrr": money(sum(_mrr(sub) for sub in active_subs)),
+		"mrr": money(sum(_mrr(sub, sub.account in export) for sub in active_subs)),
 		"activeCustomers": counts.get("active", 0),
 		"trialCustomers": counts.get("trial", 0),
 		"suspendedCustomers": counts.get("suspended", 0),
@@ -115,11 +134,12 @@ def customers():
 	plan_names = dict(frappe.get_all("GX Plan", fields=["name", "plan_name"], as_list=True))
 	partner_names = dict(frappe.get_all("GX Partner Profile", fields=["name", "partner_name"], as_list=True))
 
-	items = [_admin_customer(r, subs.get(r.name), plan_names, partner_names) for r in rows]
+	export = _export_accounts(names)
+	items = [_admin_customer(r, subs.get(r.name), plan_names, partner_names, export) for r in rows]
 	return page_meta(page, page_size, total, items)
 
 
-def _admin_customer(r, sub, plan_names, partner_names) -> dict:
+def _admin_customer(r, sub, plan_names, partner_names, export=frozenset()) -> dict:
 	return {
 		"id": r.name,
 		"company": r.account_name,
@@ -127,7 +147,7 @@ def _admin_customer(r, sub, plan_names, partner_names) -> dict:
 		"status": r.status,
 		"plan": plan_names.get(sub.plan) if sub else None,
 		"partnerName": partner_names.get(r.referred_by) if r.referred_by else None,
-		"mrr": money(_mrr(sub) if sub and sub.status == "active" else 0),
+		"mrr": money(_mrr(sub, r.name in export) if sub and sub.status == "active" else 0),
 		"createdAt": iso(r.creation),
 	}
 
@@ -155,7 +175,13 @@ def _customer_detail(account_id: str) -> dict:
 	partner_name = (
 		frappe.db.get_value("GX Partner Profile", r.referred_by, "partner_name") if r.referred_by else None
 	)
-	result = _admin_customer(r, latest, plan_names, {r.referred_by: partner_name} if r.referred_by else {})
+	result = _admin_customer(
+		r,
+		latest,
+		plan_names,
+		{r.referred_by: partner_name} if r.referred_by else {},
+		_export_accounts([account_id]),
+	)
 	tenants = frappe.get_all(
 		"GX Tenant",
 		{"account": account_id},
@@ -1024,12 +1050,13 @@ def _partner_numbers(partner_names: list[str]) -> dict:
 		if a.status == "active":
 			numbers[a.referred_by]["paying"] += 1
 	partner_of = {a.name: a.referred_by for a in accounts}
+	export = _export_accounts(partner_of)
 	for sub in frappe.get_all(
 		"GX Subscription",
 		{"account": ("in", list(partner_of)), "status": "active"},
 		["account", "price", "gst_included", "gst_rate", "billing_interval"],
 	):
-		numbers[partner_of[sub.account]]["mrr"] += _mrr(sub)
+		numbers[partner_of[sub.account]]["mrr"] += _mrr(sub, sub.account in export)
 	return numbers
 
 
@@ -1113,6 +1140,7 @@ def _partner_detail(partner_id: str) -> dict:
 	):
 		subs[sub.account] = sub  # latest wins
 	plan_names = dict(frappe.get_all("GX Plan", fields=["name", "plan_name"], as_list=True))
+	export = _export_accounts(a.name for a in accounts)
 	result["customers"] = [
 		{
 			"id": a.name,
@@ -1120,7 +1148,11 @@ def _partner_detail(partner_id: str) -> dict:
 			"contactEmail": a.contact_email,
 			"status": a.status,
 			"plan": plan_names.get(subs[a.name].plan) if a.name in subs else None,
-			"mrr": money(_mrr(subs[a.name]) if a.name in subs and subs[a.name].status == "active" else 0),
+			"mrr": money(
+				_mrr(subs[a.name], a.name in export)
+				if a.name in subs and subs[a.name].status == "active"
+				else 0
+			),
 			"createdAt": iso(a.creation),
 		}
 		for a in accounts

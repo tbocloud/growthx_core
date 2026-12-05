@@ -203,9 +203,12 @@ def _queue_tboindia_order(account, sub_name, plan, reference, paid_on, gateway, 
 		)
 
 
-def plan_price(plan) -> str:
-	"""e.g. "₹ 1,499.00 + 18% GST", so a mistyped amount stands out in the audit line."""
+def plan_price(plan, export: bool = False) -> str:
+	"""e.g. "₹ 1,499.00 + 18% GST", so a mistyped amount stands out in the audit line. `export`: for a client
+	billed outside India, who pays the price with no GST (an export of services)."""
 	text = fmt_money(plan.price, currency="INR")
+	if export:
+		return f"{text} no GST (export of services)"
 	if cint(plan.gst_included):
 		return f"{text} incl. GST"
 	return f"{text} + {flt(plan.gst_rate):g}% GST" if flt(plan.gst_rate) else text

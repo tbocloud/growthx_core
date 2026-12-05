@@ -22,7 +22,7 @@ from growthx_core.api.v1._core import (
 	validation_error,
 )
 from growthx_core.api.v1.customer import current_account
-from growthx_core.billing import billing_details, payu
+from growthx_core.billing import billing_details, payu, tax_invoice
 from growthx_core.billing.locks import lock_account
 
 ACCOUNT_FIELDS = ["name", "account_name", "status", "user", "contact_email", "phone", "customer"]
@@ -90,11 +90,18 @@ def create_checkout():
 
 	product_name = frappe.db.get_value("GX Product", plan.product, "product_name")
 	invoice = frappe.db.get_value("Sales Invoice", checkout.sales_invoice, INVOICE_FIELDS, as_dict=True)
+	# GST included, except on an export invoice (a client outside India), which has none
+	export = tax_invoice.is_export(
+		frappe.db.get_value(
+			"Sales Invoice", checkout.sales_invoice, ["gst_category", "place_of_supply"], as_dict=True
+		)
+	)
 	return 201, {
 		"provider": "payu",
 		"reference": checkout.name,
 		"plan": {"id": plan.name, "name": plan.plan_name, "interval": plan.billing_interval},
-		"amount": price(invoice.grand_total, 1),
+		# `export`: no GST at all (an export of services); never to be shown as "+ GST"
+		"amount": {**price(invoice.grand_total, not export), "export": export},
 		"invoice": s.invoice(invoice),
 		"description": f"{product_name} {plan.plan_name}",
 		"prefill": {

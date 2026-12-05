@@ -17,7 +17,7 @@ from frappe.utils import cint, flt, get_datetime, now_datetime, sha256_hash
 
 from growthx_core import accounts
 from growthx_core.api.v1._core import audit, web_url
-from growthx_core.billing import payments
+from growthx_core.billing import billing_details, payments
 
 NOT_OPEN_YET = "Online payment isn't open yet. We'll email you when it is."
 
@@ -47,7 +47,9 @@ def send(sub, tenant, account, kind: str, stage: int | None, dates: dict) -> boo
 	plan = frappe.get_doc("GX Plan", sub.plan)
 	site = _site(tenant)
 	billing = web_url("/customer/billing")
-	what = f"<b>{esc(site)}</b> ({esc(plan.plan_name)}, {esc(payments.plan_price(plan))})"
+	# a client billed outside India pays the price with no GST (an export of services)
+	price = payments.plan_price(plan, billing_details.is_export(account.customer))
+	what = f"<b>{esc(site)}</b> ({esc(plan.plan_name)}, {esc(price)})"
 	subject, paragraphs = _CONTENT[kind](sub, site, what, dates)
 	# Nothing to pay for a deleted site, or for a cancelled plan (it can't be paid: _canceled says whom to ask).
 	if kind not in ("trial_archived", "canceled"):
