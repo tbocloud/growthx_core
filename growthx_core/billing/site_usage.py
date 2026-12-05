@@ -15,13 +15,19 @@ from growthx_core.api.v1._core import iso
 from growthx_core.billing import site_sync
 
 MB_PER_GB = 1024
+MAX_MB = 10**12  # a megabyte count beyond this (an exabyte) is junk, and a huge int can overflow a float
 
 
 def _mb(value) -> int | None:
 	"""A whole, non-negative number of MB, or None (a bool, a string, NaN or a negative isn't one)."""
-	if isinstance(value, bool) or not isinstance(value, int | float) or not isfinite(value) or value < 0:
+	if isinstance(value, bool) or not isinstance(value, int | float):
 		return None
-	return round(value)
+	try:
+		if not isfinite(value) or value < 0 or value > MAX_MB:
+			return None
+		return round(value)
+	except (ValueError, OverflowError):
+		return None
 
 
 def _measured_at(value) -> str | None:
@@ -29,7 +35,7 @@ def _measured_at(value) -> str | None:
 		return None
 	try:
 		return iso(datetime.fromisoformat(value.strip()))
-	except ValueError:
+	except (ValueError, OverflowError):  # OverflowError: a date too extreme for UTC (0001-01-01+05:30)
 		return None
 
 
@@ -67,7 +73,9 @@ def _limit_mb(gb) -> int | None:
 		gb = float(gb or 0)
 	except (TypeError, ValueError):
 		return None
-	return round(gb * MB_PER_GB) if isfinite(gb) and gb > 0 else None
+	if not isfinite(gb) or gb <= 0:
+		return None
+	return round(gb * MB_PER_GB) or None  # a limit under half a MB is no limit
 
 
 def plan_limits(subscriptions) -> dict[str, tuple[int | None, int | None]]:

@@ -149,6 +149,40 @@ class TestSiteUsage(RenewalsCase):
 		self.assertEqual(by_id[first.name]["databaseLimitMb"], 1024)
 		self.assertEqual(by_id[extra[0].name]["diskMb"], 22340)
 
+	def test_the_real_job_sample_with_microseconds(self):
+		account, tenant = self._tenant(usage={**USAGE, "measured_at": "2026-12-05T12:00:03.286470+05:30"})
+		self._store(tenant)
+		self.assertEqual(self._site(account, tenant)["measuredAt"], "2026-12-05T06:30:03Z")
+
+	def test_an_extreme_value_nulls_only_its_own_site(self):
+		account, good = self._tenant()
+		_, huge = self._tenant(account, usage={**USAGE, "database_mb": 10**400})
+		_, early = self._tenant(account, usage={**USAGE, "measured_at": "0001-01-01T00:00:00+05:30"})
+		self._store(good, huge, early)
+		self._as(account)
+		status, body = _call(customer.sites)
+		self.assertEqual(status, 200)
+		by_id = {r["id"]: r["usage"] for r in body["items"]}
+		self.assertEqual(by_id[good.name]["databaseMb"], 4567)
+		self.assertIsNone(by_id[huge.name])
+		self.assertIsNone(by_id[early.name])
+
+	def test_a_limit_under_half_a_mb_is_no_limit(self):
+		account, tenant = self._tenant()
+		self._store(tenant)
+		self._limits(0.0004, 1)
+		usage = self._site(account, tenant)
+		self.assertEqual((usage["databaseLimitMb"], usage["diskLimitMb"]), (None, 1024))
+
+	def test_the_platform_list_is_read_once_per_list_request(self):
+		account, first = self._tenant()
+		others = [self._tenant(account)[1] for _ in range(4)]
+		self._store(first, *others)
+		self._as(account)
+		with patch.object(site_sync, "_platform_list", wraps=site_sync._platform_list) as read:
+			status, body = _call(customer.sites)
+		self.assertEqual((status, len(body["items"]), read.call_count), (200, 5, 1))
+
 	def test_helper_sizes_are_whole_numbers(self):
 		rows = [{"site": "a.example.com", "usage": {**USAGE, "database_mb": 10.6}}]
 		self.assertEqual(site_usage.usage_index(rows)["a.example.com"]["databaseMb"], 11)
