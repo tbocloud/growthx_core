@@ -5,6 +5,7 @@ paise (`_core.money`). Every calculation here is done in whole paise with Decima
 so a commission, a payout total and the TDS on it never disagree by a paisa:
 
     commission = round(invoice amount excl. GST x rate)             per payment
+                 (an export sale, a client outside India, has no GST: the full price)
     gross      = sum of the commissions in the payout (already whole paise)
     tds        = round(gross x TDS rate)                            once per payout, never per line
     net        = gross - tds
@@ -128,11 +129,13 @@ def _record(account, plan, reference, paid_on, gross_amount, gateway, sales_invo
 	gross = to_paise(gross_amount) if gross_amount is not None else plan_gross_paise(plan)
 	net = None
 	if sales_invoice:
-		# The invoice knows its own GST split; use it rather than dividing the total again.
+		# The invoice knows its own GST split (none on an export invoice); use it rather than dividing the
+		# total again.
 		net_total = frappe.db.get_value("Sales Invoice", sales_invoice, "base_net_total")
 		net = to_paise(net_total) if net_total else None
 	if net is None:
-		net = net_of_gst_paise(gross, plan.gst_rate)
+		# No invoice: the plan's GST, except for a client billed outside India (no GST on an export sale)
+		net = gross if _billed_outside_india(account) else net_of_gst_paise(gross, plan.gst_rate)
 	if net <= 0:
 		return None
 
@@ -173,6 +176,12 @@ def _record(account, plan, reference, paid_on, gross_amount, gateway, sales_invo
 		frappe.db.set_value("GX Partner Profile", partner, "tier", tier, update_modified=False)
 	_notify_earned(doc, account)
 	return doc.name
+
+
+def _billed_outside_india(account) -> bool:
+	from growthx_core.billing import billing_details
+
+	return billing_details.is_export(account.get("customer"))
 
 
 def _notify_earned(commission, account):

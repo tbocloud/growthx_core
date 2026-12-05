@@ -145,6 +145,35 @@ class TestSettingsRules(IntegrationTestCase):
 		settings.save()
 		self.assertEqual(frappe.get_single("GX Billing Settings").suspend_after_days, 6)
 
+	def test_the_lut_is_both_or_neither_and_well_formed(self):
+		"""The LUT for export invoices (billing.tax_invoice): an ARN and the financial year it covers."""
+		billing_settings.fill_defaults()
+		for arn, year in (
+			("AD3203269999999", ""),
+			("", "2026-27"),
+			("AD320326999999", "2026-27"),  # 14 characters
+			("ad3203269999999", "2026-27"),
+			("AD32032 6999999", "2026-27"),
+			("AD3203269999999", "2026-28"),
+			("AD3203269999999", "26-27"),
+		):
+			settings = frappe.get_single("GX Billing Settings")
+			settings.update({"lut_arn": arn, "lut_financial_year": year})
+			with self.assertRaises(frappe.ValidationError, msg=f"{arn!r} {year!r}"):
+				settings.save()
+		settings = frappe.get_single("GX Billing Settings")
+		settings.update({"lut_arn": " AD3203269999999 ", "lut_financial_year": "2026-27 "})
+		settings.save()
+		stored = frappe.get_single("GX Billing Settings")
+		self.assertEqual((stored.lut_arn, stored.lut_financial_year), ("AD3203269999999", "2026-27"))
+		self.assertEqual(
+			[billing_settings.short_year(y) for y in ("2026-27", "2099-00", "2026-28", "26-27", None)],
+			["26-27", "99-00", None, None, None],
+		)
+		settings.update({"lut_arn": "", "lut_financial_year": " "})  # neither: no export invoices
+		settings.save()
+		self.assertIsNone(frappe.get_single("GX Billing Settings").lut_arn)
+
 	def test_the_platform_report_does_not_block_an_open_form(self):
 		billing_settings.fill_defaults()
 		frappe.get_single("GX Billing Settings").save()

@@ -2,12 +2,19 @@
 
 Stored in ERPNext, where India Compliance reads them for the invoice:
 - an Address of type Billing linked to the account's Customer: the billing name (address_title), the
-  address, state and PIN, and the GSTIN with its GST category;
+  address, state and PIN, the country, and the GSTIN with its GST category;
 - the Customer's own gstin and gst_category (Registered Regular with a GSTIN, Unregistered without),
   and its customer_name: the billing name, which ERPNext copies onto each invoice as it's made.
 
 `billingName` null means the account's company name (account_name); it is stored as the address
 title either way, and read back as null when it equals the company name.
+
+`country` is a name from ERPNext's Country list; absent or null means India, so a request without it
+is an Indian address as before. Outside India the client is invoiced for an export of services, without
+GST (billing.tax_invoice): the address takes a free-text region (`state`) and postal code (`pincode`),
+both optional, and no GSTIN; the Address and the Customer get GST category Overseas, and the optional
+tax ID (VAT/TRN, `taxId`) goes on the Customer's standard tax_id, which ERPNext copies onto each invoice.
+Back in India, the tax ID is cleared.
 """
 
 import re
@@ -19,8 +26,11 @@ from growthx_core.api.v1._core import ApiError, validation_error
 COUNTRY = "India"
 GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z0-9]{13}$")
 PINCODE_RE = re.compile(r"^[1-9][0-9]{5}$")
+# Outside India: a tax ID (VAT/TRN) and a postal code are letters, digits, spaces and hyphens.
+TAX_ID_RE = POSTAL_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 -]*$")
+TAX_ID_MAX, POSTAL_CODE_MAX = 30, 20
 MAX = 140
-REGISTERED, UNREGISTERED = "Registered Regular", "Unregistered"
+REGISTERED, UNREGISTERED, OVERSEAS = "Registered Regular", "Unregistered", "Overseas"
 
 
 def available() -> bool:
@@ -68,14 +78,70 @@ def is_complete(account) -> bool:
 	return bool(available() and address_name(account.customer))
 
 
+def is_export(customer: str | None) -> bool:
+	"""The customer's billing address is outside India: they are invoiced for an export of services."""
+	name = address_name(customer)
+	return bool(name) and (frappe.db.get_value("Address", name, "country") or COUNTRY) != COUNTRY
+
+
+def export_customers(customers) -> set[str]:
+	"""is_export for many customers at once: those of `customers` billed outside India."""
+	from frappe.query_builder import DocType, Order
+
+	customers = list({c for c in customers or () if c})
+	if not customers:
+		return set()
+	address, link = DocType("Address"), DocType("Dynamic Link")
+	rows = (
+		frappe.qb.from_(address)
+		.join(link)
+		.on(link.parent == address.name)
+		.select(link.link_name.as_("customer"), address.country)
+		.where((link.parenttype == "Address") & (link.link_doctype == "Customer"))
+		.where(link.link_name.isin(customers))
+		.where((address.address_type == "Billing") & (address.disabled == 0))
+		.orderby(address.is_primary_address, order=Order.desc)
+		.orderby(address.creation)
+	).run(as_dict=True)
+	first = {}  # the address address_name() picks
+	for row in rows:
+		first.setdefault(row.customer, row.country)
+	return {customer for customer, country in first.items() if (country or COUNTRY) != COUNTRY}
+
+
 def get(account) -> dict:
 	name = address_name(account.customer) if available() else None
 	if not name:
-		return {"complete": False, "billingName": None, "address": None, "gstin": None, "gstCategory": None}
+		return {
+			"complete": False,
+			"billingName": None,
+			"address": None,
+			"gstin": None,
+			"gstCategory": None,
+			"taxId": None,
+		}
 	a = frappe.get_doc("Address", name)
+	billing_name = a.address_title if a.address_title != account.account_name else None
+	country = a.country or COUNTRY
+	if country != COUNTRY:
+		return {
+			"complete": True,
+			"billingName": billing_name,
+			"address": {
+				"addressLine1": a.address_line1,
+				"addressLine2": a.address_line2 or None,
+				"city": a.city,
+				"state": a.state or None,
+				"pincode": a.pincode or None,
+				"country": country,
+			},
+			"gstin": None,
+			"gstCategory": "overseas",
+			"taxId": frappe.db.get_value("Customer", account.customer, "tax_id") or None,
+		}
 	return {
 		"complete": True,
-		"billingName": a.address_title if a.address_title != account.account_name else None,
+		"billingName": billing_name,
 		"address": {
 			"addressLine1": a.address_line1,
 			"addressLine2": a.address_line2 or None,
@@ -86,6 +152,7 @@ def get(account) -> dict:
 		},
 		"gstin": a.gstin or None,
 		"gstCategory": "registered" if a.gstin else "unregistered",
+		"taxId": None,
 	}
 
 
@@ -93,11 +160,16 @@ def save(account, data: dict) -> dict:
 	"""Validate and store the details; returns get(). The caller ensures the Customer exists."""
 	values = _validate(data)
 	billing_name = values.pop("billing_name") or account.account_name
-	gst_category = REGISTERED if values["gstin"] else UNREGISTERED
+	country = values.pop("country")
+	tax_id = values.pop("tax_id")
+	if country == COUNTRY:
+		gst_category = REGISTERED if values["gstin"] else UNREGISTERED
+	else:
+		gst_category = OVERSEAS
 	fields = {
 		"address_title": billing_name,
 		"address_type": "Billing",
-		"country": COUNTRY,
+		"country": country,
 		"gst_category": gst_category,
 		"is_primary_address": 1,
 		**values,
@@ -107,6 +179,8 @@ def save(account, data: dict) -> dict:
 	# ERPNext's own hooks (e.g. Customer.on_update) check the session user's permissions; customers
 	# have none in ERPNext.
 	with _as_administrator():
+		if country != COUNTRY:
+			_address_template(country)
 		name = address_name(account.customer)
 		if name:
 			doc = frappe.get_doc("Address", name)
@@ -122,6 +196,10 @@ def save(account, data: dict) -> dict:
 			).insert(ignore_permissions=True)
 
 		customer = frappe.get_doc("Customer", account.customer)
+		if country != COUNTRY or customer.gst_category == OVERSEAS:
+			# The tax ID is the overseas client's; back in India it's cleared. (An Indian customer's own,
+			# set in the desk, is left as it is.)
+			customer.tax_id = tax_id
 		customer.update(
 			{
 				"customer_name": billing_name,
@@ -132,6 +210,19 @@ def save(account, data: dict) -> dict:
 		)
 		customer.save(ignore_permissions=True)
 	return get(account)
+
+
+def _address_template(country: str):
+	"""ERPNext prints an address with its country's Address Template, else the default one, India
+	Compliance's: that leaves out the region of an address outside India and calls its postal code a PIN
+	code. A country without its own gets Frappe's standard template (the lines, city, region, postal code
+	and country)."""
+	if frappe.db.exists("Address Template", country):
+		return
+	try:
+		frappe.get_doc({"doctype": "Address Template", "country": country}).insert(ignore_permissions=True)
+	except frappe.DuplicateEntryError:
+		pass  # another request made it meanwhile
 
 
 def _validate(data: dict) -> dict:
@@ -154,10 +245,25 @@ def _validate(data: dict) -> dict:
 			errors[key] = f"{label} can't contain < or >."
 		return value
 
+	country = _country(data.get("country"), errors)
 	billing_name = text("billingName", "Name on invoice", False)
 	line1 = text("addressLine1", "Address", True)
 	line2 = text("addressLine2", "Address line 2", False)
 	city = text("city", "City", True)
+	common = {
+		"billing_name": billing_name,
+		"country": country,
+		"address_line1": line1,
+		"address_line2": line2,
+		"city": city,
+	}
+	if country is None:  # not one from the list: the rest depends on it
+		raise validation_error(errors)
+	if country != COUNTRY:
+		values = _validate_overseas(data, errors, text)
+		if errors:
+			raise validation_error(errors)
+		return {**common, **values}
 
 	state = data.get("state")
 	gst_states = states()
@@ -188,17 +294,55 @@ def _validate(data: dict) -> dict:
 				else f"This GSTIN isn't registered in {state}."
 			)
 
+	if not _blank(data.get("taxId")):
+		errors["taxId"] = (
+			"A tax ID is only for an address outside India. Enter a GSTIN instead, or leave it empty."
+		)
+
 	if errors:
 		raise validation_error(errors)
-	return {
-		"billing_name": billing_name,
-		"address_line1": line1,
-		"address_line2": line2,
-		"city": city,
-		"state": state,
-		"pincode": pincode,
-		"gstin": gstin,
-	}
+	return {**common, "state": state, "pincode": pincode, "gstin": gstin, "tax_id": None}
+
+
+def _country(value, errors: dict) -> str | None:
+	"""The country as ERPNext's Country list names it; absent or null is India. None (with the error) if it
+	isn't one."""
+	if value is None:
+		return COUNTRY
+	name = isinstance(value, str) and value.strip() and frappe.db.get_value("Country", value.strip())
+	if not name:
+		errors["country"] = "Choose a country from the list."
+		return None
+	return name
+
+
+def _validate_overseas(data: dict, errors: dict, text) -> dict:
+	"""An address outside India: an optional free-text region and postal code, an optional tax ID, and no
+	GSTIN."""
+	region = text("state", "Region or state", False)
+	postal_code = _code(data, "pincode", "postal code", POSTAL_CODE_MAX, POSTAL_CODE_RE, errors)
+	tax_id = _code(data, "taxId", "tax ID", TAX_ID_MAX, TAX_ID_RE, errors)
+	if not _blank(data.get("gstin")):
+		errors["gstin"] = "A GSTIN is only for an address in India. Leave it empty."
+	return {"state": region, "pincode": postal_code, "gstin": None, "tax_id": tax_id}
+
+
+def _code(data: dict, key: str, label: str, max_length: int, pattern, errors: dict) -> str | None:
+	"""An optional tax ID or postal code, its spaces evened out."""
+	value = data.get(key)
+	if _blank(value):
+		return None
+	value = " ".join(value.split()) if isinstance(value, str) else None
+	if not value or len(value) > max_length or not pattern.match(value):
+		errors[key] = (
+			f"Enter the {label} with letters, digits, spaces and hyphens only, at most {max_length} characters."
+		)
+		return None
+	return value
+
+
+def _blank(value) -> bool:
+	return value is None or (isinstance(value, str) and not value.strip())
 
 
 def _pincode_in_state(pincode: str, state: str) -> bool:

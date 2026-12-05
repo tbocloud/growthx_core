@@ -3,6 +3,7 @@ period, void and refund, the payout run (minimum, TDS rounding, no double inclus
 payout paid, the partner's own numbers, and who may call what."""
 
 import json
+import unittest
 from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from growthx_core.api.v1 import _core, admin, partner
 from growthx_core.billing import payments
 from growthx_core.partners import commissions as ops
 from growthx_core.partners import program
+from growthx_core.tests.test_checkout_payu import IC
 
 PREFIX = "gx-comm-test"
 PRODUCT = f"{PREFIX}-product"
@@ -232,6 +234,27 @@ class TestPartnerCommissions(IntegrationTestCase):
 		# A discounted payment of Rs 590 incl. GST -> Rs 500 net -> Rs 100
 		c = frappe.get_doc("GX Commission", self._pay("PAY-HALF", gross=590))
 		self.assertEqual((c.invoice_amount, c.amount), (500, 100))
+
+	def _bill(self, account, address):
+		"""Save the account's billing details (this address, else Kerala's)."""
+		from growthx_core.billing import billing_details, payu
+		from growthx_core.tests.test_checkout_payu import KERALA
+
+		doc = frappe.get_doc("GX Account", account)
+		payu.ensure_customer(doc)
+		billing_details.save(doc, {**KERALA, **address})
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_a_client_billed_outside_india_earns_on_the_whole_price(self):
+		"""An export sale has no GST: with no invoice to read, Rs 1,180 is all commissionable -> Rs 236."""
+		from growthx_core.tests.test_checkout_payu import DUBAI
+
+		self._bill(self.customer, DUBAI)
+		c = frappe.get_doc("GX Commission", self._pay("PAY-EXPORT"))
+		self.assertEqual((c.invoice_amount, c.gross_amount, c.rate, c.amount), (1180, 1180, 20, 236))
+		self._bill(self.customer, {})  # back to an address in India: the plan's GST comes off again
+		c = frappe.get_doc("GX Commission", self._pay("PAY-INDIA"))
+		self.assertEqual((c.invoice_amount, c.gross_amount, c.amount), (1000, 1180, 200))
 
 	def test_no_commission_without_a_partner(self):
 		user, _ = accounts.create_customer_account(
@@ -589,6 +612,24 @@ class TestPartnerCommissions(IntegrationTestCase):
 		self.assertRegex(e["nextPayoutDate"], r"^\d{4}-\d{2}-15$")
 		summary = _call(partner, "summary", as_admin=False)[1]
 		self.assertEqual(summary["pendingPayout"]["amount"], 30000)  # pending + approved
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_monthly_commission_counts_a_client_billed_outside_india_in_full(self):
+		"""Rs 1,180 a month each at Seed's 20 %: Rs 200 for the client in India (GST off), Rs 236 for the
+		one billed outside India (no GST on an export sale)."""
+		from growthx_core.tests.test_checkout_payu import DUBAI
+
+		india = self._customer("two", self.partner)
+		self._bill(self.customer, DUBAI)
+		self._bill(india, {})
+		for account in (self.customer, india):
+			frappe.db.set_value("GX Account", account, "status", "active")
+			frappe.db.set_value("GX Subscription", {"account": account}, "status", "active")
+		self._as_partner(self.partner)
+		status, summary = _call(partner, "summary", as_admin=False)
+		self.assertEqual(status, 200, summary)
+		self.assertEqual(summary["activeCustomers"], 2)
+		self.assertEqual(summary["monthlyRecurringCommission"]["amount"], 20000 + 23600)
 
 	def test_commission_history_and_the_partner_ledger(self):
 		self._commission(100, "approved", paid_on=nowdate())

@@ -14,7 +14,7 @@ import frappe
 from frappe.utils import cint, flt
 from rq.timeouts import BaseTimeoutException
 
-from growthx_core.billing import billing_details
+from growthx_core.billing import billing_details, tax_invoice
 from growthx_core.billing.tboindia import customers, orders
 from growthx_core.billing.tboindia.client import Client, TboindiaError
 from growthx_core.partners import commissions
@@ -169,15 +169,19 @@ def _send(client, row, dry_run: bool, progress: dict) -> None:
 	# What a person must fix in tboindia is checked before anything is written there.
 	item = _item(client, orders.item_code(row.product))
 	invoice = _invoice(row.sales_invoice)
-	item_tax = _item_tax(client, _gst_rate(row, invoice))
+	export = _export(row, invoice)
+	item_tax = None if export else _item_tax(client, _gst_rate(row, invoice))
 	account = frappe.get_doc("GX Account", row.account)
 	with _account_lock(row.account):
 		customer = customers.resolve_customer(client, account, dry_run)[0]  # [1]: created; not needed
 		progress["tboindia_customer"] = customer
 		address, state, gstin = _order_address(client, customer, account)
-		template = orders.template_for(state, gstin)
-		taxes = client.get("Sales Taxes and Charges Template", template).get("taxes")
-		doc = orders.build_order(row, customer, invoice, template, taxes, item_tax, address, item)
+		if export:  # no GST: no template
+			template, taxes = None, []
+		else:
+			template = orders.template_for(state, gstin)
+			taxes = client.get("Sales Taxes and Charges Template", template).get("taxes")
+		doc = orders.build_order(row, customer, invoice, template, taxes, item_tax, address, item, export)
 		payload = frappe.as_json(doc)
 		if dry_run:
 			_set(row.name, status="dry_run", payload=payload, tboindia_customer=customer, last_error=None)
@@ -185,7 +189,7 @@ def _send(client, row, dry_run: bool, progress: dict) -> None:
 		draft = client.insert(doc)
 		name = draft["name"]
 		progress["tboindia_sales_order"] = name
-		_check_totals(draft, row, invoice, item_tax)
+		_check_totals(draft, row, invoice, item_tax, export)
 		client.submit("Sales Order", name)
 		client.close_sales_order(name)
 		_set(
@@ -259,8 +263,9 @@ def _finish(client, row, so, dry_run: bool, progress: dict) -> None:
 	progress.update(tboindia_customer=so.get("customer"), tboindia_sales_order=so["name"])
 	if steps:
 		invoice = _invoice(row.sales_invoice)
-		item_tax = _item_tax(client, _gst_rate(row, invoice))
-		_check_totals(client.get("Sales Order", so["name"]), row, invoice, item_tax)
+		export = _export(row, invoice)
+		item_tax = None if export else _item_tax(client, _gst_rate(row, invoice))
+		_check_totals(client.get("Sales Order", so["name"]), row, invoice, item_tax, export)
 	if "submit" in steps:
 		client.submit("Sales Order", so["name"])
 	if "close" in steps:
@@ -300,7 +305,15 @@ def _gst_rate(row, invoice):
 	return invoice.gst_rate if invoice else flt(row.gst_rate)
 
 
-def _check_totals(order: dict, row, invoice, item_tax: dict) -> None:
+def _export(row, invoice) -> bool:
+	"""An export payment, without GST: Core's invoice is an export of services; without an invoice, the account
+	is billed outside India (its billing details now: an order is normally sent minutes after the payment)."""
+	if invoice:
+		return invoice.export
+	return billing_details.is_export(frappe.db.get_value("GX Account", row.account, "customer"))
+
+
+def _check_totals(order: dict, row, invoice, item_tax: dict | None, export: bool = False) -> None:
 	"""Before an order is submitted (just inserted, or a draft found by its PO number), what tboindia holds
 	must charge Core's GST, to the paisa. ERPNext charges another Item Tax Template than the line's when
 	tboindia's item or item group lists one, and anyone in tboindia can edit a draft.
@@ -310,7 +323,12 @@ def _check_totals(order: dict, row, invoice, item_tax: dict) -> None:
 	rate; charged at the rates Core's Item Tax Template gives their accounts (else their own), the rows must
 	add up to Core's rate. Then the totals: Core's invoice's when the draft has the invoice's GST split,
 	else what ERPNext computes for Core's price at those rates (only the CGST+SGST versus IGST split can
-	differ then). Anything else is `tax_mismatch`, and the order is left a draft."""
+	differ then). Anything else is `tax_mismatch`, and the order is left a draft.
+
+	An export payment's draft must have no tax rows and place of supply 96-Other Countries, and Core's total."""
+	if export:
+		_check_export_totals(order, row, invoice)
+		return
 	core_rate = _gst_rate(row, invoice)
 	template = order.get("taxes_and_charges")
 	taxes = order.get("taxes") or []
@@ -334,6 +352,24 @@ def _check_totals(order: dict, row, invoice, item_tax: dict) -> None:
 		}
 	else:
 		expected = orders.expected_totals(orders.gross(row, invoice), rates)
+	_compare_totals(order, expected)
+
+
+def _check_export_totals(order: dict, row, invoice) -> None:
+	if order.get("taxes"):
+		problem = "it has tax rows, and Core's sale is an export without GST"
+	elif order.get("place_of_supply") != orders.EXPORT_PLACE_OF_SUPPLY:
+		problem = (
+			f"its place of supply is {order.get('place_of_supply')!r}, not {orders.EXPORT_PLACE_OF_SUPPLY}"
+		)
+	else:
+		problem = None
+	if problem:
+		raise TboindiaError("tax_mismatch", f"{order['name']} in tboindia: {problem}. Left as a draft.")
+	_compare_totals(order, {"grand_total": orders.gross(row, invoice), "total_taxes_and_charges": 0})
+
+
+def _compare_totals(order: dict, expected: dict) -> None:
 	got = {k: flt(order.get(k), 2) for k in expected}
 	if got != expected:
 		raise TboindiaError(
@@ -366,18 +402,27 @@ def _order_address(client, customer: str | None, account):
 
 
 def _invoice(sales_invoice: str | None):
-	"""Core's invoice: its date, grand total and the GST rate it charged (its tax rows at the rates its
-	line's Item Tax Template gives them, as ERPNext applies them)."""
+	"""Core's invoice: its date, grand total, the GST rate it charged (its tax rows at the rates its line's
+	Item Tax Template gives them, as ERPNext applies them) and whether it is an export (no GST)."""
 	if not sales_invoice:
 		return None
 	invoice = frappe.db.get_value(
 		"Sales Invoice",
 		sales_invoice,
-		["name", "posting_date", "grand_total", "total_taxes_and_charges", "tax_category"],
+		[
+			"name",
+			"posting_date",
+			"grand_total",
+			"total_taxes_and_charges",
+			"tax_category",
+			"gst_category",
+			"place_of_supply",
+		],
 		as_dict=True,
 	)
 	if not invoice:
 		return None
+	invoice.export = tax_invoice.is_export(invoice)
 	item_rates = json.loads(
 		frappe.db.get_value(
 			"Sales Invoice Item", {"parent": sales_invoice, "parenttype": "Sales Invoice"}, "item_tax_rate"

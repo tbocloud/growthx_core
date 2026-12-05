@@ -38,6 +38,17 @@ KERALA = {
 	"gstin": None,
 }
 KERALA_GSTIN = "32AABCK1234M1ZT"  # a customer's; 32AAVFT5109L1ZQ is the seller's own
+# A client outside India: an export of services, without GST, under the LUT (TEST_ARN, a made-up one)
+DUBAI = {
+	"country": "United Arab Emirates",
+	"addressLine1": "Office 1204, Business Bay Tower",
+	"city": "Dubai",
+	"state": "Dubai",
+	"pincode": None,
+	"taxId": "100123456700003",
+}
+TEST_ARN = "AD3203269999999"
+LUT_TEXT = "Supply meant for export of services under LUT without payment of integrated tax"
 FORM = {"url": "https://test.payu.in/_payment", "params": {"key": "k", "txnid": "PAYUtest", "hash": "h"}}
 
 
@@ -1378,3 +1389,227 @@ class TestCheckoutPayU(IntegrationTestCase):
 			si.reload()
 			si.cancel()
 		self.assertEqual(self._pdf(si.name)[0], 404)  # void
+
+	# ------------------------------------------------------------ export of services (a client outside India)
+
+	def _lut(self, arn=TEST_ARN, year=None):
+		"""GX Billing Settings' LUT, for this financial year unless `year` (e.g. "2025-26") says otherwise."""
+		from growthx_core.setup import gst
+
+		if year is None:
+			short = gst.naming_fiscal_year(frappe._dict(posting_date=nowdate(), company=COMPANY))
+			year = f"20{short}"
+		frappe.db.set_single_value("GX Billing Settings", {"lut_arn": arn, "lut_financial_year": year})
+
+	def _refused_checkout(self) -> str:
+		"""A checkout refused with 503 payment_unavailable; returns the reason it logged (deferred, so read
+		from the call)."""
+		with patch.object(frappe, "log_error") as log_error:
+			status, body = self._checkout()
+		self.assertEqual((status, body["error"]["code"]), (503, "payment_unavailable"), body)
+		log_error.assert_called_once()
+		return log_error.call_args.kwargs["message"]
+
+	def test_a_client_outside_india_gets_an_export_invoice_without_gst(self):
+		self._lut()
+		self._billing(**DUBAI)
+		status, body = self._checkout()
+		self.assertEqual(status, 201, _last_error())
+		si = self._invoice(body)
+		self.assertRegex(si.name, r"^GX/\d{2}-\d{2}/\d{4}$")  # the same series
+		self.assertEqual(si.docstatus, 1)  # India Compliance validated and submitted it
+		self.assertEqual(
+			(si.gst_category, si.place_of_supply, si.is_export_with_gst, si.billing_address_gstin),
+			("Overseas", "96-Other Countries", 0, None),
+		)
+		self.assertEqual((si.taxes, si.taxes_and_charges or None, si.tax_category or None), ([], None, None))
+		self.assertEqual(
+			(si.net_total, si.total_taxes_and_charges, si.grand_total, si.rounded_total),
+			(150000, 0, 150000, 150000),
+		)
+		self.assertEqual(
+			(si.currency, si.customer_name, si.tax_id), ("INR", "Checkout Solar", DUBAI["taxId"])
+		)
+		(row,) = si.items
+		# the plan's item, SAC and Item Tax Template; India Compliance makes the line Zero-Rated
+		self.assertEqual(
+			(row.item_code, row.gst_hsn_code, row.item_tax_template, row.gst_treatment),
+			(ITEM, "998315", "GST 18% - GXCT", "Zero-Rated"),
+		)
+		self.assertEqual((row.igst_amount, row.cgst_amount, row.sgst_amount), (0, 0, 0))
+		self.assertEqual(si.terms, f"{LUT_TEXT}\nLUT ARN {TEST_ARN}")
+		self.assertIn("United Arab Emirates", si.address_display)
+		self.assertEqual(
+			(body["amount"], body["invoice"]["subtotal"]["amount"], body["invoice"]["tax"]["amount"]),
+			({"amount": 15000000, "currency": "INR", "gstIncluded": False}, 15000000, 0),
+		)
+		# the same invoice again on the next call
+		_, again = self._checkout()
+		self.assertEqual(again["reference"], body["reference"])
+
+		# paid: the plan is active, and a referring partner's commission is on the whole price (no GST)
+		partner_user = accounts.create_partner_account(
+			email="gx-checkout-partner@example.com", full_name="Partner", password="Long-Enough-Pass-91"
+		)
+		partner = frappe.db.get_value("GX Partner Profile", {"user": partner_user})
+		frappe.db.set_value("GX Partner Profile", partner, "status", "active")
+		frappe.db.set_value("GX Account", self.account, "referred_by", partner)
+		self._pay(si.name)
+		self.assertEqual(frappe.db.get_value("GX Checkout", body["reference"], "status"), "paid")
+		self.assertEqual(
+			frappe.db.get_value(
+				"GX Commission", {"account": self.account}, ["invoice_amount", "gross_amount"]
+			),
+			(150000, 150000),
+		)
+
+	def test_no_export_invoice_without_an_lut_for_this_financial_year(self):
+		self._billing(**DUBAI)
+		cases = (
+			("no LUT", None, None, "has no LUT"),
+			("last year's", TEST_ARN, "2001-02", "is for 2001-02, not this financial year"),
+		)
+		for what, arn, year, reason in cases:
+			with self.subTest(what):
+				frappe.db.set_single_value(
+					"GX Billing Settings", {"lut_arn": arn, "lut_financial_year": year}
+				)
+				self.assertIn(reason, self._refused_checkout())
+		self.assertFalse(frappe.db.exists("Sales Invoice", {"customer": self._erp_customer()}))
+		self.assertFalse(frappe.db.exists("GX Checkout", {"account": self.account}))
+		# an Indian customer doesn't need one
+		self._billing()
+		self.assertEqual(self._checkout()[0], 201)
+
+	def test_no_export_invoice_with_overseas_transactions_off(self):
+		self._lut()
+		self._billing(**DUBAI)
+		frappe.db.set_single_value("GST Settings", "enable_overseas_transactions", 0)
+		self.addCleanup(frappe.clear_document_cache, "GST Settings", "GST Settings")  # rolled back
+		self.assertIn("SEZ / Overseas transactions off", self._refused_checkout())
+
+	def test_no_gst_is_accepted_only_for_a_client_outside_india(self):
+		self._lut()
+		self._billing(**DUBAI)
+		_, body = self._checkout()
+		si = self._invoice(body)
+		account = frappe.get_doc("GX Account", self.account)
+		export_buyer = tax_invoice.buyer(account, COMPANY)
+		tax_invoice.check(si, export_buyer, self.plan)  # as issued
+		# the same invoice for an Indian buyer: no GST is refused
+		self._billing()
+		with self.assertRaisesRegex(payu.Unavailable, r"GST 0(\.0)? is not 18"):
+			tax_invoice.check(si, tax_invoice.buyer(account, COMPANY), self.plan)
+		# and an export invoice with GST rows is refused for the export buyer
+		si.taxes[:] = [frappe._dict(tax_amount=22881.36)]
+		si.total_taxes_and_charges = 22881.36
+		with self.assertRaisesRegex(payu.Unavailable, "an export invoice has GST"):
+			tax_invoice.check(si, export_buyer, self.plan)
+
+	def test_changing_the_country_replaces_the_unpaid_checkout(self):
+		self._lut()
+		_, first = self._checkout()  # Kerala, with GST
+		changes = (
+			("to the UAE", DUBAI),
+			("to Saudi Arabia", {**DUBAI, "country": "Saudi Arabia", "city": "Riyadh", "state": None}),
+			(
+				"another tax ID",
+				{
+					**DUBAI,
+					"country": "Saudi Arabia",
+					"city": "Riyadh",
+					"state": None,
+					"taxId": "300000000000003",
+				},
+			),
+			("back to Kerala", {}),
+		)
+		previous = first
+		for what, details in changes:
+			with self.subTest(what):
+				old_invoice = self._checkout_docs(previous["reference"]).sales_invoice
+				self._billing(**details)
+				status, body = self._checkout()
+				self.assertEqual(status, 201, body)
+				self.assertNotEqual(body["reference"], previous["reference"])
+				self.assertEqual(
+					frappe.db.get_value("GX Checkout", previous["reference"], "status"), "cancelled"
+				)
+				self.assertEqual(frappe.db.get_value("Sales Invoice", old_invoice, "docstatus"), 2)
+				previous = body
+		si = self._invoice(previous)
+		self.assertEqual((si.place_of_supply, si.total_taxes_and_charges), ("32-Kerala", 22881.36))
+		self.assertTrue(body["amount"]["gstIncluded"])
+		# unchanged details keep the same invoice, abroad too
+		self._billing(**DUBAI)
+		_, abroad = self._checkout()
+		self._billing(**DUBAI)
+		self.assertEqual(self._checkout()[1]["reference"], abroad["reference"])
+
+	def test_record_payment_for_a_client_outside_india_makes_a_paid_export_invoice(self):
+		self._lut()
+		self._billing(**DUBAI)
+		bank = self._bank()
+		with patch.dict(frappe.local.conf, {"growthx_bank_account": bank}):
+			status, res = self._record_payment(reference="NEFT-EXPORT")
+		self.assertEqual(status, 200, res)
+		(row,) = self._invoices()
+		self.assertEqual((row.status, row.grand_total), ("Paid", 150000))
+		si = frappe.get_doc("Sales Invoice", row.name)
+		self.assertEqual(
+			(si.place_of_supply, si.gst_category, si.total_taxes_and_charges, si.taxes, si.terms),
+			("96-Other Countries", "Overseas", 0, [], f"{LUT_TEXT}\nLUT ARN {TEST_ARN}"),
+		)
+		self.assertEqual(si.items[0].gst_treatment, "Zero-Rated")
+		self.assertIn(f"invoice {si.name}", self._payment_audit())
+
+	def test_record_payment_for_a_client_outside_india_without_an_lut_makes_no_invoice(self):
+		self._billing(**DUBAI)
+		with patch.dict(frappe.local.conf, {"growthx_bank_account": self._bank()}):
+			status, res = self._record_payment(reference="NEFT-NOLUT")
+		self.assertEqual(status, 200, res)
+		self.assertEqual(self._invoices(), [])
+		self.assertIn("no GST invoice (gst_not_set_up)", self._payment_audit())
+		self.assertEqual(
+			frappe.db.get_value("GX Subscription", {"account": self.account}, "status"), "active"
+		)
+
+	def test_the_export_invoice_pdf(self):
+		self._lut()
+		self._billing(**DUBAI, billingName="Noor Solar FZ-LLC")
+		_, body = self._checkout()
+		si = self._invoice(body)
+		status, res, _ = self._pdf(si.name)
+		self.assertEqual(status, 200, _last_error())
+		html = " ".join(res.get_data(as_text=True).split())
+		row = '{}</td> <td class="gx-num">{}'.format
+		inr = lambda amount: fmt_money(amount, currency="INR")  # noqa: E731
+		buyer = html[html.index('class="gx-buyer"') : html.index('class="gx-supply"')]
+		for text in (
+			"Noor Solar FZ-LLC",
+			"Business Bay Tower",
+			"Dubai",
+			"United Arab Emirates",
+			"Tax ID: 100123456700003",
+		):
+			self.assertIn(text, buyer)
+		self.assertNotIn("PIN Code", buyer)
+		supply = html[html.index('class="gx-supply"') : html.index('class="gx-items"')]
+		self.assertIn("<div>Other Countries</div>", supply)
+		self.assertNotIn("96-", supply)
+		for text in (
+			row("Taxable value", inr(150000)),
+			row("IGST @ 0%", inr(0)),
+			row("Total", inr(150000)),
+			f"{LUT_TEXT}<br>LUT ARN {TEST_ARN}",
+			"998315",
+		):
+			self.assertIn(text, html)
+		for text in ("CGST", "SGST", "IGST @ 18%"):
+			self.assertNotIn(text, html)
+		# an Indian invoice has none of it
+		self._billing()
+		_, body = self._checkout()
+		html = self._pdf(self._invoice(body).name)[1].get_data(as_text=True)
+		for text in ("Tax ID", "LUT", "Other Countries", "IGST @ 0%"):
+			self.assertNotIn(text, html)

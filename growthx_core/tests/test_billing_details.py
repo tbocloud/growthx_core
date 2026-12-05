@@ -30,6 +30,19 @@ def _details(**over):
 	return data
 
 
+# A client outside India: an export of services, invoiced without GST
+DUBAI = {
+	"country": "United Arab Emirates",
+	"addressLine1": "Office 1204, Business Bay Tower",
+	"addressLine2": None,
+	"city": "Dubai",
+	"state": "Dubai",
+	"pincode": None,
+	"gstin": None,
+	"taxId": "100123456700003",
+}
+
+
 @unittest.skipUnless(IC, "needs India Compliance (CI installs it)")
 class TestBillingDetails(IntegrationTestCase):
 	def setUp(self):
@@ -76,7 +89,14 @@ class TestBillingDetails(IntegrationTestCase):
 			self._get(),
 			(
 				200,
-				{"complete": False, "billingName": None, "address": None, "gstin": None, "gstCategory": None},
+				{
+					"complete": False,
+					"billingName": None,
+					"address": None,
+					"gstin": None,
+					"gstCategory": None,
+					"taxId": None,
+				},
 			),
 		)
 
@@ -98,6 +118,7 @@ class TestBillingDetails(IntegrationTestCase):
 				},
 				"gstin": KERALA_GSTIN,
 				"gstCategory": "registered",
+				"taxId": None,
 			},
 		)
 		self.assertEqual(self._get(), (200, body))
@@ -204,3 +225,128 @@ class TestBillingDetails(IntegrationTestCase):
 		frappe.set_user(admin)
 		for fn in (customer.billing_details, customer.update_billing_details):
 			self.assertEqual(_call(fn, _details())[0], 403, fn.__name__)
+
+	def test_an_address_outside_india_is_overseas_with_its_tax_id(self):
+		frappe.db.delete("Address Template", {"country": "United Arab Emirates"})  # rolled back
+		status, body = self._save(**DUBAI, billingName="Noor Solar FZ-LLC")
+		self.assertEqual(status, 200, body)
+		self.assertEqual(
+			body,
+			{
+				"complete": True,
+				"billingName": "Noor Solar FZ-LLC",
+				"address": {
+					"addressLine1": "Office 1204, Business Bay Tower",
+					"addressLine2": None,
+					"city": "Dubai",
+					"state": "Dubai",
+					"pincode": None,
+					"country": "United Arab Emirates",
+				},
+				"gstin": None,
+				"gstCategory": "overseas",
+				"taxId": "100123456700003",
+			},
+		)
+		self.assertEqual(self._get(), (200, body))
+		address = frappe.get_doc("Address", billing_details.address_name(self._customer()))
+		self.assertEqual(
+			(address.country, address.gst_category, address.gstin, address.state, address.pincode),
+			("United Arab Emirates", "Overseas", None, "Dubai", None),
+		)
+		self.assertEqual(
+			frappe.db.get_value(
+				"Customer", self._customer(), ["customer_name", "gstin", "gst_category", "tax_id"]
+			),
+			("Noor Solar FZ-LLC", None, "Overseas", "100123456700003"),
+		)
+		self.assertTrue(billing_details.is_export(self._customer()))
+		self.assertEqual(billing_details.export_customers([self._customer(), "nobody"]), {self._customer()})
+		# printed with Frappe's standard template, made for the country: the region, postal code and country
+		self.assertEqual(frappe.db.get_value("Address Template", "United Arab Emirates", "is_default"), 0)
+		from frappe.contacts.doctype.address.address import render_address
+
+		html = render_address(address.name, check_permissions=False)
+		for text in ("Business Bay Tower", "Dubai<br>", "United Arab Emirates"):
+			self.assertIn(text, html)
+		self.assertNotIn("PIN Code", html)
+		self.assertEqual(
+			self._audit(), ["Noor Solar FZ-LLC, Dubai, United Arab Emirates, tax ID 100123456700003"]
+		)
+
+	def test_country_names_are_erpnexts_and_absent_means_india(self):
+		status, body = self._save(**{**DUBAI, "country": " united arab emirates ", "taxId": None})
+		self.assertEqual(
+			(status, body["address"]["country"], body["taxId"]), (200, "United Arab Emirates", None)
+		)
+		for country in (None, "India", "INDIA"):
+			status, body = self._save(country=country)
+			self.assertEqual(
+				(status, body["address"]["country"], body["gstCategory"]), (200, "India", "unregistered")
+			)
+		for country in ("Atlantis", "", 91, ["India"]):
+			status, body = self._save(country=country)
+			self.assertEqual(
+				(status, body["error"]["fields"]),
+				(422, {"country": "Choose a country from the list."}),
+				country,
+			)
+
+	def test_outside_india_every_problem_is_reported_at_once(self):
+		status, body = self._save(
+			country="Saudi Arabia",
+			addressLine1=None,
+			city=" ",
+			state="<b>Riyadh</b>",
+			pincode="12271/1",
+			gstin=KERALA_GSTIN,
+			taxId="3" * 31,
+		)
+		self.assertEqual((status, body["error"]["code"]), (422, "validation_failed"))
+		self.assertEqual(
+			body["error"]["fields"],
+			{
+				"addressLine1": "Address is required.",
+				"city": "City is required.",
+				"state": "Region or state can't contain < or >.",
+				"pincode": "Enter the postal code with letters, digits, spaces and hyphens only, at most 20 characters.",
+				"gstin": "A GSTIN is only for an address in India. Leave it empty.",
+				"taxId": "Enter the tax ID with letters, digits, spaces and hyphens only, at most 30 characters.",
+			},
+		)
+		self.assertFalse(billing_details.address_name(self._customer()))
+		for tax_id in ("300-0000 0000 3", "3" * 30, "VAT GB 123 456 789"):
+			status, body = self._save(country="Saudi Arabia", taxId=f" {tax_id} ", pincode="12271")
+			self.assertEqual(
+				(status, body["taxId"], body["address"]["pincode"]), (200, tax_id, "12271"), body
+			)
+		for tax_id in ("-123", "12_34", "١٢٣", 123):
+			status, body = self._save(country="Saudi Arabia", taxId=tax_id)
+			self.assertEqual((status, list(body["error"]["fields"])), (422, ["taxId"]), tax_id)
+
+	def test_back_in_india_the_tax_id_is_cleared(self):
+		self._save(**DUBAI)
+		status, body = self._save(taxId="100123456700003")  # an Indian address with a tax ID
+		self.assertEqual(
+			(status, body["error"]["fields"]),
+			(
+				422,
+				{
+					"taxId": "A tax ID is only for an address outside India. Enter a GSTIN instead, or leave it empty."
+				},
+			),
+		)
+		status, body = self._save(gstin=KERALA_GSTIN)
+		self.assertEqual((status, body["gstCategory"], body["taxId"]), (200, "registered", None), body)
+		self.assertEqual(
+			frappe.db.get_value("Customer", self._customer(), ["gst_category", "gstin", "tax_id"]),
+			("Registered Regular", KERALA_GSTIN, None),
+		)
+		address = frappe.get_doc("Address", billing_details.address_name(self._customer()))
+		self.assertEqual((address.country, address.gst_category), ("India", "Registered Regular"))
+		self.assertFalse(billing_details.is_export(self._customer()))
+		# a tax ID put on an Indian customer in the desk is theirs: saving their Indian address keeps it
+		frappe.db.set_value("Customer", self._customer(), "tax_id", "DESK-ID")
+		self.assertEqual(self._save()[0], 200)
+		self.assertEqual(frappe.db.get_value("Customer", self._customer(), "tax_id"), "DESK-ID")
+		self.assertIsNone(self._get()[1]["taxId"])

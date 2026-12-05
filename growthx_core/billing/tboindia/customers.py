@@ -1,13 +1,17 @@
 """Find or create the tboindia Customer for a GrowthX account (spec section 6, step 2).
 
 A matched customer is never written to. Anything uncertain stops with `ambiguous_customer`. A customer we created (marked in
-`customer_details`) that lost its Address or Contact to a partial failure gets them added, nothing else."""
+`customer_details`) that lost its Address or Contact to a partial failure gets them added, nothing else.
+
+A client billed outside India (Core's billing details) is created as a Company with GST category Overseas and its
+tax ID, in territory Rest Of The World, with an Overseas address in its country, as in Core."""
 
 from growthx_core.billing import billing_details
 from growthx_core.billing.tboindia.client import TboindiaError
 
 REGISTERED = "Registered Regular"
 UNREGISTERED = "Unregistered"
+OVERSEAS = "Overseas"
 LIMIT = 50
 
 
@@ -109,6 +113,18 @@ def _by_name(client, account, label):
 		raise TboindiaError("ambiguous_customer", f"a customer is already named {label!r}")
 
 
+def _overseas(details) -> bool:
+	"""Core bills the client outside India (an export of services, without GST)."""
+	country = (details.get("address") or {}).get("country") or billing_details.COUNTRY
+	return bool(details.get("complete")) and country != billing_details.COUNTRY
+
+
+def _category(details, gstin):
+	if _overseas(details):
+		return OVERSEAS
+	return REGISTERED if gstin else UNREGISTERED
+
+
 def _address_doc(customer, details, category, gstin):
 	a = details["address"]
 	address = {
@@ -120,7 +136,7 @@ def _address_doc(customer, details, category, gstin):
 		"city": a["city"],
 		"state": a["state"],
 		"pincode": a["pincode"],
-		"country": "India",
+		"country": a.get("country") or billing_details.COUNTRY,
 		"gst_category": category,
 		"links": [{"link_doctype": "Customer", "link_name": customer}],
 	}
@@ -142,7 +158,7 @@ def _complete(client, name, label, email, details, gstin, dry_run):
 	"""Add the Address and Contact a partial create left out. Never touches the Customer."""
 	if dry_run:
 		return
-	category = REGISTERED if gstin else UNREGISTERED
+	category = _category(details, gstin)
 	if details.get("complete") and not _linked(client, "Address", name):
 		client.insert(_address_doc(name, details, category, gstin))
 	if email and not _linked(client, "Contact", name):
@@ -150,18 +166,21 @@ def _complete(client, name, label, email, details, gstin, dry_run):
 
 
 def _create(client, account, label, email, details, gstin):
-	category = REGISTERED if gstin else UNREGISTERED
+	category = _category(details, gstin)
+	overseas = category == OVERSEAS
 	customer = {
 		"doctype": "Customer",
 		"customer_name": label,
-		"customer_type": "Company" if gstin else "Individual",
+		"customer_type": "Company" if gstin or overseas else "Individual",
 		"customer_group": "Commercial",
-		"territory": "India",
+		"territory": "Rest Of The World" if overseas else "India",
 		"gst_category": category,
 		"customer_details": _marker(account),
 	}
 	if gstin:
 		customer["gstin"] = gstin
+	if overseas and details.get("taxId"):
+		customer["tax_id"] = details["taxId"]
 	if email:
 		customer["custom_customer_email"] = email
 	name = client.insert(customer)["name"]

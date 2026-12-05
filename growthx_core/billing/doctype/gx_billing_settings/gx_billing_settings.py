@@ -7,6 +7,9 @@ Frappe applies a Single's defaults only while none of its fields is stored: once
 platform site list every 5 minutes, say), every field not stored yet reads 0 or blank. `fill_defaults`
 stores the defaults for those fields (on install and by a patch), the readers fall back to the
 defaults for a 0 (`get_int`), and `validate` refuses values that would make the job act too fast.
+
+The LUT (exports): its ARN and the financial year it covers ("2026-27"), both or neither. tax_invoice
+issues an export invoice only while the year is the invoice's.
 """
 
 import re
@@ -30,6 +33,8 @@ AT_LEAST_ONE = (
 	"max_archives_per_run",
 	"sync_max_suspensions_per_run",
 )
+LUT_ARN_RE = re.compile(r"^[A-Z0-9]{15}$")
+FINANCIAL_YEAR_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
 
 class GXBillingSettings(Document):
@@ -56,14 +61,38 @@ class GXBillingSettings(Document):
 					"Suspend After Days must be at least {0}: a day after the final grace warning (day {1})."
 				).format(final + 1, final)
 			)
+		errors += self._lut_errors()
 		if errors:
 			frappe.throw("<br>".join(errors), title=_("Renewal settings"))
+
+	def _lut_errors(self) -> list[str]:
+		self.lut_arn = (self.lut_arn or "").strip() or None
+		self.lut_financial_year = (self.lut_financial_year or "").strip() or None
+		if not self.lut_arn and not self.lut_financial_year:
+			return []
+		if not (self.lut_arn and self.lut_financial_year):
+			return [_("Enter both the LUT ARN and the financial year it covers, or neither.")]
+		errors = []
+		if not LUT_ARN_RE.match(self.lut_arn):
+			errors.append(_("LUT ARN: enter the 15-character ARN in capitals, without spaces."))
+		if not short_year(self.lut_financial_year):
+			errors.append(_("LUT Financial Year: enter it like 2026-27."))
+		return errors
 
 
 def valid_days(text) -> bool:
 	"""``"7, 3,1"``: one or more whole days above 0, separated by commas or spaces, and nothing else."""
 	parts = [p for p in re.split(r"[\s,]+", (text or "").strip()) if p]
 	return bool(parts) and all(re.fullmatch(r"\d+", p) and int(p) > 0 for p in parts)
+
+
+def short_year(year) -> str | None:
+	"""A financial year as GX Billing Settings holds it, "2026-27", as invoice numbers write it: "26-27"
+	(growthx_core.setup.gst.naming_fiscal_year). None if it isn't one."""
+	match = FINANCIAL_YEAR_RE.match((year or "").strip())
+	if not match or (int(match[1]) + 1) % 100 != int(match[2]):
+		return None
+	return f"{match[1][2:]}-{match[2]}"
 
 
 def default(field: str):

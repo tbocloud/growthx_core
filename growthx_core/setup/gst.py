@@ -14,7 +14,8 @@
    breaks if the year is named differently. GST allows at most 16 characters.
 5. Every plan's Item gets the SAC code and the Item Tax Template for its rate (seed.plan_items).
 6. GST Settings: e-way bills and India Compliance's API features off. Core sells services only and has
-   no India Compliance account, and no e-invoicing (turnover under ₹5 crore).
+   no India Compliance account, and no e-invoicing (turnover under ₹5 crore). SEZ / Overseas transactions
+   on: clients billed outside India get an export invoice (billing.tax_invoice).
 7. The India Address Template is India Compliance's, which prints the state code and the GSTIN (the
    invoice prints addresses with it). India Compliance only creates it where there is none, and
    ERPNext's setup wizard made its own first.
@@ -197,13 +198,16 @@ def _tax_templates(company: str):
 
 
 GST_SETTINGS_OFF = ("enable_e_waybill", "enable_api", "enable_e_invoice")
+GST_SETTINGS_ON = ("enable_overseas_transactions",)
 
 
 def _gst_settings():
 	settings = frappe.get_single("GST Settings")
-	if any(settings.get(f) for f in GST_SETTINGS_OFF):
+	if any(settings.get(f) for f in GST_SETTINGS_OFF) or not all(settings.get(f) for f in GST_SETTINGS_ON):
 		for f in GST_SETTINGS_OFF:
 			settings.set(f, 0)
+		for f in GST_SETTINGS_ON:
+			settings.set(f, 1)
 		settings.save(ignore_permissions=True)
 
 

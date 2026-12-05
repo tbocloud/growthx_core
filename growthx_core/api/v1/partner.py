@@ -26,6 +26,7 @@ from growthx_core.api.v1._core import (
 	query,
 	validation_error,
 )
+from growthx_core.billing import billing_details
 from growthx_core.partners import commissions as commission_ops
 from growthx_core.partners import program
 from growthx_core.partners.referrals import referral_url
@@ -49,25 +50,29 @@ def summary():
 
 
 def _summary(partner) -> dict:
-	accounts = frappe.get_all("GX Account", {"referred_by": partner.name}, ["name", "status"])
+	accounts = frappe.get_all("GX Account", {"referred_by": partner.name}, ["name", "status", "customer"])
 	active = [a.name for a in accounts if a.status == "active"]
 
 	rules = program.settings()
 	_tier, rate = program.tier_for(len(active), rules["tiers"])
 	# What the active subscriptions bring in each month at the partner's current tier rate
-	# (excluding GST). Lifetime plans recur never.
+	# (excluding GST). Lifetime plans recur never. A client billed outside India pays no GST (an export
+	# sale): their next invoice follows their billing details, so the whole price counts.
 	recurring = 0.0
 	if active:
+		customers = {a.name: a.customer for a in accounts if a.status == "active"}
+		export = billing_details.export_customers(customers.values())
 		for sub in frappe.get_all(
 			"GX Subscription",
 			{"account": ("in", active), "status": "active"},
-			["price", "gst_included", "gst_rate", "billing_interval"],
+			["account", "price", "gst_included", "gst_rate", "billing_interval"],
 		):
-			recurring += (
-				monthly(net_of_gst(sub.price, sub.gst_included, sub.gst_rate), sub.billing_interval)
-				* float(rate)
-				/ 100
+			net = (
+				flt(sub.price)
+				if customers[sub.account] in export
+				else net_of_gst(sub.price, sub.gst_included, sub.gst_rate)
 			)
+			recurring += monthly(net, sub.billing_interval) * float(rate) / 100
 
 	# Commission earned and not yet paid out: pending review plus approved.
 	totals = commission_ops.earnings_paise(partner.name, getdate(nowdate()))

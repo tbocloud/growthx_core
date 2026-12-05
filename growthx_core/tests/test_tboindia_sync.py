@@ -393,6 +393,15 @@ BILLING_ADDRESS = {
 	"pincode": "682001",
 	"country": "India",
 }
+# A client outside India (an export of services, without GST)
+DUBAI_ADDRESS = {
+	"addressLine1": "Office 1204, Business Bay Tower",
+	"addressLine2": None,
+	"city": "Dubai",
+	"state": "Dubai",
+	"pincode": None,
+	"country": "United Arab Emirates",
+}
 
 
 class FakeTboindia:
@@ -689,6 +698,62 @@ class TestTboindiaCustomers(IntegrationTestCase):
 					}
 				]
 			)
+		)
+
+	def test_a_client_outside_india_is_created_overseas(self):
+		from types import SimpleNamespace
+
+		account = SimpleNamespace(name="ACC-1", account_name="Acme", contact_email="a@x.com", customer=None)
+		details = {
+			"complete": True,
+			"billingName": "Acme FZ-LLC",
+			"address": DUBAI_ADDRESS,
+			"gstin": None,
+			"gstCategory": "overseas",
+			"taxId": "100123456700003",
+		}
+		fake = FakeTboindia()
+		with patch.object(customers.billing_details, "get", return_value=details):
+			self.assertEqual(customers.resolve_customer(fake, account, False), ("CUST-1", True))
+		link = [{"link_doctype": "Customer", "link_name": "CUST-1"}]
+		customer, address, _contact = fake.inserted
+		self.assertEqual(
+			customer,
+			{
+				"doctype": "Customer",
+				"customer_name": "Acme FZ-LLC",
+				"customer_type": "Company",
+				"customer_group": "Commercial",
+				"territory": "Rest Of The World",
+				"gst_category": "Overseas",
+				"customer_details": "Created by GrowthX Core for account ACC-1",
+				"tax_id": "100123456700003",
+				"custom_customer_email": "a@x.com",
+			},
+		)
+		self.assertEqual(
+			address,
+			{
+				"doctype": "Address",
+				"address_type": "Billing",
+				"is_primary_address": 1,
+				"address_line1": "Office 1204, Business Bay Tower",
+				"address_line2": None,
+				"city": "Dubai",
+				"state": "Dubai",
+				"pincode": None,
+				"country": "United Arab Emirates",
+				"gst_category": "Overseas",
+				"links": link,
+			},
+		)
+		# our customer that lost its address gets an Overseas one on the next run
+		fake.records["Address"], fake.inserted = [], []
+		with patch.object(customers.billing_details, "get", return_value=dict(details, taxId=None)):
+			self.assertEqual(customers.resolve_customer(fake, account, False), ("CUST-1", False))
+		self.assertEqual(
+			[(d["doctype"], d["country"], d["gst_category"]) for d in fake.inserted],
+			[("Address", "United Arab Emirates", "Overseas")],
 		)
 
 
@@ -1553,6 +1618,52 @@ class TestTboindiaOrders(IntegrationTestCase):
 
 		self.assertIn("growthx_core.billing.tboindia.sync.retry_pending", hooks.scheduler_events["hourly"])
 
+	def test_an_export_payment_without_an_invoice_has_no_gst(self):
+		"""Recorded without a Core invoice for a client billed outside India: no GST, the plan's whole price."""
+		with patch.object(sync.billing_details, "is_export", return_value=True):
+			fake = FakeExportOrders()
+			self.process(fake)
+		order = fake.order()
+		self.assertEqual(self.get_row().status, "done")
+		self.assertEqual((order["place_of_supply"], order["taxes"]), ("96-Other Countries", []))
+		self.assertNotIn("taxes_and_charges", order)
+		(line,) = order["items"]
+		self.assertNotIn("item_tax_template", line)
+		self.assertEqual(
+			(line["rate"], order["grand_total"], order["total_taxes_and_charges"]), (1180, 1180, 0)
+		)
+		# no GST template or Item Tax Template is read
+		self.assertEqual([c for c in fake.calls if c[0] == "get"], [])
+		self.assertEqual(fake.written()[-2:], [("submit", "SO-1"), ("close", "SO-1")])
+
+	def test_an_export_draft_with_gst_or_an_indian_place_of_supply_is_not_submitted(self):
+		with patch.object(sync.billing_details, "is_export", return_value=True):
+			made = FakeExportOrders()
+			made.fail = {"submit": client_module.TboindiaError("unreachable", "ReadTimeout")}
+			self.process(made)
+			good = made.order()
+			igst = dict(TEMPLATES[OUT_STATE][0], included_in_print_rate=1)
+			drafts = {
+				"GST added": dict(good, taxes=[igst], total_taxes_and_charges=180, net_total=1000),
+				"place of supply in India": dict(good, place_of_supply="32-Kerala"),
+				"another total": dict(good, grand_total=1000, net_total=1000),
+			}
+			for what, draft in drafts.items():
+				with self.subTest(what):
+					frappe.db.set_value(sync.DOCTYPE, self.row, {"status": "pending", "last_error": None})
+					fake = FakeExportOrders(orders=[draft])
+					self.process(fake)
+					row = self.get_row()
+					self.assertEqual(fake.written(), [])
+					self.assertEqual(row.status, "failed")
+					self.assertTrue(row.last_error.startswith("tax_mismatch: SO-1 "), row.last_error)
+			# as made, it is submitted and closed
+			frappe.db.set_value(sync.DOCTYPE, self.row, {"status": "pending", "last_error": None})
+			fake = FakeExportOrders(orders=[good])
+			self.process(fake)
+		self.assertEqual(fake.written(), [("submit", "SO-1"), ("close", "SO-1")])
+		self.assertEqual(self.get_row().status, "done")
+
 
 @unittest.skipUnless(checkout.IC, "GST invoices need India Compliance (CI installs it)")
 class TestTboindiaOrderTotals(IntegrationTestCase):
@@ -1715,3 +1826,62 @@ class TestTboindiaOrderTotals(IntegrationTestCase):
 			(order["transaction_date"], order["po_date"], order["delivery_date"]), (paid, invoiced, invoiced)
 		)
 		self.assertEqual(order["items"][0]["delivery_date"], invoiced)
+
+	def test_an_export_invoice_makes_an_order_without_gst(self):
+		"""Core's invoice for a client outside India (an export, no GST): the order has no tax rows, place of
+		supply 96-Other Countries and Core's total, and the customer it creates is Overseas."""
+		from growthx_core.setup import gst
+
+		year = gst.naming_fiscal_year(
+			frappe._dict(posting_date=frappe.utils.nowdate(), company=checkout.COMPANY)
+		)
+		frappe.db.set_single_value(
+			"GX Billing Settings", {"lut_arn": checkout.TEST_ARN, "lut_financial_year": f"20{year}"}
+		)
+		si, row = self._paid_invoice(0, 1999, checkout.DUBAI)
+		self.assertEqual(
+			(si.place_of_supply, si.total_taxes_and_charges, si.grand_total), ("96-Other Countries", 0, 1999)
+		)
+		fake = FakeExportOrders(items=[f"GX-{self.PRODUCT.upper()}"])
+		with patch.object(client_module.Client, "from_config", return_value=fake):
+			sync.process(row)
+		self.assertEqual(frappe.db.get_value(sync.DOCTYPE, row, "status"), "done")
+		order = fake.order()
+		self.assertEqual(
+			(order["po_no"], order["place_of_supply"], order["taxes"]), (si.name, "96-Other Countries", [])
+		)
+		self.assertNotIn("item_tax_template", order["items"][0])
+		self.assertEqual(
+			(order["grand_total"], order["total_taxes_and_charges"], order["net_total"]),
+			(si.grand_total, si.total_taxes_and_charges, si.net_total),
+		)
+		customer = fake.records["Customer"][0]
+		address = fake.records["Address"][0]
+		self.assertEqual(
+			(customer["gst_category"], customer["customer_type"], customer["tax_id"]),
+			("Overseas", "Company", checkout.DUBAI["taxId"]),
+		)
+		self.assertEqual(
+			(address["country"], address["gst_category"], address["city"]),
+			("United Arab Emirates", "Overseas", "Dubai"),
+		)
+		self.assertEqual(order["customer_address"], address["name"])
+
+
+class FakeExportOrders(FakeOrders):
+	"""FakeOrders that also totals an order without tax rows (an export payment), as ERPNext does: the line's
+	amount, no GST."""
+
+	def insert(self, doc):
+		if doc["doctype"] != "Sales Order" or doc.get("taxes"):
+			return super().insert(doc)
+		with patch(f"{__name__}.erpnext_totals", side_effect=_untaxed_totals):
+			return super().insert(doc)
+
+
+def _untaxed_totals(doc, *args):
+	from frappe.utils import flt
+
+	(item,) = doc["items"]
+	amount = flt(item["rate"]) * flt(item["qty"])
+	return {"net_total": amount, "total_taxes_and_charges": 0, "grand_total": amount}
