@@ -2,7 +2,7 @@
 admin.add_direct_site's "already paid offline".
 
 The same tax invoice as an online checkout (tax_invoice: the plan price, GST included, for the customer's
-billing details), then a Payment Entry for the amount received, into the company's bank account, with the
+billing details; outside India an export invoice, with no GST and the LUT declaration), then a Payment Entry for the amount received, into the company's bank account, with the
 transfer reference (UTR) and date. The invoice is then Paid (or Partly Paid, if less arrived).
 
 It is switched on by site_config `growthx_bank_account` (the ERPNext Account bank transfers arrive in, a
@@ -12,7 +12,9 @@ India Compliance), nothing changes: the payment is recorded as before and `make`
 On, but something missing: the payment is still recorded, and `make` says why there is no invoice (it goes
 in the audit line), so the accountant can raise it by hand:
 - `bank_account_invalid`: growthx_bank_account isn't a Bank or Cash ledger account of the selling company;
-- `gst_not_set_up`: no company, company address or tax templates (growthx_core.setup.gst.run);
+- `gst_not_set_up`: no company, company address or tax templates (growthx_core.setup.gst.run); for a
+  customer billed outside India (an export invoice, no GST), also no LUT for this financial year in GX
+  Billing Settings, or SEZ / Overseas transactions off in GST Settings;
 - `no_billing_details`: the customer hasn't saved a billing address (state) for the invoice;
 - `plan_has_no_item`: the plan has no billing Item (growthx_core.setup.seed.plan_items);
 - `invoice_failed`: anything else; the Error Log has it, and nothing of the invoice is kept.

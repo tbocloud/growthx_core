@@ -420,4 +420,6 @@ def update_billing_details():
 def _billing_summary(details: dict) -> str:
 	a = details["address"]
 	name = details["billingName"] or "company name"
+	if a["country"] != billing_details_store.COUNTRY:
+		return f"{name}, {a['city']}, {a['country']}, tax ID {details['taxId'] or 'none'}"
 	return f"{name}, {a['city']}, {a['state']} {a['pincode']}, GSTIN {details['gstin'] or 'none'}"

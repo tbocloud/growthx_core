@@ -114,6 +114,22 @@ class TestGstSetup(IntegrationTestCase):
 			frappe.db.get_value("Item Tax Template", item.taxes[0].item_tax_template, "gst_rate"), 18
 		)
 
+	def test_overseas_transactions_are_turned_on_for_export_invoices(self):
+		"""Clients billed outside India get an export invoice, which India Compliance refuses while SEZ /
+		Overseas transactions are off: setup and the patch both turn them on."""
+		from growthx_core.patches.v1 import gst_overseas_transactions
+
+		for turn_on in (gst.setup, gst_overseas_transactions.execute):
+			with self.subTest(turn_on.__module__):
+				frappe.db.set_single_value("GST Settings", "enable_overseas_transactions", 0)
+				turn_on()
+				self.assertEqual(
+					frappe.db.get_single_value("GST Settings", "enable_overseas_transactions", cache=False), 1
+				)
+		self.assertEqual(
+			[frappe.db.get_single_value("GST Settings", f) for f in gst.GST_SETTINGS_OFF], [0, 0, 0]
+		)
+
 	def test_the_india_address_template_prints_the_gstin(self):
 		from india_compliance.gst_india.utils import get_data_file_path
 

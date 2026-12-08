@@ -411,7 +411,7 @@ class _Run:
 		account = frappe.db.get_value(
 			"GX Account",
 			sub.account,
-			["name", "account_name", "contact_email", "user", "status"],
+			["name", "account_name", "contact_email", "user", "status", "customer"],
 			as_dict=True,
 		)
 		if not tenant or not account:

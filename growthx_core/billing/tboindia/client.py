@@ -119,6 +119,10 @@ class Client:
 	def insert(self, doc):
 		return self._request("POST", f"/api/resource/{quote(doc['doctype'], safe='')}", json=doc)
 
+	def update(self, doctype, name, values):
+		path = f"/api/resource/{quote(doctype, safe='')}/{quote(name, safe='')}"
+		return self._request("PUT", path, json=values)
+
 	def submit(self, doctype, name):
 		doc = self.get(doctype, name)
 		return self._request("POST", "/api/method/frappe.client.submit", data={"doc": json.dumps(doc)})

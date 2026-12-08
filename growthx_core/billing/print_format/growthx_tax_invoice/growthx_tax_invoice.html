@@ -5,7 +5,10 @@
 	India Address Template (state, state code, GSTIN). The customer's name is escaped; the addresses are
 	the template's HTML, and billing details refuse < and > in every field (as sign-up does in the
 	company name).
+	An export invoice (a client outside India, tax_invoice.is_export) also prints the client's tax ID,
+	place of supply "Other Countries", IGST at 0% and the LUT declaration stored in its Terms as issued.
 -#}
+{%- set export = doc.gst_category == "Overseas" and doc.place_of_supply == "96-Other Countries" -%}
 <div class="gx-invoice">
 	<table class="gx-top">
 		<tr>
@@ -27,10 +30,13 @@
 				<div class="gx-label">Billed to</div>
 				<div><b>{{ doc.customer_name | e }}</b></div>
 				<div class="gx-address">{{ doc.address_display or "" }}</div>
+				{%- if export and doc.tax_id %}
+				<div>Tax ID: {{ doc.tax_id | e }}</div>
+				{%- endif %}
 			</td>
 			<td class="gx-supply">
 				<div class="gx-label">Place of supply</div>
-				<div>{{ doc.place_of_supply or "" }}</div>
+				<div>{{ "Other Countries" if export else doc.place_of_supply or "" }}</div>
 				<div class="gx-label gx-label-gap">Reverse charge</div>
 				<div>{{ "Yes" if doc.is_reverse_charge else "No" }}</div>
 			</td>
@@ -85,6 +91,12 @@
 			<td class="gx-num">{{ tax.get_formatted("tax_amount", doc) }}</td>
 		</tr>
 		{%- endfor %}
+		{%- if export %}
+		<tr>
+			<td>IGST @ 0%</td>
+			<td class="gx-num">{{ doc.get_formatted("total_taxes_and_charges") }}</td>
+		</tr>
+		{%- endif %}
 		{%- if doc.rounding_adjustment %}
 		<tr>
 			<td>Rounding adjustment</td>
@@ -98,6 +110,11 @@
 	</table>
 
 	<p class="gx-words">Amount in words: {{ doc.in_words or "" }}</p>
+	{%- if export %}
+	<p class="gx-words">
+		{%- for line in (doc.terms or "").split("\n") %}{% if not loop.first %}<br>{% endif %}{{ line | e }}{% endfor -%}
+	</p>
+	{%- endif %}
 	<p class="gx-status">
 		{%- if doc.docstatus == 1 and not doc.outstanding_amount %}Paid
 		{%- else %}Amount due: {{ doc.get_formatted("outstanding_amount") }}{% endif -%}

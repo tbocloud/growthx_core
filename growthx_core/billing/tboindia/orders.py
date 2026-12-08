@@ -9,6 +9,10 @@ template rows, marked included in the print rate, with tboindia's Item Tax Templ
 line (as Core's invoice has Core's): tboindia's ERPNext then makes the same computation as Core's did.
 ERPNext can still charge another Item Tax Template (one tboindia's item or item group lists), so the totals
 tboindia computed are checked before an order is submitted (sync._check_totals, expected_totals).
+
+An export payment (Core's invoice is an export of services, without GST: a client outside India) makes an order
+with no tax rows and no Item Tax Template, its line at Core's total, place of supply 96-Other Countries (which
+tboindia's India Compliance allows only for an Overseas address) and is_export_with_gst off.
 """
 
 import frappe
@@ -29,6 +33,7 @@ REMARK = (
 	"Record only: do not invoice."
 )
 TAX_FIELDS = ("charge_type", "account_head", "description", "rate", "cost_center")
+EXPORT_PLACE_OF_SUPPLY = "96-Other Countries"
 
 
 def item_code(product: str) -> str:
@@ -96,14 +101,17 @@ def expected_totals(gross_price, rates) -> dict:
 	return {"grand_total": grand_total, "total_taxes_and_charges": flt(grand_total - net_total - diff, 2)}
 
 
-def build_order(row, customer, invoice, template, taxes, item_tax, address=None, item=None) -> dict:
+def build_order(
+	row, customer, invoice, template, taxes, item_tax, address=None, item=None, export=False
+) -> dict:
 	"""The Sales Order for `Client.insert`.
 
 	row: the GX tboindia Sales Order row (gross_amount: the price without an invoice); customer: tboindia's Customer (None in a dry run that would create
 	it); invoice: Core's Sales Invoice (grand_total, posting_date) or None; template: tboindia's GST template
 	for the order's address (template_for) and taxes: its rows; item_tax: tboindia's Item Tax Template for
 	the GST rate ({"name", "rate", "rates": {account: rate}}); address: the address in tboindia;
-	item: tboindia's Item name (default `GX-<PRODUCT>`)."""
+	item: tboindia's Item name (default `GX-<PRODUCT>`); export: an export payment (template, taxes and item_tax
+	are then not used)."""
 	plan = frappe.db.get_value("GX Plan", row.plan, ["plan_name", "billing_interval"], as_dict=True)
 	product = frappe.db.get_value("GX Product", row.product, "product_name") or row.product
 	period = PERIODS.get(plan.billing_interval, plan.billing_interval)
@@ -123,7 +131,7 @@ def build_order(row, customer, invoice, template, taxes, item_tax, address=None,
 		"po_date": str(po_date),
 		"ignore_pricing_rule": 1,  # the rate is Core's price; no tboindia discount may change it
 		"taxes_and_charges": template,
-		"taxes": inclusive_taxes(template, taxes, item_tax),
+		"taxes": [] if export else inclusive_taxes(template, taxes, item_tax),
 		"items": [
 			{
 				"item_code": item or item_code(row.product),
@@ -133,11 +141,14 @@ def build_order(row, customer, invoice, template, taxes, item_tax, address=None,
 				"delivery_date": delivery,
 				# ERPNext keeps it unless tboindia's item or item group lists others (then it charges one of
 				# those, whatever is sent): the totals are checked before submitting
-				"item_tax_template": item_tax["name"],
+				"item_tax_template": None if export else item_tax["name"],
 			}
 		],
 		"terms": remark(row),
 	}
+	if export:
+		del order["taxes_and_charges"], order["items"][0]["item_tax_template"]
+		order.update(place_of_supply=EXPORT_PLACE_OF_SUPPLY, is_export_with_gst=0)
 	if address:
 		order["customer_address"] = address
 	return order
