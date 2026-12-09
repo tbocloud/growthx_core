@@ -167,20 +167,30 @@ SUB_FIELDS = [
 ]
 
 
+def _billing_country(customer: str | None) -> str | None:
+	"""The country of the customer's billing address (the one billing_details.get reads), as ERPNext's
+	Country list names it; None without a Customer or billing details."""
+	name = billing_details.address_name(customer)
+	if not name:
+		return None
+	return frappe.db.get_value("Address", name, "country") or billing_details.COUNTRY
+
+
 def _customer_detail(account_id: str) -> dict:
-	r = frappe.db.get_value("GX Account", account_id, CUSTOMER_FIELDS, as_dict=True)
+	r = frappe.db.get_value("GX Account", account_id, [*CUSTOMER_FIELDS, "customer"], as_dict=True)
 	subs = frappe.get_all("GX Subscription", {"account": account_id}, SUB_FIELDS, order_by="creation asc")
 	latest = subs[-1] if subs else None
 	plan_names = dict(frappe.get_all("GX Plan", fields=["name", "plan_name"], as_list=True))
 	partner_name = (
 		frappe.db.get_value("GX Partner Profile", r.referred_by, "partner_name") if r.referred_by else None
 	)
+	export = _export_accounts([account_id])
 	result = _admin_customer(
 		r,
 		latest,
 		plan_names,
 		{r.referred_by: partner_name} if r.referred_by else {},
-		_export_accounts([account_id]),
+		export,
 	)
 	tenants = frappe.get_all(
 		"GX Tenant",
@@ -193,6 +203,10 @@ def _customer_detail(account_id: str) -> dict:
 		{
 			"contactName": frappe.db.get_value("User", r.user, "full_name") if r.user else None,
 			"country": next((t.country for t in reversed(tenants) if t.country), None),
+			# Where the customer is billed: outside India their invoices are an export, with no GST
+			# (billing_details.is_export), so the amount due is the plan price.
+			"billingCountry": _billing_country(r.customer),
+			"exportBilling": account_id in export,
 			"trialEndsAt": iso(trialing[-1].trial_ends_at) if trialing else None,
 			"sites": [
 				{"id": t.name, "productSlug": t.product, "siteUrl": t.site_url or None, "status": t.status}
