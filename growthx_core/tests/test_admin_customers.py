@@ -318,12 +318,31 @@ class TestAdminCustomers(IntegrationTestCase):
 
 	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
 	def test_record_payment_answers_where_the_customer_is_billed(self):
-		"""The Record payment dialog reads it from the answer: outside India the amount due is the plan price."""
+		"""The Record payment dialog reads it from the answer: outside India the amount due is the plan price,
+		and the audit line says so, with no GST."""
+		frappe.db.set_value("GX Plan", PLAN, {"gst_included": 0, "gst_rate": 18})  # "+ 18% GST" in India
 		set_lut()
 		self._billing(**DUBAI)
 		status, body = self._pay(plan=PLAN, amount=100000)
 		self.assertEqual((status, body["status"]), (200, "active"), body)
 		self.assertEqual(self._billed(body), ("United Arab Emirates", True))
+		details = body["history"][-1]["details"]
+		self.assertIn(
+			"₹ 1,000.00 for Test Growth (plan price ₹ 1,000.00 no GST (export of services)) paid on", details
+		)
+		self.assertNotIn("% GST", details)
+		self.assertNotIn("incl. GST", details)
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_record_payment_for_a_client_billed_in_india_still_says_gst(self):
+		frappe.db.set_value("GX Plan", PLAN, {"gst_included": 0, "gst_rate": 18})
+		self._billing()
+		status, body = self._pay(plan=PLAN, amount=118000)
+		self.assertEqual((status, self._billed(body)), (200, ("India", False)), body)
+		self.assertIn(
+			"₹ 1,180.00 for Test Growth (plan price ₹ 1,000.00 + 18% GST) paid on",
+			body["history"][-1]["details"],
+		)
 
 	def test_status_changes_and_payments_lock_the_account_in_a_fresh_transaction(self):
 		writes = frappe.db.transaction_writes

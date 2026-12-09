@@ -32,6 +32,16 @@ KERALA = {
 	"state": "Kerala",
 	"pincode": "682001",
 }
+# A client outside India: an export of services, invoiced without GST
+DUBAI = {
+	"addressLine1": "Office 1204, Business Bay Tower",
+	"addressLine2": None,
+	"city": "Dubai",
+	"state": "Dubai",
+	"pincode": None,
+	"country": "United Arab Emirates",
+	"taxId": "100123456700003",
+}
 
 
 def _call(fn, data=None, auth_patched=True, token=True):
@@ -500,6 +510,12 @@ class TestAddDirectSite(DirectCase):
 			(details["complete"], details["gstin"], details["address"]["city"]),
 			(True, "32AABCK1234M1ZT", "Kochi"),
 		)
+		# billed in India: the plan price as before, "+ GST"
+		self.assertEqual(
+			(body["customer"]["billingCountry"], body["customer"]["exportBilling"]), ("India", False)
+		)
+		log = frappe.get_last_doc("GX Audit Log", {"action": "tenant.add_direct_site"})
+		self.assertIn("Direct Monthly ₹ 1,000.00 + 18% GST, first invoice due now", log.details)
 		# a GSTIN without an address, or a bad one, is refused and nothing is left behind
 		status, body = self._add(site="c.example.com", email="c@example.com", gstin="32AABCK1234M1ZT")
 		self.assertEqual((status, list(body["error"]["fields"])), (422, ["billingAddress"]))
@@ -509,17 +525,8 @@ class TestAddDirectSite(DirectCase):
 	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
 	def test_a_billing_address_outside_india_waits_for_the_lut(self):
 		"""Billing outside India opens with the LUT (billing_details._require_lut), for the admin too."""
-		dubai = {
-			"addressLine1": "Office 1204, Business Bay Tower",
-			"addressLine2": None,
-			"city": "Dubai",
-			"state": "Dubai",
-			"pincode": None,
-			"country": "United Arab Emirates",
-			"taxId": "100123456700003",
-		}
 		frappe.db.set_single_value("GX Billing Settings", {"lut_arn": None, "lut_financial_year": None})
-		status, body = self._add(billingAddress=dubai)
+		status, body = self._add(billingAddress=DUBAI)
 		self.assertEqual(
 			(status, body["error"]["code"], body["error"]["message"]),
 			(503, "payment_unavailable", "Billing outside India isn't available yet."),
@@ -527,11 +534,34 @@ class TestAddDirectSite(DirectCase):
 		with patch("growthx_core.billing.tax_invoice.lut", return_value="LUT"):  # one for this year
 			# (the refused request's writes stay in this test: its rollback is patched out)
 			status, body = self._add(
-				site="e.example.com", email="e@example.com", phone="9800000001", billingAddress=dubai
+				site="e.example.com", email="e@example.com", phone="9800000001", billingAddress=DUBAI
 			)
 		self.assertEqual(status, 201, body)
 		details = billing_details.get(frappe.get_doc("GX Account", body["customer"]["id"]))
 		self.assertEqual((details["gstCategory"], details["taxId"]), ("overseas", "100123456700003"))
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_a_client_billed_outside_india_is_audited_without_gst(self):
+		"""An export of services: the plan price with no GST, in the add's audit line and in the payment's."""
+		with patch("growthx_core.billing.tax_invoice.lut", return_value="LUT"):  # one for this year
+			status, body = self._add(
+				billingAddress=DUBAI,
+				paidOffline={"reference": "UTR-AE", "amount": 100000, "paidOn": nowdate()},
+			)
+		self.assertEqual(status, 201, body)
+		self.assertEqual(
+			(body["customer"]["billingCountry"], body["customer"]["exportBilling"]),
+			("United Arab Emirates", True),
+		)
+		added = frappe.get_last_doc("GX Audit Log", {"action": "tenant.add_direct_site"}).details
+		self.assertIn("Direct Monthly ₹ 1,000.00 no GST (export of services), already paid offline", added)
+		paid = frappe.get_last_doc(
+			"GX Audit Log", {"action": "customer.record_payment", "reference_name": body["customer"]["id"]}
+		).details
+		self.assertIn("(plan price ₹ 1,000.00 no GST (export of services))", paid)
+		for line in (added, paid):
+			self.assertNotIn("% GST", line)
+			self.assertNotIn("incl. GST", line)
 
 
 class TestDirectBilling(DirectCase):

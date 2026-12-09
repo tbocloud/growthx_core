@@ -271,12 +271,14 @@ def add_direct_site():
 		if start
 		else "first invoice due now"
 	)
+	# billed outside India: the plan price with no GST (an export of services), as on the invoice
+	price = payments.plan_price(plan, billing_details.is_export(account.customer))
 	audit(
 		"tenant.add_direct_site",
 		"GX Tenant",
 		tenant.name,
 		f"{host} for {account.account_name} ({'new customer' if created_account else 'existing customer'}),"
-		f" {plan.plan_name} {payments.plan_price(plan)}, {billing_note}; Press check: {press_check}",
+		f" {plan.plan_name} {price}, {billing_note}; Press check: {press_check}",
 	)
 
 	invite = created_account or not accounts.has_password(user)

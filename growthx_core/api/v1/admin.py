@@ -389,12 +389,14 @@ def _record_manual_payment(account, plan, reference: str, amount: int, paid_on: 
 		sales_invoice=invoice,
 		fresh=fresh,
 	)
+	# billed outside India: the plan price with no GST (an export of services), as on the invoice
+	price = payments.plan_price(plan, billing_details.is_export(account.customer))
 	audit(
 		"customer.record_payment",
 		"GX Account",
 		account.name,
 		f"{details}: {fmt_money(amount / 100, currency='INR')} for {plan.plan_name}"
-		f" (plan price {payments.plan_price(plan)}) paid on {paid_on.isoformat()}, reference {reference},"
+		f" (plan price {price}) paid on {paid_on.isoformat()}, reference {reference},"
 		f" active {f'until {period_end.isoformat()}' if period_end else 'for life'}"
 		+ (f", invoice {invoice}" if invoice else f", no GST invoice ({no_invoice})" if no_invoice else ""),
 	)
