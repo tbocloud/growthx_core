@@ -6352,10 +6352,19 @@ components:
       allOf:
         - $ref: "#/components/schemas/AdminCustomer"
         - type: object
-          required: [sites, subscriptions, history]
+          required: [billingCountry, exportBilling, sites, subscriptions, history]
           properties:
             contactName: { type: string, nullable: true }
             country: { type: string, nullable: true, example: India }
+            billingCountry:
+              type: string
+              nullable: true
+              example: United Arab Emirates
+              description: "The country of the customer's billing address, as ERPNext's Country list names it (`country` is the sign-up country). Null when the customer hasn't saved billing details yet."
+            exportBilling:
+              type: boolean
+              example: true
+              description: "True when the customer's billing address is outside India: their invoices are an export of services with no GST, so the amount due is the plan price (never plus GST)."
             trialEndsAt: { type: string, format: date-time, nullable: true }
             sites:
               type: array

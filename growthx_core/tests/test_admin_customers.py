@@ -2,6 +2,7 @@
 admin.audit_log."""
 
 import json
+import unittest
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -11,9 +12,10 @@ from frappe.utils import get_datetime, now_datetime
 
 from growthx_core import accounts
 from growthx_core.api.v1 import _core, admin
-from growthx_core.billing import payu
+from growthx_core.billing import billing_details, payu
 from growthx_core.provisioning import runner
 from growthx_core.tests import test_locks
+from growthx_core.tests.test_checkout_payu import DUBAI, IC, KERALA, ensure_erpnext_company, set_lut
 
 PRODUCT = "test-admin-customers"
 PLAN = "test-admin-customers-month"
@@ -36,6 +38,12 @@ def _call(fn, data=None):
 
 
 class TestAdminCustomers(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		if IC:
+			ensure_erpnext_company()  # a Fiscal Year, for the LUT billing outside India needs
+
 	def setUp(self):
 		frappe.set_user("Administrator")
 		frappe.get_doc(
@@ -132,6 +140,44 @@ class TestAdminCustomers(IntegrationTestCase):
 		self.assertEqual(body["history"], [])
 		self.assertEqual(_call(admin.customer, {"id": "nope"})[0], 404)
 
+	# ------------------------------------------------------------ where the customer is billed
+
+	def _billing(self, **over):
+		"""The customer's billing details (an Indian address unless `over` says otherwise)."""
+		doc = frappe.get_doc("GX Account", self.account)
+		payu.ensure_customer(doc)
+		billing_details.save(doc, {**KERALA, **over})
+
+	def _billed(self, body):
+		return body["billingCountry"], body["exportBilling"]
+
+	def test_detail_without_billing_details_says_billed_nowhere(self):
+		status, body = _call(admin.customer, {"id": self.account})
+		self.assertEqual(status, 200, body)
+		self.assertEqual(self._billed(body), (None, False))
+		self.assertEqual(body["country"], "India")  # the sign-up country says nothing about billing
+		frappe.db.set_value("GX Account", self.account, "customer", None)  # no ERPNext Customer either
+		self.assertEqual(self._billed(_call(admin.customer, {"id": self.account})[1]), (None, False))
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_detail_of_a_customer_billed_in_india(self):
+		self._billing()
+		status, body = _call(admin.customer, {"id": self.account})
+		self.assertEqual(status, 200, body)
+		self.assertEqual(self._billed(body), ("India", False))
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_detail_of_a_customer_billed_outside_india_is_an_export(self):
+		set_lut()  # billing outside India is open (billing_details._require_lut)
+		self._billing(**DUBAI)
+		status, body = _call(admin.customer, {"id": self.account})
+		self.assertEqual(status, 200, body)
+		self.assertEqual(self._billed(body), ("United Arab Emirates", True))
+		self.assertEqual(body["country"], "India")  # signed up in India, billed in the UAE
+		# back to an Indian address: GST again
+		self._billing()
+		self.assertEqual(self._billed(_call(admin.customer, {"id": self.account})[1]), ("India", False))
+
 	def test_extend_trial_from_the_later_of_now_and_trial_end(self):
 		status, body = self._action("extend_trial", days=10)
 		self.assertEqual(status, 200, body)
@@ -206,6 +252,7 @@ class TestAdminCustomers(IntegrationTestCase):
 			" reference UTR123, active until 2027-11-01",
 		)
 		self.assertEqual(body["history"][-1]["action"], "record_payment")
+		self.assertEqual(self._billed(body), (None, False))  # no billing details
 		status, body = self._pay()
 		self.assertEqual((status, body["error"]["code"]), (409, "duplicate_payment"))
 		frappe.db.set_value("GX Account", self.account, "status", "churned")
@@ -267,6 +314,34 @@ class TestAdminCustomers(IntegrationTestCase):
 		self.assertEqual(
 			get_datetime(frappe.db.get_value("GX Subscription", self.sub.name, "current_period_end")).date(),
 			get_datetime("2026-12-01").date(),
+		)
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_record_payment_answers_where_the_customer_is_billed(self):
+		"""The Record payment dialog reads it from the answer: outside India the amount due is the plan price,
+		and the audit line says so, with no GST."""
+		frappe.db.set_value("GX Plan", PLAN, {"gst_included": 0, "gst_rate": 18})  # "+ 18% GST" in India
+		set_lut()
+		self._billing(**DUBAI)
+		status, body = self._pay(plan=PLAN, amount=100000)
+		self.assertEqual((status, body["status"]), (200, "active"), body)
+		self.assertEqual(self._billed(body), ("United Arab Emirates", True))
+		details = body["history"][-1]["details"]
+		self.assertIn(
+			"₹ 1,000.00 for Test Growth (plan price ₹ 1,000.00 no GST (export of services)) paid on", details
+		)
+		self.assertNotIn("% GST", details)
+		self.assertNotIn("incl. GST", details)
+
+	@unittest.skipUnless(IC, "billing details need India Compliance (CI installs it)")
+	def test_record_payment_for_a_client_billed_in_india_still_says_gst(self):
+		frappe.db.set_value("GX Plan", PLAN, {"gst_included": 0, "gst_rate": 18})
+		self._billing()
+		status, body = self._pay(plan=PLAN, amount=118000)
+		self.assertEqual((status, self._billed(body)), (200, ("India", False)), body)
+		self.assertIn(
+			"₹ 1,180.00 for Test Growth (plan price ₹ 1,000.00 + 18% GST) paid on",
+			body["history"][-1]["details"],
 		)
 
 	def test_status_changes_and_payments_lock_the_account_in_a_fresh_transaction(self):
