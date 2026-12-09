@@ -32,8 +32,10 @@ MAX_ERROR = 500
 # Errors a person must look at; the row fails at once and alerts (still retried hourly, alerted again only if
 # the error changes). `refused` is any 4xx from tboindia (a validation, a permission, a credit limit), and
 # `not_configured` a missing or bad growthx_tboindia_sync: neither goes away by waiting.
-# `customer_country_mismatch`: a matched tboindia customer (not ours, never written to) is on the other side of
-# India's border than the sale (an export or not), or Core's billing details crossed it since the payment.
+# `customer_country_mismatch`: the sale (an export or not) is on the other side of India's border than its
+# tboindia customer's address (a matched customer, not ours and never written to, or ours while Core's billing
+# details are incomplete), or than Core's billing details, which crossed it since the payment (a new customer, or
+# ours). Found before anything is written to tboindia.
 NEEDS_A_PERSON = (
 	"ambiguous_customer",
 	"item_missing",
