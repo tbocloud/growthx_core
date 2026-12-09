@@ -432,6 +432,16 @@ BILLING_ADDRESS_DOC = {
 	"country": "India",
 	"gst_category": "Unregistered",
 }
+# DUBAI_ADDRESS as tboindia holds it
+DUBAI_ADDRESS_DOC = dict(
+	BILLING_ADDRESS_DOC,
+	address_line1="Office 1204, Business Bay Tower",
+	city="Dubai",
+	state="Dubai",
+	pincode=None,
+	country="United Arab Emirates",
+	gst_category="Overseas",
+)
 CONTACT_C1 = {"name": "K1", "links": [{"link_doctype": "Customer", "link_name": "C1"}]}
 
 
@@ -1791,8 +1801,8 @@ class TestTboindiaOrders(IntegrationTestCase):
 		self.assertEqual((state.status, state.attempts), ("failed", 1))
 		self.assertEqual(
 			state.last_error,
-			"customer_country_mismatch: a new customer in tboindia would have an address in India (Core's billing"
-			f" details now); Core billed {name} outside India for this payment",
+			f"customer_country_mismatch: Core's billing details for {name} changed since the payment: Core now"
+			f" bills {name} in India, but billed this payment outside India",
 		)
 		self.assertEqual(fake.written(), [])
 
@@ -1876,6 +1886,84 @@ class TestTboindiaOrders(IntegrationTestCase):
 		)
 		self.assertEqual(fake.written(), [])
 		self.assertEqual(len(self.alerts()), 1)
+
+	def _our_customer(self, abroad, address=True, contact=True):
+		"""tboindia with our customer C1, its primary address in Dubai (Overseas) or Kerala, and its contact.
+		`address`, `contact` False: a partial create left it without them."""
+		account = frappe.get_doc("GX Account", self.account)
+		link = [{"link_doctype": "Customer", "link_name": "C1"}]
+		ours = {
+			"name": "C1",
+			"customer_details": customers._marker(account),
+			"gst_category": "Overseas" if abroad else "Unregistered",
+			"territory": "Rest Of The World" if abroad else "India",
+		}
+		doc = dict(DUBAI_ADDRESS_DOC if abroad else BILLING_ADDRESS_DOC, name="A1", links=link)
+		return FakeOrders(
+			customers=[ours], addresses=[doc] if address else [], contacts=[CONTACT_C1] if contact else []
+		)
+
+	def _assert_changed_since_the_payment(self, fake, row, label, now, then, attempts=1):
+		"""The row failed for a person, saying Core's billing details changed since the payment, and nothing
+		was written to tboindia: our customer C1 is left as it is."""
+		self.assertEqual(fake.written(), [])  # no insert or update of any kind
+		state = self.get_row(row)
+		self.assertEqual((state.status, state.attempts), ("failed", attempts))
+		self.assertEqual(
+			state.last_error,
+			f"customer_country_mismatch: Core's billing details for {label} changed since the payment: Core"
+			f" now bills {label} {now}, but billed this payment {then}; C1 in tboindia left as it is",
+		)
+		alerts = {"method": sync.ALERT, "creation": (">=", self.started), "reference_name": row}
+		self.assertEqual(len(frappe.get_all("Error Log", alerts)), 1)
+
+	def test_our_customer_is_left_abroad_when_the_client_moved_back_since_an_export_payment(self):
+		"""Queued as an export (our customer in Dubai, as the client was); the client is billed in Kerala by the
+		time it is sent. Our customer isn't moved to India first: the sale stops before anything is written.
+		Also when a partial create left it without its Address or Contact: they aren't added first (the Address
+		would be Core's Indian one, on the other side from this sale)."""
+		self.details = {"complete": True, "billingName": None, "address": BILLING_ADDRESS, "gstin": None}
+		label = frappe.db.get_value("GX Account", self.account, "account_name")
+		for i, (address, contact) in enumerate(((True, True), (True, False), (False, False))):
+			with self.subTest(address=address, contact=contact):
+				row = self._export_row(reference=f"NEFT-EXPORT-{i}")
+				fake = self._our_customer(abroad=True, address=address, contact=contact)
+				self.process(fake, row)
+				self._assert_changed_since_the_payment(fake, row, label, "in India", "outside India")
+
+	def test_our_customer_is_left_in_india_when_the_client_moved_abroad_since_an_indian_payment(self):
+		"""The reverse: queued as a sale in India (our customer in Kerala); the client is billed in Dubai by the
+		time it is sent. Our customer isn't moved abroad first."""
+		self.details = dict(DUBAI_DETAILS)
+		fake = self._our_customer(abroad=False)
+		self.process(fake)
+		label = DUBAI_DETAILS["billingName"]
+		self._assert_changed_since_the_payment(fake, self.row, label, "outside India", "in India")
+
+	def test_a_dry_run_of_our_customer_after_the_client_moved_fails_the_same_and_writes_nothing(self):
+		set_mode("dry_run")
+		row = self._export_row()
+		self.details = {"complete": True, "billingName": None, "address": BILLING_ADDRESS, "gstin": None}
+		fake = self._our_customer(abroad=True)
+		self.process(fake, row)
+		label = frappe.db.get_value("GX Account", self.account, "account_name")
+		self._assert_changed_since_the_payment(fake, row, label, "in India", "outside India", attempts=0)
+
+	def test_our_customer_without_complete_details_on_the_other_side_fails_before_anything_is_written(self):
+		"""Core's billing details are incomplete, so the order would follow our customer's address in tboindia,
+		and that address is in Dubai for a sale in India. The sale stops before the missing Contact is added."""
+		self.assertEqual(frappe.db.get_value(sync.DOCTYPE, self.row, "export"), 0)  # self.details: incomplete
+		fake = self._our_customer(abroad=True, contact=False)
+		self.process(fake)
+		self.assertEqual(fake.written(), [])
+		state = self.get_row()
+		label = frappe.db.get_value("GX Account", self.account, "account_name")
+		self.assertEqual((state.status, state.attempts), ("failed", 1))
+		self.assertEqual(
+			state.last_error,
+			f"customer_country_mismatch: C1 in tboindia has an address in another country; Core bills {label}"
+			" in India",
+		)
 
 
 @unittest.skipUnless(checkout.IC, "GST invoices need India Compliance (CI installs it)")

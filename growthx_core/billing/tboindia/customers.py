@@ -11,7 +11,11 @@ tboindia's India Compliance refuses an export order (place of supply 96-Other Co
 and an order with GST for an Overseas one. Our own customer gets a new primary Address from Core's billing details
 (the old one is kept, no longer primary) and its GST category, tax ID and territory. A matched customer that isn't
 ours is never written to: the sale stops with `customer_country_mismatch`, before anything is written, for a person
-to fix in tboindia. A change within India (state, GSTIN) is left as before: the order follows tboindia's address."""
+to fix in tboindia. So does a sale for our own customer while Core's billing details are incomplete (the order
+follows its address in tboindia). A sale for a new customer or our own one whose Core billing details crossed the
+border since the payment (the sale's side is decided when the payment is queued) stops the same way, before anything
+is written; then nothing in tboindia is wrong, and the person deals with the payment. A change within India (state,
+GSTIN) is left as before: the order follows tboindia's address."""
 
 from growthx_core.billing import billing_details
 from growthx_core.billing.tboindia.client import TboindiaError
@@ -180,15 +184,24 @@ def _check_country(name, label, abroad, export):
 		return
 	where = "another country" if abroad else "India"
 	sale = "outside India" if export else "in India"
-	if name is None:  # Core's billing details changed since the payment
-		raise TboindiaError(
-			"customer_country_mismatch",
-			f"a new customer in tboindia would have an address in {where} (Core's billing details now); Core"
-			f" billed {label} {sale} for this payment",
-		)
 	raise TboindiaError(
 		"customer_country_mismatch",
 		f"{name} in tboindia has an address in {where}; Core bills {label} {sale}",
+	)
+
+
+def _check_details(label, details, export, name=None):
+	"""A new customer, or our own one with complete details, follows Core's billing details, which must be on
+	the side of India's border the sale was decided on when the payment was queued (`export`): else they changed
+	since the payment. Checked before anything is written to tboindia. `name`: our customer, left as it is."""
+	if export is None or _overseas(details) == export:
+		return
+	now, then = ("in India", "outside India") if export else ("outside India", "in India")
+	ours = f"; {name} in tboindia left as it is" if name else ""
+	raise TboindiaError(
+		"customer_country_mismatch",
+		f"Core's billing details for {label} changed since the payment: Core now bills {label} {now}, but"
+		f" billed this payment {then}{ours}",
 	)
 
 
@@ -270,8 +283,9 @@ def _create(client, account, label, email, details, gstin):
 
 def resolve_customer(client, account, dry_run, export=None):
 	"""(tboindia Customer name, created?). In a dry run, (None, True) where it would create. `export`: the sale
-	is an export (no GST), or not; its customer's address must be on the same side of India's border
-	(`customer_country_mismatch` otherwise). None: not checked."""
+	is an export (no GST), or not; its customer's address must be on the same side of India's border, and so must
+	Core's billing details where the customer follows them (a new one, or ours with complete details). Checked
+	before anything is written (`customer_country_mismatch` otherwise). None: not checked."""
 	details = billing_details.get(account)
 	label = details.get("billingName") or account.account_name
 	gstin = (details.get("gstin") or "").strip().upper() or None
@@ -279,12 +293,13 @@ def resolve_customer(client, account, dry_run, export=None):
 	marker = _marker(account)
 
 	name = _ours(client, marker, gstin)
-	if name:
+	if name:  # checked first, written after
+		if details.get("complete"):  # _align moves it to Core's billing details: they must match the sale
+			_check_details(label, details, export, name)
+		else:  # its address in tboindia, which neither _complete nor _align changes without complete details
+			_check_country(name, label, _theirs_abroad(client, name), export)
 		_complete(client, name, label, email, details, gstin, dry_run)
 		_align(client, name, details, gstin, dry_run)
-		# as _align leaves it (or would, in a dry run)
-		abroad = _overseas(details) if details.get("complete") else _theirs_abroad(client, name)
-		_check_country(name, label, abroad, export)
 		return name, False
 	name = _by_gstin(client, gstin) if gstin else None
 	if name is None and email:
@@ -293,7 +308,7 @@ def resolve_customer(client, account, dry_run, export=None):
 		_check_country(name, label, _theirs_abroad(client, name), export)
 		return name, False
 	_by_name(client, account, label)
-	_check_country(None, label, _overseas(details), export)
+	_check_details(label, details, export)
 	if dry_run:
 		return None, True
 	return _create(client, account, label, email, details, gstin), True
