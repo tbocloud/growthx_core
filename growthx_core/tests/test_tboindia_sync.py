@@ -421,6 +421,24 @@ DUBAI_DETAILS = {
 	"gstCategory": "overseas",
 	"taxId": "100123456700003",
 }
+# A client in India with a GSTIN, in Kerala, then in Karnataka with that state's GSTIN
+KERALA_GSTIN = "32AAVFT5109L1ZQ"
+KARNATAKA_GSTIN = "29AABCG1234M1ZK"
+KARNATAKA_ADDRESS = {
+	"addressLine1": "1 Residency Road",
+	"addressLine2": None,
+	"city": "Bengaluru",
+	"state": "Karnataka",
+	"pincode": "560025",
+	"country": "India",
+}
+KERALA_GSTIN_DETAILS = {
+	"complete": True,
+	"billingName": "Acme",
+	"address": BILLING_ADDRESS,
+	"gstin": KERALA_GSTIN,
+}
+KARNATAKA_DETAILS = dict(KERALA_GSTIN_DETAILS, address=KARNATAKA_ADDRESS, gstin=KARNATAKA_GSTIN)
 # BILLING_ADDRESS as tboindia holds it (an Address of the customer)
 BILLING_ADDRESS_DOC = {
 	"address_type": "Billing",
@@ -445,8 +463,13 @@ DUBAI_ADDRESS_DOC = dict(
 CONTACT_C1 = {"name": "K1", "links": [{"link_doctype": "Customer", "link_name": "C1"}]}
 
 
+# tboindia's user for Core's sync: the owner of what it inserts
+SYNC_USER = "growthx-sync@tbogrowthx.com"
+
+
 class FakeTboindia:
-	"""In-memory stand-in for Client: records per doctype, child-table filters on Dynamic Link."""
+	"""In-memory stand-in for Client, as the sync user: records per doctype, child-table filters on Dynamic Link.
+	The primary Address changes as in Frappe and ERPNext: on inserting a primary one, and on a Customer save."""
 
 	def __init__(self, customers=(), addresses=(), contacts=()):
 		self.records = {
@@ -455,6 +478,7 @@ class FakeTboindia:
 			"Contact": [dict(c) for c in contacts],
 		}
 		self.inserted = []
+		self.updated = []  # (doctype, name, values) of each update
 		self.calls = []
 		self.fail_on = {}  # doctype -> "before" (insert refused) or "after" (stored, response lost)
 
@@ -489,9 +513,13 @@ class FakeTboindia:
 			raise client_module.TboindiaError("refused", "HTTP 417: boom")
 		self.inserted.append(doc)
 		records = self.records[doc["doctype"]]
-		rec = dict(doc, name=f"{doc['doctype'][:4].upper()}-{len(records) + 1}")
+		rec = dict(doc, name=f"{doc['doctype'][:4].upper()}-{len(records) + 1}", owner=SYNC_USER)
 		if doc["doctype"] == "Contact":
 			rec["email_id"] = doc["email_ids"][0]["email_id"]
+		if doc["doctype"] == "Address" and doc.get("is_primary_address"):
+			for ln in doc.get("links", []):
+				if ln["link_doctype"] == "Customer":
+					self._unset_first_primary(ln["link_name"])
 		records.append(rec)
 		if mode == "after":
 			raise client_module.TboindiaError("unreachable", "ReadTimeout")
@@ -499,17 +527,72 @@ class FakeTboindia:
 
 	def update(self, doctype, name, values):
 		self.calls.append(("update", doctype, name))
+		self.updated.append((doctype, name, dict(values)))
 		if self.fail_on.get(doctype) == "before":
 			raise client_module.TboindiaError("refused", "HTTP 417: boom")
 		rec = next(r for r in self.records[doctype] if r["name"] == name)
+		named = self._named_address(dict(rec, **values)) if doctype == "Customer" else None
+		# the ensure below saves that Address as the sync user, who can write only the Addresses it made
+		if named and named.get("owner") != SYNC_USER:
+			raise client_module.TboindiaError(
+				"refused", "HTTP 403: PermissionError - no write permission for document Address"
+			)
 		rec.update(values)
+		if named:
+			self.mark_primary(named, name)
 		return dict(rec)
+
+	def _unset_first_primary(self, customer, keep=None):
+		"""Frappe's Address.validate_preferred_address: the first enabled primary Address of the customer it finds
+		(get_preferred_address) stops being primary."""
+		for a in self.records["Address"]:
+			linked = any(
+				ln["link_doctype"] == "Customer" and ln["link_name"] == customer for ln in a.get("links", [])
+			)
+			if a is not keep and linked and a.get("is_primary_address") and not a.get("disabled"):
+				a["is_primary_address"] = 0
+				return
+
+	def _named_address(self, customer):
+		named = customer.get("customer_primary_address")
+		return next((a for a in self.records["Address"] if a["name"] == named), None) if named else None
+
+	def mark_primary(self, address, customer):
+		"""ERPNext's Customer save (Customer.create_primary_address, "ensure"): the Address its
+		customer_primary_address names is saved as primary, so Frappe unsets the first other primary one."""
+		self._unset_first_primary(customer, keep=address)
+		address["is_primary_address"] = 1
+
+	def staff_save(self, customer):
+		"""TBO's staff save the Customer in tboindia (they can write any Address): ERPNext's ensure."""
+		rec = next(c for c in self.records["Customer"] if c["name"] == customer)
+		named = self._named_address(rec)
+		if named:
+			self.mark_primary(named, customer)
 
 	def get(self, *a):
 		raise AssertionError("customers must use find, not get")
 
 	def written(self):
 		return [c for c in self.calls if c[0] != "find"]
+
+
+def with_india_compliance(fake):
+	"""India Compliance on tboindia (update_party_gstin_and_gst_category): inserting an Address with a GSTIN
+	copies its GSTIN and GST category onto a linked Customer that is Unregistered."""
+	insert = fake.insert
+
+	def india_compliance(doc):
+		stored = insert(doc)
+		if doc["doctype"] == "Address" and doc.get("gstin"):
+			for ln in doc["links"]:
+				customer = next(c for c in fake.records["Customer"] if c["name"] == ln["link_name"])
+				if customer.get("gst_category") == "Unregistered":
+					customer.update(gstin=doc["gstin"], gst_category=doc["gst_category"])
+		return stored
+
+	fake.insert = india_compliance
+	return fake
 
 
 class TestTboindiaCustomers(IntegrationTestCase):
@@ -727,15 +810,6 @@ class TestTboindiaCustomers(IntegrationTestCase):
 			)
 		)
 
-	def test_our_customer_with_another_gstin_is_ambiguous_and_untouched(self):
-		fake = FakeTboindia()
-		self.resolve(fake, gstin="32AAVFT5109L1ZQ", complete=True)
-		n = len(fake.inserted)
-		with self.assertRaises(client_module.TboindiaError) as cm:
-			self.resolve(fake, gstin="29AAAAA0000A1Z5", complete=True, name="Other")
-		self.assertEqual(cm.exception.kind, "ambiguous_customer")
-		self.assertEqual(len(fake.inserted), n)
-
 	def test_same_name_with_another_accounts_marker_is_ambiguous(self):
 		self.kind(
 			FakeTboindia(
@@ -805,19 +879,25 @@ class TestTboindiaCustomers(IntegrationTestCase):
 			[("Address", "United Arab Emirates", "Overseas")],
 		)
 
-	def _resolve_as(self, fake, details, export):
+	def _resolve_as(self, fake, details, export, dry_run=False):
 		from types import SimpleNamespace
 
 		account = SimpleNamespace(name="ACC-1", account_name="Acme", contact_email="a@x.com", customer=None)
 		with patch.object(customers.billing_details, "get", return_value=details):
-			return customers.resolve_customer(fake, account, False, export)
+			return customers.resolve_customer(fake, account, dry_run, export)
 
 	def _state(self, fake):
-		"""Our customer's GST category, tax ID, territory and GSTIN, and its addresses (country, GST category,
-		primary?)."""
+		"""Our customer's GST category, tax ID, territory, GSTIN and primary address (customer_primary_address),
+		and its addresses (country, GST category, primary?)."""
 		(customer,) = fake.records["Customer"]
 		return (
-			(customer["gst_category"], customer.get("tax_id"), customer["territory"], customer.get("gstin")),
+			(
+				customer["gst_category"],
+				customer.get("tax_id"),
+				customer["territory"],
+				customer.get("gstin"),
+				customer.get("customer_primary_address"),
+			),
 			[(a["country"], a["gst_category"], a["is_primary_address"]) for a in fake.records["Address"]],
 		)
 
@@ -830,14 +910,12 @@ class TestTboindiaCustomers(IntegrationTestCase):
 		self.assertEqual(
 			self._state(fake),
 			(
-				("Overseas", "100123456700003", "Rest Of The World", None),
+				("Overseas", "100123456700003", "Rest Of The World", None, "ADDR-2"),
 				[("India", "Unregistered", 0), ("United Arab Emirates", "Overseas", 1)],
 			),
 		)
-		self.assertEqual(
-			fake.written(),
-			[("update", "Address", "ADDR-1"), ("insert", "Address"), ("update", "Customer", "CUST-1")],
-		)
+		# the new primary Address only: Frappe makes the old one not primary (no update of an Address)
+		self.assertEqual(fake.written(), [("insert", "Address"), ("update", "Customer", "CUST-1")])
 		# done: the next export payment writes nothing
 		fake.calls = []
 		self.assertEqual(self._resolve_as(fake, DUBAI_DETAILS, True), ("CUST-1", False))
@@ -852,7 +930,7 @@ class TestTboindiaCustomers(IntegrationTestCase):
 		self.assertEqual(
 			self._state(fake),
 			(
-				("Registered Regular", None, "India", gstin),
+				("Registered Regular", None, "India", gstin, "ADDR-2"),
 				[("United Arab Emirates", "Overseas", 0), ("India", "Registered Regular", 1)],
 			),
 		)
@@ -865,9 +943,12 @@ class TestTboindiaCustomers(IntegrationTestCase):
 			self._resolve_as(fake, india, False)
 		self.assertEqual(self._state(fake)[0][0], "Overseas")
 		del fake.fail_on["Customer"]
+		fake.calls = []
 		self.assertEqual(self._resolve_as(fake, india, False), ("CUST-1", False))
-		self.assertEqual(self._state(fake)[0][0], "Registered Regular")
+		customer = self._state(fake)[0]
+		self.assertEqual((customer[0], customer[4]), ("Registered Regular", "ADDR-2"))
 		self.assertEqual(len(fake.records["Address"]), 2)  # no second Indian address
+		self.assertEqual(fake.written(), [("update", "Customer", "CUST-1")])
 
 	def test_a_matched_customer_on_the_other_side_of_the_border_is_never_written_to(self):
 		email_match = lambda address: FakeTboindia(  # noqa: E731
@@ -897,6 +978,266 @@ class TestTboindiaCustomers(IntegrationTestCase):
 				self.assertEqual(fake.written(), [])
 				# on the same side, it is used as it is
 				self.assertEqual(self._resolve_as(fake, details, not export), ("C1", False))
+
+	def _customer(self, fake):
+		(customer,) = fake.records["Customer"]
+		return customer
+
+	def _primaries(self, fake):
+		"""The customer's enabled primary addresses."""
+		return [
+			a["name"] for a in fake.records["Address"] if a["is_primary_address"] and not a.get("disabled")
+		]
+
+	def test_our_customer_follows_a_gstin_change_inside_india(self):
+		fake = FakeTboindia()
+		self.assertEqual(self._resolve_as(fake, KERALA_GSTIN_DETAILS, False), ("CUST-1", True))
+		fake.calls = []
+		self.assertEqual(self._resolve_as(fake, KARNATAKA_DETAILS, False), ("CUST-1", False))
+		# a new primary Address only: Frappe makes the old one not primary (no update of an Address)
+		self.assertEqual(fake.written(), [("insert", "Address"), ("update", "Customer", "CUST-1")])
+		old, new = fake.records["Address"]
+		self.assertEqual(
+			(new["name"], new["state"], new["gstin"], new["gst_category"], new["is_primary_address"]),
+			("ADDR-2", "Karnataka", KARNATAKA_GSTIN, "Registered Regular", 1),
+		)
+		self.assertEqual((old["gstin"], old["is_primary_address"]), (KERALA_GSTIN, 0))
+		self.assertEqual(
+			self._state(fake)[0], ("Registered Regular", None, "India", KARNATAKA_GSTIN, "ADDR-2")
+		)
+		# done: the next payment writes nothing
+		fake.calls = []
+		self.assertEqual(self._resolve_as(fake, KARNATAKA_DETAILS, False), ("CUST-1", False))
+		self.assertEqual(fake.written(), [])
+
+	def test_our_customer_follows_a_gstin_added_and_removed(self):
+		unregistered = dict(KERALA_GSTIN_DETAILS, gstin=None)
+		fake = FakeTboindia()
+		self._resolve_as(fake, unregistered, False)
+		self.assertEqual(self._state(fake)[0], ("Unregistered", None, "India", None, None))
+		# added
+		fake.calls = []
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		self.assertEqual(fake.written(), [("insert", "Address"), ("update", "Customer", "CUST-1")])
+		self.assertEqual(self._state(fake)[0], ("Registered Regular", None, "India", KERALA_GSTIN, "ADDR-2"))
+		self.assertEqual(
+			(fake.records["Address"][-1]["gstin"], fake.records["Address"][-1]["gst_category"]),
+			(KERALA_GSTIN, "Registered Regular"),
+		)
+		self.assertEqual(self._primaries(fake), ["ADDR-2"])
+		# removed: the GSTIN is cleared
+		fake.calls = []
+		self._resolve_as(fake, unregistered, False)
+		self.assertEqual(fake.written(), [("insert", "Address"), ("update", "Customer", "CUST-1")])
+		self.assertEqual(self._state(fake)[0], ("Unregistered", None, "India", None, "ADDR-3"))
+		self.assertEqual(
+			(fake.records["Address"][-1].get("gstin"), fake.records["Address"][-1]["gst_category"]),
+			(None, "Unregistered"),
+		)
+		self.assertEqual(self._customer(fake)["gstin"], None)  # sent as None: tboindia clears it
+		self.assertEqual(self._primaries(fake), ["ADDR-3"])
+
+	def test_our_customer_is_told_its_new_primary_address_when_india_compliance_already_set_its_gstin(self):
+		"""India Compliance copies a new Address's GSTIN and GST category onto an Unregistered customer when the
+		Address is saved: the Customer then matches Core, but the Customer step still runs, so that
+		customer_primary_address names the new primary address."""
+		fake = FakeTboindia()
+		self._resolve_as(fake, dict(KERALA_GSTIN_DETAILS, gstin=None), False)
+		with_india_compliance(fake)
+		fake.calls = []
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		self.assertEqual(fake.written(), [("insert", "Address"), ("update", "Customer", "CUST-1")])
+		self.assertEqual(self._state(fake)[0], ("Registered Regular", None, "India", KERALA_GSTIN, "ADDR-2"))
+
+	def test_a_stale_primary_address_is_named_again_on_the_retry_after_india_compliance_copied_the_gstin(
+		self,
+	):
+		"""The GSTIN is removed (customer_primary_address ADDR-2), then added again: the run that inserts ADDR-3
+		fails at the Customer update, after India Compliance copied the GSTIN onto the Customer. The retry finds
+		the address and the Customer matching Core, but the Customer still names ADDR-2: it names ADDR-3 again,
+		else the next save of the Customer in tboindia would make ADDR-2 (no GSTIN) the primary one again."""
+		fake = with_india_compliance(FakeTboindia())
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		self._resolve_as(fake, dict(KERALA_GSTIN_DETAILS, gstin=None), False)
+		self.assertEqual(self._state(fake)[0][4], "ADDR-2")
+		fake.fail_on["Customer"] = "before"
+		with self.assertRaises(client_module.TboindiaError):
+			self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		# India Compliance's copy; the field still names ADDR-2
+		self.assertEqual(self._state(fake)[0], ("Registered Regular", None, "India", KERALA_GSTIN, "ADDR-2"))
+		self.assertEqual(self._primaries(fake), ["ADDR-3"])
+		del fake.fail_on["Customer"]
+		fake.calls = []
+		self.assertEqual(self._resolve_as(fake, KERALA_GSTIN_DETAILS, False), ("CUST-1", False))
+		self.assertEqual(fake.written(), [("update", "Customer", "CUST-1")])
+		self.assertEqual(fake.updated[-1][2]["customer_primary_address"], "ADDR-3")
+		fake.staff_save("CUST-1")
+		self.assertEqual(self._primaries(fake), ["ADDR-3"])
+		# done: the next payment writes nothing
+		fake.calls = []
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		self.assertEqual(fake.written(), [])
+
+	def test_a_dry_run_of_a_gstin_change_writes_nothing_and_returns_our_customer(self):
+		fake = FakeTboindia()
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		fake.calls, before = [], json.loads(json.dumps(fake.records))
+		self.assertEqual(self._resolve_as(fake, KARNATAKA_DETAILS, False, dry_run=True), ("CUST-1", False))
+		self.assertEqual(fake.written(), [])
+		self.assertEqual(fake.records, before)
+
+	def test_a_primary_address_tbo_made_is_never_named_by_the_customer_update(self):
+		"""TBO's staff gave our customer a new primary Address with the client's new GSTIN (theirs: the sync user
+		can't write it). The Customer still follows Core's GSTIN, but its customer_primary_address isn't set to
+		that address: ERPNext's ensure would save it as the sync user, refused on every retry. A field naming an
+		address is cleared (naming our older address, the ensure would make that one primary again), an empty
+		one left out."""
+		staff = {
+			"name": "A-STAFF",
+			"owner": "Administrator",
+			"country": "India",
+			"state": "Karnataka",
+			"gstin": KARNATAKA_GSTIN,
+			"gst_category": "Registered Regular",
+			"is_primary_address": 1,
+			"links": [{"link_doctype": "Customer", "link_name": "CUST-1"}],
+		}
+		for named in (None, "ADDR-1", "A-STAFF"):
+			with self.subTest(named=named):
+				fake = FakeTboindia()
+				self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+				fake.records["Address"][0]["is_primary_address"] = 0
+				fake.records["Address"].append(dict(staff))
+				self._customer(fake)["customer_primary_address"] = named
+				fake.calls = []
+				self.assertEqual(self._resolve_as(fake, KARNATAKA_DETAILS, False), ("CUST-1", False))
+				self.assertEqual(fake.written(), [("update", "Customer", "CUST-1")])
+				values = fake.updated[-1][2]
+				if named:
+					self.assertIsNone(values["customer_primary_address"])
+				else:
+					self.assertNotIn("customer_primary_address", values)
+				self.assertEqual(
+					self._state(fake)[0], ("Registered Regular", None, "India", KARNATAKA_GSTIN, None)
+				)
+				self.assertEqual(self._primaries(fake), ["A-STAFF"])
+
+	def test_a_stale_primary_address_alone_updates_only_that_field(self):
+		"""Nothing Core owns changed (same GSTIN, same side), but customer_primary_address names an older address
+		(TBO's staff made another one primary): the update carries that field alone, so what TBO set on the
+		Customer (an SEZ category, its own territory) is kept. The field names our primary address, or is
+		cleared when TBO made it."""
+		for owner, expected in ((SYNC_USER, "A-NEW"), ("Administrator", None)):
+			with self.subTest(owner=owner):
+				fake = FakeTboindia()
+				self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+				old = fake.records["Address"][0]
+				fake.records["Address"].append(dict(old, name="A-NEW", owner=owner))
+				old["is_primary_address"] = 0
+				self._customer(fake).update(
+					gst_category="SEZ", territory="South India", customer_primary_address=old["name"]
+				)
+				fake.calls = []
+				self.assertEqual(self._resolve_as(fake, KERALA_GSTIN_DETAILS, False), ("CUST-1", False))
+				self.assertEqual(fake.written(), [("update", "Customer", "CUST-1")])
+				self.assertEqual(fake.updated[-1][2], {"customer_primary_address": expected})
+				customer = self._customer(fake)
+				self.assertEqual(
+					(customer["gst_category"], customer["territory"], customer["gstin"]),
+					("SEZ", "South India", KERALA_GSTIN),
+				)
+				self.assertEqual(self._primaries(fake), ["A-NEW"])
+				fake.calls = []
+				self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+				self.assertEqual(fake.written(), [])
+
+	def test_our_customer_whose_addresses_are_all_disabled_gets_one_from_core(self):
+		fake = FakeTboindia()
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		fake.records["Address"][0]["disabled"] = 1
+		fake.calls = []
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		self.assertEqual(fake.written(), [("insert", "Address"), ("update", "Customer", "CUST-1")])
+		self.assertEqual(self._primaries(fake), ["ADDR-2"])
+		self.assertEqual(self._state(fake)[0], ("Registered Regular", None, "India", KERALA_GSTIN, "ADDR-2"))
+		fake.calls = []
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		self.assertEqual(fake.written(), [])
+
+	def test_a_gstin_another_customer_has_stops_our_customer_before_anything_is_written(self):
+		link = [{"link_doctype": "Customer", "link_name": "C9"}]
+		others = {
+			"on the Customer": ([{"name": "C9", "gstin": KARNATAKA_GSTIN}], []),
+			"on an Address": ([{"name": "C9"}], [{"name": "A9", "gstin": KARNATAKA_GSTIN, "links": link}]),
+		}
+		for where, (theirs, addresses) in others.items():
+			for dry_run in (False, True):
+				with self.subTest(where, dry_run=dry_run):
+					fake = FakeTboindia(customers=theirs, addresses=addresses)
+					ours, _ = self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+					fake.calls, before = [], json.loads(json.dumps(fake.records))
+					with self.assertRaises(client_module.TboindiaError) as cm:
+						self._resolve_as(fake, KARNATAKA_DETAILS, False, dry_run=dry_run)
+					self.assertEqual(
+						(cm.exception.kind, cm.exception.message),
+						(
+							"ambiguous_customer",
+							f"Core bills Acme with GSTIN {KARNATAKA_GSTIN}, which tboindia already has on C9;"
+							f" {ours} in tboindia, this account's customer, left as it is",
+						),
+					)
+					self.assertEqual(fake.written(), [])
+					self.assertEqual(fake.records, before)
+
+	def test_our_customer_with_another_gstin_and_incomplete_details_is_ambiguous_and_untouched(self):
+		fake = FakeTboindia()
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		fake.calls = []
+		incomplete = {"complete": False, "billingName": None, "address": None, "gstin": KARNATAKA_GSTIN}
+		with self.assertRaises(client_module.TboindiaError) as cm:
+			self._resolve_as(fake, incomplete, None)
+		self.assertEqual(
+			(cm.exception.kind, cm.exception.message),
+			("ambiguous_customer", "the matched customer has a different GSTIN"),
+		)
+		self.assertEqual(fake.written(), [])
+
+	def test_a_gstin_change_whose_customer_update_failed_is_finished_on_the_next_run(self):
+		fake = FakeTboindia()
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		fake.fail_on["Customer"] = "before"
+		with self.assertRaises(client_module.TboindiaError):
+			self._resolve_as(fake, KARNATAKA_DETAILS, False)
+		self.assertEqual(self._primaries(fake), ["ADDR-2"])  # the Address was inserted
+		self.assertEqual(self._customer(fake)["gstin"], KERALA_GSTIN)
+		del fake.fail_on["Customer"]
+		fake.calls = []
+		# its new GSTIN is now on our own Address: not another customer's
+		self.assertEqual(self._resolve_as(fake, KARNATAKA_DETAILS, False), ("CUST-1", False))
+		self.assertEqual(fake.written(), [("update", "Customer", "CUST-1")])  # no second Address
+		self.assertEqual(len(fake.records["Address"]), 2)
+		self.assertEqual(
+			self._state(fake)[0], ("Registered Regular", None, "India", KARNATAKA_GSTIN, "ADDR-2")
+		)
+
+	def test_same_gstin_on_the_same_side_writes_nothing(self):
+		fake = FakeTboindia()
+		self._resolve_as(fake, KERALA_GSTIN_DETAILS, False)
+		fake.calls = []
+		self.assertEqual(self._resolve_as(fake, KERALA_GSTIN_DETAILS, False), ("CUST-1", False))
+		# a GSTIN typed in another case or with spaces is the same GSTIN
+		lower = dict(KERALA_GSTIN_DETAILS, gstin=f" {KERALA_GSTIN.lower()} ")
+		self.assertEqual(self._resolve_as(fake, lower, False), ("CUST-1", False))
+		self.assertEqual(fake.written(), [])
+		# a change of state within India without a GSTIN change is left as before (the order follows
+		# tboindia's address)
+		fake = FakeTboindia()
+		unregistered = dict(KERALA_GSTIN_DETAILS, gstin=None)
+		self._resolve_as(fake, unregistered, False)
+		fake.calls = []
+		moved = dict(unregistered, address=KARNATAKA_ADDRESS)
+		self.assertEqual(self._resolve_as(fake, moved, False), ("CUST-1", False))
+		self.assertEqual(fake.written(), [])
 
 
 # ---------------------------------------------------------------- orders and sync (Task 4)
@@ -1843,11 +2184,12 @@ class TestTboindiaOrders(IntegrationTestCase):
 		link = [{"link_doctype": "Customer", "link_name": "C1"}]
 		ours = {
 			"name": "C1",
+			"owner": SYNC_USER,
 			"customer_details": customers._marker(account),
 			"gst_category": "Unregistered",
 			"territory": "India",
 		}
-		kerala = dict(BILLING_ADDRESS_DOC, name="A1", links=link)
+		kerala = dict(BILLING_ADDRESS_DOC, name="A1", links=link, owner=SYNC_USER)
 		self.details = dict(DUBAI_DETAILS)
 		row = self._export_row()
 		fake = FakeExportOrders(customers=[ours], addresses=[kerala], contacts=[CONTACT_C1])
@@ -1858,13 +2200,60 @@ class TestTboindiaOrders(IntegrationTestCase):
 			(new["country"], new["gst_category"], new["is_primary_address"]),
 			("United Arab Emirates", "Overseas", 1),
 		)
-		self.assertEqual(fake.records["Address"][0]["is_primary_address"], 0)
+		self.assertEqual(fake.records["Address"][0]["is_primary_address"], 0)  # by tboindia, not by Core
+		self.assertNotIn("Address", [c[1] for c in fake.written() if c[0] == "update"])
 		self.assertEqual(fake.order()["customer_address"], new["name"])
 		self.assertEqual(fake.order()["place_of_supply"], "96-Other Countries")
 		customer = fake.records["Customer"][0]
 		self.assertEqual(
-			(customer["gst_category"], customer["tax_id"], customer["territory"]),
-			("Overseas", "100123456700003", "Rest Of The World"),
+			(
+				customer["gst_category"],
+				customer["tax_id"],
+				customer["territory"],
+				customer["customer_primary_address"],
+			),
+			("Overseas", "100123456700003", "Rest Of The World", new["name"]),
+		)
+
+	def test_a_gstin_change_inside_india_sends_the_order_for_the_new_address_out_of_state(self):
+		"""Our customer was made for the client in Kerala (32...); the client is now billed in Karnataka with a
+		29... GSTIN: the customer gets a new primary Address, and the order is for it, with the Out-state
+		template (IGST), not the Kerala address's In-state one."""
+		account = frappe.get_doc("GX Account", self.account)
+		link = [{"link_doctype": "Customer", "link_name": "C1"}]
+		ours = {
+			"name": "C1",
+			"owner": SYNC_USER,
+			"customer_details": customers._marker(account),
+			"gstin": KERALA_GSTIN,
+			"gst_category": "Registered Regular",
+			"territory": "India",
+		}
+		kerala = dict(
+			BILLING_ADDRESS_DOC,
+			name="A1",
+			links=link,
+			owner=SYNC_USER,
+			gstin=KERALA_GSTIN,
+			gst_category="Registered Regular",
+		)
+		self.details = dict(KARNATAKA_DETAILS)
+		fake = FakeOrders(customers=[ours], addresses=[kerala], contacts=[CONTACT_C1])
+		self.process(fake)
+		self.assertEqual(self.get_row().status, "done", self.get_row().last_error)
+		old, new = fake.records["Address"]
+		self.assertEqual(
+			(new["state"], new["gstin"], new["is_primary_address"], old["is_primary_address"]),
+			("Karnataka", KARNATAKA_GSTIN, 1, 0),
+		)
+		order = fake.order()
+		self.assertEqual(
+			(order["customer"], order["customer_address"], order["taxes_and_charges"]),
+			("C1", new["name"], OUT_STATE),
+		)
+		customer = fake.records["Customer"][0]
+		self.assertEqual(
+			(customer["gstin"], customer["customer_primary_address"]), (KARNATAKA_GSTIN, new["name"])
 		)
 
 	def test_a_matched_customer_in_india_fails_an_export_payment_until_a_person_fixes_it(self):
@@ -1894,11 +2283,14 @@ class TestTboindiaOrders(IntegrationTestCase):
 		link = [{"link_doctype": "Customer", "link_name": "C1"}]
 		ours = {
 			"name": "C1",
+			"owner": SYNC_USER,
 			"customer_details": customers._marker(account),
 			"gst_category": "Overseas" if abroad else "Unregistered",
 			"territory": "Rest Of The World" if abroad else "India",
 		}
-		doc = dict(DUBAI_ADDRESS_DOC if abroad else BILLING_ADDRESS_DOC, name="A1", links=link)
+		doc = dict(
+			DUBAI_ADDRESS_DOC if abroad else BILLING_ADDRESS_DOC, name="A1", links=link, owner=SYNC_USER
+		)
 		return FakeOrders(
 			customers=[ours], addresses=[doc] if address else [], contacts=[CONTACT_C1] if contact else []
 		)

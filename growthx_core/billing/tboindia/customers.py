@@ -14,8 +14,14 @@ ours is never written to: the sale stops with `customer_country_mismatch`, befor
 to fix in tboindia. So does a sale for our own customer while Core's billing details are incomplete (the order
 follows its address in tboindia). A sale for a new customer or our own one whose Core billing details crossed the
 border since the payment (the sale's side is decided when the payment is queued) stops the same way, before anything
-is written; then nothing in tboindia is wrong, and the person deals with the payment. A change within India (state,
-GSTIN) is left as before: the order follows tboindia's address."""
+is written; then nothing in tboindia is wrong, and the person deals with the payment.
+
+Our own customer follows a GSTIN change inside India the same way (a GSTIN changed, added or removed in Core's
+complete billing details): a new primary Address with Core's GSTIN, and the Customer's GSTIN and GST category.
+Before anything is written, a GSTIN that another tboindia customer already has stops the sale with
+`ambiguous_customer`. With incomplete details there is no address to move to: a different GSTIN stops it the same
+way. A change of state within India without a GSTIN change is left as before: the order follows tboindia's
+address."""
 
 from growthx_core.billing import billing_details
 from growthx_core.billing.tboindia.client import TboindiaError
@@ -64,9 +70,8 @@ def _customers_by_name(client, customer_name):
 
 
 def _customer_info(client, name):
-	rows = client.find(
-		"Customer", [["name", "=", name]], ["name", "gstin", "customer_details", "gst_category"], limit=1
-	)
+	fields = ["name", "owner", "gstin", "customer_details", "gst_category", "customer_primary_address"]
+	rows = client.find("Customer", [["name", "=", name]], fields, limit=1)
 	return rows[0] if rows else {}
 
 
@@ -94,20 +99,37 @@ def _by_gstin(client, gstin):
 	return _one(_customers_by_gstin(client, gstin) | _customers_by_address_gstin(client, gstin), "GSTIN")
 
 
+def _gstin(value):
+	"""A GSTIN as compared: trimmed and upper case, None when empty."""
+	return (value or "").strip().upper() or None
+
+
 def _check_gstin(theirs, gstin):
-	theirs = (theirs or "").strip().upper()
+	theirs = _gstin(theirs)
 	if gstin and theirs and theirs != gstin:
 		raise TboindiaError("ambiguous_customer", "the matched customer has a different GSTIN")
 
 
-def _ours(client, marker, gstin):
+def _ours(client, marker):
+	"""Our customer, found by its marker: {name, gstin}, or None."""
 	rows = client.find("Customer", [["customer_details", "=", marker]], ["name", "gstin"], limit=LIMIT)
 	if len(rows) > 1:
 		raise TboindiaError("ambiguous_customer", "several customers carry this account's marker")
-	if not rows:
-		return None
-	_check_gstin(rows[0].get("gstin"), gstin)
-	return rows[0]["name"]
+	return rows[0] if rows else None
+
+
+def _check_gstin_free(client, name, label, theirs, gstin):
+	"""Our customer `name` follows Core's GSTIN when it has another: no other tboindia customer may have that
+	GSTIN already (on the Customer or one of its Addresses). Read only, so also in a dry run."""
+	if not gstin or _gstin(theirs) == gstin:
+		return
+	others = (_customers_by_gstin(client, gstin) | _customers_by_address_gstin(client, gstin)) - {name}
+	if others:
+		raise TboindiaError(
+			"ambiguous_customer",
+			f"Core bills {label} with GSTIN {gstin}, which tboindia already has on {', '.join(sorted(others))};"
+			f" {name} in tboindia, this account's customer, left as it is",
+		)
 
 
 def _by_email(client, email, gstin):
@@ -139,7 +161,7 @@ def _primary_address(client, customer):
 	rows = client.find(
 		"Address",
 		[["Dynamic Link", "link_doctype", "=", "Customer"], ["Dynamic Link", "link_name", "=", customer]],
-		["name", "country", "gst_category", "is_primary_address", "disabled"],
+		["name", "owner", "country", "gst_category", "gstin", "is_primary_address", "disabled"],
 		limit=LIMIT,
 	)
 	rows = [r for r in rows if not r.get("disabled")]
@@ -153,28 +175,43 @@ def _abroad(address) -> bool:
 
 
 def _align(client, name, details, gstin, dry_run):
-	"""Our customer, when Core bills the client on the other side of India's border than its tboindia primary
-	address (or GST category) says: a new primary Address from Core's details, then the Customer's GST category,
-	tax ID (none in India), GSTIN and territory. Each step is checked again on a retry after a partial failure."""
+	"""Our customer follows Core's complete billing details where an order would go wrong: when its tboindia
+	primary address is on the other side of India's border, or has another GSTIN (or every address it has is
+	disabled), a new primary Address from Core's details (Frappe makes the old one, kept, no longer primary).
+	Then, when the Customer's GST category (Overseas or not) or GSTIN differs, or its primary address was just
+	replaced: its GST category, GSTIN (None clears it), tax ID (none in India), territory and
+	customer_primary_address; when only that field names another address than the primary one, the field
+	alone (what TBO set on the Customer, such as an SEZ category or a territory, is kept). ERPNext's Customer
+	save marks the address that field names primary again (as the sync user, who can write only the addresses
+	it made), so it names the primary address when the Customer's owner made that address too; else it is
+	cleared (a 403 on every retry, or the primary flipped back to an older address), or left out when empty.
+	Each step is checked again on a retry after a partial failure."""
 	if dry_run or not details.get("complete"):
 		return
 	overseas = _overseas(details)
 	category = _category(details, gstin)
 	address = _primary_address(client, name)
-	if address and _abroad(address) != overseas:
-		client.update("Address", address["name"], {"is_primary_address": 0})
-		client.insert(_address_doc(name, details, category, gstin))
-	if (_customer_info(client, name).get("gst_category") == OVERSEAS) != overseas:
-		client.update(
-			"Customer",
-			name,
-			{
+	moved = not address or _abroad(address) != overseas or _gstin(address.get("gstin")) != gstin
+	if moved:
+		address = client.insert(_address_doc(name, details, category, gstin))
+	info = _customer_info(client, name)
+	named = info.get("customer_primary_address") or None
+	stale = bool(named) and named != address["name"]
+	differs = (info.get("gst_category") == OVERSEAS) != overseas or _gstin(info.get("gstin")) != gstin
+	if moved or stale or differs:
+		values = {}
+		if moved or differs:
+			values = {
 				"gst_category": category,
 				"gstin": gstin,
 				"tax_id": details.get("taxId") if overseas else None,
 				"territory": TERRITORY_ABROAD if overseas else TERRITORY_INDIA,
-			},
-		)
+			}
+		if address.get("owner") == info.get("owner"):
+			values["customer_primary_address"] = address["name"]
+		elif named:
+			values["customer_primary_address"] = None
+		client.update("Customer", name, values)
 
 
 def _check_country(name, label, abroad, export):
@@ -288,15 +325,18 @@ def resolve_customer(client, account, dry_run, export=None):
 	before anything is written (`customer_country_mismatch` otherwise). None: not checked."""
 	details = billing_details.get(account)
 	label = details.get("billingName") or account.account_name
-	gstin = (details.get("gstin") or "").strip().upper() or None
+	gstin = _gstin(details.get("gstin"))
 	email = (account.contact_email or "").strip().lower() or None
 	marker = _marker(account)
 
-	name = _ours(client, marker, gstin)
-	if name:  # checked first, written after
+	ours = _ours(client, marker)
+	if ours:  # checked first, written after
+		name = ours["name"]
 		if details.get("complete"):  # _align moves it to Core's billing details: they must match the sale
+			_check_gstin_free(client, name, label, ours.get("gstin"), gstin)
 			_check_details(label, details, export, name)
 		else:  # its address in tboindia, which neither _complete nor _align changes without complete details
+			_check_gstin(ours.get("gstin"), gstin)
 			_check_country(name, label, _theirs_abroad(client, name), export)
 		_complete(client, name, label, email, details, gstin, dry_run)
 		_align(client, name, details, gstin, dry_run)
