@@ -117,6 +117,14 @@ class TestBrands(IntegrationTestCase):
 		self.assertEqual(brands.user_brand(user), "growthx")
 		self.assertEqual(brands.account_brands([account]), {account: "growthx"})
 
+	def test_switch_off_user_brand_looks_nothing_up(self):
+		user, account = self._customer("switch-off-lookups")
+		self._tenant(account, DIRECT)
+		self._switch(0)
+		with patch.object(frappe, "get_roles") as get_roles:
+			self.assertEqual(brands.user_brand(user), "growthx")
+		get_roles.assert_not_called()
+
 	def test_account_brands_matches_account_brand(self):
 		_, direct_only = self._customer("batch-direct")
 		self._tenant(direct_only, DIRECT)

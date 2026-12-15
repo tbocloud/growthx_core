@@ -11,7 +11,7 @@ everything behaves exactly as before.
 import frappe
 from frappe.utils import cint
 
-from growthx_core.api.v1._core import get_role, validation_error
+from growthx_core.api.v1._core import ROLE_MAP, validation_error
 
 BRANDS = ("growthx", "tbo")
 GROWTHX_PRINT_FORMAT = "GrowthX Tax Invoice"
@@ -93,9 +93,18 @@ def account_brands(accounts) -> dict[str, str]:
 	return {name: _brand_of(rows) for name, rows in tenants.items()}
 
 
+# Holding any of these makes a user `growthx`, even one who also owns a tbo account: the portal never
+# signs in staff, partners or content editors.
+_NOT_PORTAL_ROLES = frozenset(name for role, name in ROLE_MAP.items() if role != "customer")
+
+
 def user_brand(user: str) -> str:
-	"""The brand of the customer's GX Account. Staff, partners and content editors are `growthx`."""
-	if get_role(user) != "customer":
+	"""The brand of the customer's GX Account. Staff, partners and content editors are `growthx`, even
+	if they are customers too. Everyone is `growthx` while the switch is off (nothing else is looked up)."""
+	if not tbo_enabled():
+		return "growthx"
+	roles = set(frappe.get_roles(user))
+	if ROLE_MAP["customer"] not in roles or roles & _NOT_PORTAL_ROLES:
 		return "growthx"
 	return account_brand(frappe.db.get_value("GX Account", {"user": user}, "name"))
 

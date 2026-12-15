@@ -109,6 +109,7 @@ class TestBrandSignin(IntegrationTestCase):
 		frappe.set_user("Administrator")
 		self.conf = patch.dict(frappe.conf, CONF)
 		self.conf.start()
+		self.addCleanup(self.conf.stop)  # also when the rest of setUp fails (tearDown wouldn't run)
 		for slug, availability in ((DIRECT, "hidden"), (APP, "available")):
 			if not frappe.db.exists("GX Product", slug):
 				frappe.get_doc(
@@ -126,7 +127,6 @@ class TestBrandSignin(IntegrationTestCase):
 		frappe.set_user("Guest")
 
 	def tearDown(self):
-		self.conf.stop()
 		frappe.set_user("Administrator")
 		frappe.local.gx_token = None
 		frappe.db.rollback()
@@ -200,6 +200,19 @@ class TestBrandSignin(IntegrationTestCase):
 			self.assertEqual(self._tokens(user), before, user)
 			# Their password is right: without a brand they sign in as today.
 			self.assertEqual(self._login(user)[0], 200, user)
+
+	def test_tbo_customer_who_is_also_a_content_editor_is_refused(self):
+		frappe.set_user("Administrator")
+		frappe.get_doc("User", TBO_CUSTOMER).add_roles("GrowthX Content Editor")
+		self.assertEqual(brands.user_brand(TBO_CUSTOMER), "growthx")
+		wrong_password = self._login(TBO_CUSTOMER, password="Wrong-Password-000", brand="tbo")
+		self.assertEqual(wrong_password[0], 401)
+		self.assertEqual(self._login(TBO_CUSTOMER, brand="tbo"), wrong_password)
+		with _google():
+			status, body = _call(auth.google, {"code": "4/abc", "brand": "tbo"})
+		self.assertEqual((status, body["error"]["code"]), (404, "no_account"))
+		self.assertEqual(self._tokens(TBO_CUSTOMER), 0)
+		self.assertEqual(accounts.social_providers(TBO_CUSTOMER), [])
 
 	def test_login_tbo_email_case_whitespace(self):
 		status, body = self._login(" Customer@Example.com ", brand="tbo")
