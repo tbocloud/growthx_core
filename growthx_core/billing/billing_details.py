@@ -26,6 +26,7 @@ import re
 
 import frappe
 
+from growthx_core import brands
 from growthx_core.api.v1._core import ApiError, validation_error
 
 COUNTRY = "India"
@@ -163,7 +164,7 @@ def get(account) -> dict:
 
 def save(account, data: dict) -> dict:
 	"""Validate and store the details; returns get(). The caller ensures the Customer exists."""
-	values = _validate(data)
+	values = _validate(data, seller=_seller_name(account.name))
 	billing_name = values.pop("billing_name") or account.account_name
 	country = values.pop("country")
 	tax_id = values.pop("tax_id")
@@ -263,8 +264,9 @@ def _address_template(country: str):
 		frappe.flags.mute_messages = muted
 
 
-def _validate(data: dict) -> dict:
-	"""Every field's problem at once, as 422 validation_failed with `fields`."""
+def _validate(data: dict, seller: str = "GrowthX") -> dict:
+	"""Every field's problem at once, as 422 validation_failed with `fields`. `seller` names us in the
+	message for our own GSTIN (_seller_name)."""
 	errors = {}
 
 	def text(key, label, required):
@@ -323,7 +325,7 @@ def _validate(data: dict) -> dict:
 			errors["gstin"] = problem
 		elif gstin == _seller_gstin():
 			# India Compliance won't invoice a company's own GSTIN
-			errors["gstin"] = "This is GrowthX's own GSTIN. Enter your company's GSTIN, or leave it empty."
+			errors["gstin"] = f"This is {seller}'s own GSTIN. Enter your company's GSTIN, or leave it empty."
 		elif state and gstin[:2] != gst_states[state]:
 			registered_in = next((s for s, code in gst_states.items() if code == gstin[:2]), None)
 			errors["gstin"] = (
@@ -393,6 +395,13 @@ def _pincode_in_state(pincode: str, state: str) -> bool:
 		ranges = (ranges,)
 	first = int(pincode[:3])
 	return any(low <= first <= high for low, high in ranges)
+
+
+def _seller_name(account: str) -> str:
+	"""Who we are to the account: GrowthX (the text as before), or its brand's name for a Team Back Office
+	account."""
+	brand = brands.account_brand(account)
+	return "GrowthX" if brand == "growthx" else brands.settings(brand).display_name
 
 
 def _seller_gstin() -> str:

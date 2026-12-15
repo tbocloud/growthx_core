@@ -6,7 +6,7 @@ import uuid
 import frappe
 from frappe.tests import IntegrationTestCase
 
-from growthx_core import accounts
+from growthx_core import accounts, brands
 from growthx_core.api.v1 import customer
 from growthx_core.billing import billing_details
 from growthx_core.tests.test_checkout_payu import IC, _call, ensure_erpnext_company, lut_year, set_lut
@@ -14,6 +14,7 @@ from growthx_core.tests.test_checkout_payu import IC, _call, ensure_erpnext_comp
 KERALA_GSTIN = "32AABCK1234M1ZT"
 SELLER_GSTIN = "32AAVFT5109L1ZQ"
 KARNATAKA_GSTIN = "29AABCG1234M1ZK"
+DIRECT = "erpnext-direct-test"  # a Direct product: an account whose only site is one is Team Back Office's
 
 
 def _details(**over):
@@ -222,6 +223,33 @@ class TestBillingDetails(IntegrationTestCase):
 			state="Karnataka", city="Bengaluru", pincode="560001", gstin=KARNATAKA_GSTIN
 		)
 		self.assertEqual((status, body["gstCategory"]), (200, "registered"), body)
+
+	def test_the_own_gstin_message_names_the_accounts_brand(self):
+		"""Our own GSTIN is refused with the account's brand: Team Back Office for a TBO account, GrowthX (the
+		text as before) for everyone else, the switch off included."""
+		growthx = "This is GrowthX's own GSTIN. Enter your company's GSTIN, or leave it empty."
+		tbo = "This is Team Back Office's own GSTIN. Enter your company's GSTIN, or leave it empty."
+		if not frappe.db.exists("GX Product", DIRECT):
+			frappe.get_doc(
+				{"doctype": "GX Product", "slug": DIRECT, "product_name": DIRECT, "availability": "hidden"}
+			).insert()
+		frappe.get_doc(
+			{
+				"doctype": "GX Tenant",
+				"account": self.account,
+				"product": DIRECT,
+				"origin": "imported",
+				"subdomain": "billing-" + frappe.generate_hash(length=10),
+				"status": "ready",
+			}
+		).insert(ignore_permissions=True)
+		brands.ensure_brands()
+
+		for enabled, brand, message in ((0, "growthx", growthx), (1, "tbo", tbo)):
+			frappe.db.set_value("GX Brand", "tbo", "enabled", enabled)
+			self.assertEqual(brands.account_brand(self.account), brand)
+			status, body = self._save(gstin=SELLER_GSTIN)
+			self.assertEqual((status, body["error"]["fields"]), (422, {"gstin": message}), brand)
 
 	def test_customers_only(self):
 		admin = f"gx-billing-admin-{uuid.uuid4().hex[:8]}@example.com"
