@@ -15,6 +15,7 @@ from frappe.utils import now_datetime
 
 from growthx_core import page_text as pt
 from growthx_core.api.v1 import _core, content, referral
+from growthx_core.tests.test_page_text_store import EXACT
 
 WEB_KEY = "w" * 40
 PRODUCT_KEY = "p" * 40
@@ -24,6 +25,8 @@ VERSION_RE = r"^[0-9a-f]{16}$"
 D = {"about.title": "Draft about", "about.points": ["One", "Two"]}
 P = {"about.title": "Published about"}
 D2 = {"pricing.title": "Draft pricing"}
+# `&`, double quotes, an apostrophe, ₹, an emoji and Malayalam (EXACT), plus a pair of single quotes.
+EXACT_VALUES = {**EXACT, "q": "'single' & \"double\""}
 
 
 def _keys():
@@ -105,6 +108,20 @@ class TestPageTextPublic(IntegrationTestCase):
 		self.assertEqual(body["site"], "stayvex")
 		self.assertEqual(body["pages"], {"/about": P})
 		self.assertRegex(body["version"], VERSION_RE)
+
+	def test_exact_text_comes_back_unchanged(self):
+		"""Through the sites' response path, as published and as drafted (Review Focus 1)."""
+		frappe.set_user("Administrator")
+		now = now_datetime()
+		_record("/exact", draft=EXACT_VALUES, published=EXACT_VALUES, draft_updated_at=now, published_at=now)
+		frappe.set_user("Guest")
+		status, body = _call_as_server(content.page_texts, site="stayvex")
+		self.assertEqual(status, 200, body)
+		self.assertEqual(body["pages"]["/exact"], EXACT_VALUES)
+		with _keys():
+			status, body = _call_as_server(content.page_texts_draft, key=PRODUCT_KEY, site="stayvex")
+		self.assertEqual(status, 200, body)
+		self.assertEqual(body["pages"]["/exact"], EXACT_VALUES)
 
 	def test_version_changes_on_publish(self):
 		before = _call_as_server(content.page_texts, site="stayvex")[1]["version"]

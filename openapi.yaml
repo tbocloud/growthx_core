@@ -111,8 +111,11 @@ tags:
       after a page SEO save or delete (`[path]`), a site settings change (`["/"]`), a page-text publish (its path,
       `["/"]` for `_shared`), and a save or delete of a post that was or is live (`["/blog", "/blog/<slug>"]`, plus
       the old page when a live post's slug or site changes). A scheduled post going live sends `["/blog"]` within a
-      minute. One try, 5-second timeout; a failure is logged and never fails the save. A site with no secret gets
-      no call. Either way the 5-minute cache still picks the change up.
+      minute. Only changes made through the /content portal API (the `admin.*` calls above) send it, plus
+      scheduled posts going live; edits in Core desk (GX Content Page, GX Content Site, GX Website Post) send no
+      call of their own and wait for the site's normal cache. One try, 5-second timeout; a failure is logged and
+      never fails the save. A site with no secret gets no call. Either way the 5-minute cache still picks the
+      change up.
 
       **Preview link (Core → editor → site, built in Core).** `admin.page_text_preview_link` returns
       `<baseUrl>/api/preview?path=…&exp=…&sig=…`, where `exp` is Unix seconds 10 minutes ahead and `sig` is the
@@ -120,8 +123,9 @@ tags:
       (`/`, or segments that each start with a letter or digit). The site's `/api/preview` first requires `exp`
       to match `^\d{1,12}$`, `sig` `^[0-9a-f]{64}$` and `path` `^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`, then
       compares `sig` in constant time, refuses `exp < now` or `exp > now + 660`, turns on draft mode and
-      redirects to the raw relative `path` as given (guide §5.17). A refresh message always starts with a
-      digit, so neither signature can stand in for the other.
+      redirects to `path`, as given, on the site's own configured origin, never a host taken from the request
+      (guide §5.17). A refresh message always starts with a digit, so neither signature can stand in for the
+      other.
 
 paths:
   # ---------------------------------------------------------------- health
@@ -5038,8 +5042,9 @@ paths:
         `preview:<exp>:<path>` with the site's refresh secret (Core site_config
         `growthx_revalidate_secrets.<site>`, `GROWTHX_REVALIDATE_SECRET` on the site). The site requires `exp`
         to match `^\d{1,12}$`, `sig` `^[0-9a-f]{64}$` and `path` `^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`,
-        compares `sig` in constant time, refuses `exp < now` or `exp > now + 660`, and redirects to the raw
-        relative `path` as given, never to a pathname rebuilt by resolving the URL (guide §5.17).
+        compares `sig` in constant time, refuses `exp < now` or `exp > now + 660`, and redirects to `path`, as
+        given, on the site's own configured origin (for example `new URL(path, <configured origin>)`), never a
+        host taken from the request (guide §5.17).
 
         `path` must be a page: `_shared` (text on every page) is `422 fields.path`; preview a page that shows
         it instead. Preview also needs a plain page path: `/`, or segments that each start with a letter or
@@ -5626,6 +5631,7 @@ components:
       name: site
       in: query
       required: true
+      description: A product site. `growthx` or anything else is `422 fields.site`.
       schema: { $ref: "#/components/schemas/PageTextSiteValue" }
     PageTextPath:
       name: path
@@ -7019,7 +7025,7 @@ components:
     PageTextSiteValue:
       type: string
       enum: [printagx, willpex, billax, phoebix, stayvex]
-      description: The product sites. tbogrowthx.com (`growthx`) has no page text (`422 fields.site`).
+      description: The product sites. tbogrowthx.com (`growthx`) has no page text; each call says how it refuses it.
 
     PageTextPath:
       type: string
@@ -7066,7 +7072,9 @@ components:
       type: object
       required: [site, path]
       properties:
-        site: { $ref: "#/components/schemas/PageTextSiteValue" }
+        site:
+          allOf: [{ $ref: "#/components/schemas/PageTextSiteValue" }]
+          description: A product site. `growthx` or anything else is `422 fields.site`.
         path: { $ref: "#/components/schemas/PageTextPath" }
         expectedDraftUpdatedAt:
           type: string
