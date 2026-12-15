@@ -1,0 +1,153 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "field:brand",
+ "creation": "2026-12-15 12:00:00.000000",
+ "description": "One record per brand (growthx, tbo). Core creates both on migrate and never overwrites them. An account's brand comes from its sites (growthx_core/brands.py).",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "fields": [
+  {
+   "fieldname": "brand",
+   "fieldtype": "Select",
+   "label": "Brand",
+   "options": "growthx\ntbo",
+   "reqd": 1,
+   "set_only_once": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "label": "Enabled",
+   "default": "0",
+   "in_list_view": 1,
+   "description": "tbo: the Team Back Office switch. Off: every account is treated as growthx, exactly as before."
+  },
+  {
+   "fieldname": "display_name",
+   "fieldtype": "Data",
+   "label": "Display Name",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "section_contact",
+   "fieldtype": "Section Break",
+   "label": "Website and email"
+  },
+  {
+   "fieldname": "web_url",
+   "fieldtype": "Data",
+   "label": "Website URL",
+   "description": "Customer links, without a trailing slash. growthx: empty uses site_config growthx_web_url."
+  },
+  {
+   "fieldname": "sender_email",
+   "fieldtype": "Data",
+   "label": "Sender Email",
+   "description": "From address of this brand's emails, sent as \"Display Name <address>\". growthx: empty (the default Email Account)."
+  },
+  {
+   "fieldname": "support_email",
+   "fieldtype": "Data",
+   "label": "Support Email",
+   "description": "growthx: empty uses site_config growthx_support_email, else support@tbogrowthx.com."
+  },
+  {
+   "fieldname": "section_look",
+   "fieldtype": "Section Break",
+   "label": "Look"
+  },
+  {
+   "fieldname": "logo_url",
+   "fieldtype": "Data",
+   "label": "Logo URL",
+   "description": "Public logo address for emails and PDFs."
+  },
+  {
+   "fieldname": "primary_color",
+   "fieldtype": "Data",
+   "label": "Primary Color"
+  },
+  {
+   "fieldname": "section_invoices",
+   "fieldtype": "Section Break",
+   "label": "Invoices"
+  },
+  {
+   "fieldname": "invoice_series",
+   "fieldtype": "Data",
+   "label": "Invoice Series",
+   "description": "Sales Invoice naming series. Empty: the Sales Invoice default."
+  },
+  {
+   "fieldname": "print_format",
+   "fieldtype": "Link",
+   "label": "Print Format",
+   "options": "Print Format",
+   "description": "growthx: empty uses GrowthX Tax Invoice."
+  },
+  {
+   "fieldname": "section_policies",
+   "fieldtype": "Section Break",
+   "label": "Policy links"
+  },
+  {
+   "fieldname": "privacy_url",
+   "fieldtype": "Data",
+   "label": "Privacy Policy URL"
+  },
+  {
+   "fieldname": "terms_url",
+   "fieldtype": "Data",
+   "label": "Terms URL"
+  },
+  {
+   "fieldname": "refund_url",
+   "fieldtype": "Data",
+   "label": "Refund Policy URL"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-15 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "GrowthX Core",
+ "name": "GX Brand",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Administrator",
+   "write": 1
+  }
+ ],
+ "sort_field": "brand",
+ "sort_order": "ASC",
+ "states": [],
+ "title_field": "display_name",
+ "track_changes": 1,
+ "field_order": [
+  "brand",
+  "enabled",
+  "display_name",
+  "section_contact",
+  "web_url",
+  "sender_email",
+  "support_email",
+  "section_look",
+  "logo_url",
+  "primary_color",
+  "section_invoices",
+  "invoice_series",
+  "print_format",
+  "section_policies",
+  "privacy_url",
+  "terms_url",
+  "refund_url"
+ ]
+}

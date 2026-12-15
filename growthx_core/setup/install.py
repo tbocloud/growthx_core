@@ -7,7 +7,7 @@ white-label leak, and the outside link makes spam filters treat GrowthX mail as 
 
 import frappe
 
-from growthx_core import website_content
+from growthx_core import brands, website_content
 from growthx_core.billing.doctype.gx_billing_settings import gx_billing_settings as billing_settings
 from growthx_core.partners import program
 from growthx_core.setup import defaults
@@ -41,6 +41,8 @@ def apply_settings():
 	website_content.ensure_sites()
 	# The published partner-program tiers, editable in GX Partner Program Settings.
 	program.ensure_defaults()
+	# The two GX Brand records (growthx, tbo), editable in the desk; tbo starts switched off.
+	brands.ensure_brands()
 
 
 def _enable_two_factor():

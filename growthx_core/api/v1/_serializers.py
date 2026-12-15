@@ -3,6 +3,7 @@
 import frappe
 from frappe.utils import cint
 
+from growthx_core import brands
 from growthx_core.api.v1._core import get_role, iso, money, price
 
 STEP_LABELS = {
@@ -47,6 +48,7 @@ def user(name: str) -> dict:
 		"name": u.full_name or u.email,
 		"email": u.email,
 		"role": role,
+		"brand": brands.user_brand(name),
 		"company": company,
 		"partnerStatus": partner_status,
 		"hasPassword": accounts.has_password(name),
@@ -136,9 +138,10 @@ def site_detail(tenant_doc, usage: dict | None = None) -> dict:
 	return {**site(tenant_doc, usage), "steps": _steps(tenant_doc)}
 
 
-def admin_tenant(t, customer_name: str | None = None) -> dict:
+def admin_tenant(t, customer_name: str | None = None, brand: str | None = None) -> dict:
 	"""`origin` tells the two kinds apart: `provisioned` is a site Core built for a GrowthX app,
-	`imported` an ERPNext site the customer already had (billed on the direct product)."""
+	`imported` an ERPNext site the customer already had (billed on the direct product). `brand`: the
+	account's brand when the caller already has it (brands.account_brands for a list)."""
 	plan_id, sub_status = (
 		frappe.db.get_value("GX Subscription", t.subscription, ["plan", "status"])
 		if t.subscription
@@ -148,6 +151,7 @@ def admin_tenant(t, customer_name: str | None = None) -> dict:
 		"id": t.name,
 		"customerId": t.account,
 		"customerName": customer_name or frappe.db.get_value("GX Account", t.account, "account_name"),
+		"brand": brand or brands.account_brand(t.account),
 		"productSlug": t.product,
 		"origin": t.origin or "provisioned",
 		"plan": plan_id,

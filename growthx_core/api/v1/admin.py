@@ -16,7 +16,7 @@ from frappe.utils import (
 	sha256_hash,
 )
 
-from growthx_core import accounts, tokens
+from growthx_core import accounts, brands, tokens
 from growthx_core.api.v1 import _ledger as ledger
 from growthx_core.api.v1 import _serializers as s
 from growthx_core.api.v1 import appointments as appts
@@ -135,14 +135,19 @@ def customers():
 	partner_names = dict(frappe.get_all("GX Partner Profile", fields=["name", "partner_name"], as_list=True))
 
 	export = _export_accounts(names)
-	items = [_admin_customer(r, subs.get(r.name), plan_names, partner_names, export) for r in rows]
+	account_brands = brands.account_brands(names)
+	items = [
+		_admin_customer(r, subs.get(r.name), plan_names, partner_names, export, account_brands.get(r.name))
+		for r in rows
+	]
 	return page_meta(page, page_size, total, items)
 
 
-def _admin_customer(r, sub, plan_names, partner_names, export=frozenset()) -> dict:
+def _admin_customer(r, sub, plan_names, partner_names, export=frozenset(), brand=None) -> dict:
 	return {
 		"id": r.name,
 		"company": r.account_name,
+		"brand": brand or brands.account_brand(r.name),
 		"contactEmail": r.contact_email,
 		"status": r.status,
 		"plan": plan_names.get(sub.plan) if sub else None,
@@ -465,7 +470,9 @@ def tenants():
 			as_list=True,
 		)
 	)
-	return page_meta(page, page_size, total, [s.admin_tenant(r, account_names.get(r.account)) for r in rows])
+	account_brands = brands.account_brands(r.account for r in rows)
+	items = [s.admin_tenant(r, account_names.get(r.account), account_brands.get(r.account)) for r in rows]
+	return page_meta(page, page_size, total, items)
 
 
 @endpoint(methods=("GET",), roles=("admin",))

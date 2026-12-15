@@ -5350,14 +5350,24 @@ components:
         doesn't accept the token. A user who is also an admin gets `admin`. In Core desk the same role keeps
         two-factor login.
 
+    Brand:
+      type: string
+      enum: [growthx, tbo]
+      description: |
+        `tbo`: Team Back Office, the portal for ERPNext Direct customers (portal.teambackoffice.com). An account is
+        `tbo` when every site it has that isn't archived is an ERPNext Direct site (with only archived sites: when
+        all of them are). Everyone else is `growthx`: staff, partners, content editors, and every account while
+        Core's Team Back Office switch (GX Brand `tbo` → Enabled) is off.
+
     User:
       type: object
-      required: [id, name, email, role]
+      required: [id, name, email, role, brand]
       properties:
         id: { type: string }
         name: { type: string, example: Amina Noor }
         email: { type: string, format: email }
         role: { $ref: "#/components/schemas/Role" }
+        brand: { $ref: "#/components/schemas/Brand" }
         company: { type: string, nullable: true, example: Noor Solar }
         partnerStatus:
           type: string
@@ -6337,10 +6347,11 @@ components:
 
     AdminCustomer:
       type: object
-      required: [id, company, contactEmail, status, createdAt]
+      required: [id, company, brand, contactEmail, status, createdAt]
       properties:
         id: { type: string }
         company: { type: string }
+        brand: { $ref: "#/components/schemas/Brand" }
         contactEmail: { type: string, format: email }
         status: { $ref: "#/components/schemas/CustomerStatus" }
         plan: { type: string, nullable: true }
@@ -6414,11 +6425,12 @@ components:
 
     AdminTenant:
       type: object
-      required: [id, customerId, customerName, productSlug, status, attempts, createdAt, updatedAt]
+      required: [id, customerId, customerName, brand, productSlug, status, attempts, createdAt, updatedAt]
       properties:
         id: { type: string }
         customerId: { type: string }
         customerName: { type: string }
+        brand: { $ref: "#/components/schemas/Brand" }
         productSlug: { type: string }
         origin:
           type: string

@@ -1,0 +1,137 @@
+"""Brands: `growthx` (the default) and `tbo` (Team Back Office, the portal for ERPNext Direct customers).
+
+Each brand has one GX Brand record (its names, links, sender and invoice settings); `settings()` reads it
+with each brand's fallbacks filled in. An account's brand is never stored: `account_brand()` works it out
+from the account's sites each time.
+
+The switch: while the `tbo` record's `enabled` is 0 (the default), every account is `growthx`, so
+everything behaves exactly as before.
+"""
+
+import frappe
+from frappe.utils import cint
+
+from growthx_core.api.v1._core import get_role, validation_error
+
+BRANDS = ("growthx", "tbo")
+GROWTHX_PRINT_FORMAT = "GrowthX Tax Invoice"
+
+# What ensure_brands() inserts for a brand that has no record yet.
+SEEDS = {
+	"growthx": {"enabled": 1, "display_name": "GrowthX", "print_format": GROWTHX_PRINT_FORMAT},
+	"tbo": {
+		"enabled": 0,
+		"display_name": "Team Back Office",
+		"web_url": "https://portal.teambackoffice.com",
+		"sender_email": "noreply@teambackoffice.com",
+		"support_email": "support@teambackoffice.com",
+		"logo_url": "https://portal.teambackoffice.com/brand/tbo-logo.png",
+		"primary_color": "#17667f",
+		"invoice_series": "TBO/.GXFY./.####",
+		"privacy_url": "https://teambackoffice.com/privacy-policy",
+		# Placeholders until the pages exist on teambackoffice.com.
+		"terms_url": "https://teambackoffice.com/terms",
+		"refund_url": "https://teambackoffice.com/refund-policy",
+	},
+}
+
+_TEXT_FIELDS = (
+	"display_name",
+	"web_url",
+	"sender_email",
+	"support_email",
+	"logo_url",
+	"primary_color",
+	"invoice_series",
+	"print_format",
+	"privacy_url",
+	"terms_url",
+	"refund_url",
+)
+
+
+def normalize(value: str | None) -> str:
+	"""A brand id from a request: None or "" is `growthx`; anything not in BRANDS is refused (422)."""
+	if value is None or value == "":
+		return "growthx"
+	if isinstance(value, str) and value in BRANDS:
+		return value
+	raise validation_error({"brand": "Unknown brand."})
+
+
+def tbo_enabled() -> bool:
+	"""The switch (GX Brand `tbo` → Enabled)."""
+	return bool(cint(frappe.db.get_value("GX Brand", "tbo", "enabled")))
+
+
+def _brand_of(tenants) -> str:
+	"""The account brand rule, for one account's GX Tenants (each with `product` and `status`). Live sites
+	are those not archived. With live sites, `tbo` when every live site is Direct; with none, `tbo` when
+	the account has sites and every one of them is Direct. Otherwise `growthx`."""
+	from growthx_core import direct  # direct → accounts → runner → _serializers, which imports this module
+
+	live = [t for t in tenants if t.status != "archived"]
+	counted = live or tenants
+	return "tbo" if counted and all(direct.is_direct_product(t.product) for t in counted) else "growthx"
+
+
+def account_brand(account: str | None) -> str:
+	"""The brand of a GX Account. `growthx` for no account, and always while the switch is off."""
+	if not account or not tbo_enabled():
+		return "growthx"
+	return _brand_of(frappe.get_all("GX Tenant", {"account": account}, ["product", "status"]))
+
+
+def account_brands(accounts) -> dict[str, str]:
+	"""account_brand() for many accounts at once (one query, for the admin lists)."""
+	names = list(dict.fromkeys(a for a in accounts if a))
+	if not names or not tbo_enabled():
+		return dict.fromkeys(names, "growthx")
+	tenants = {name: [] for name in names}
+	for t in frappe.get_all("GX Tenant", {"account": ("in", names)}, ["account", "product", "status"]):
+		tenants[t.account].append(t)
+	return {name: _brand_of(rows) for name, rows in tenants.items()}
+
+
+def user_brand(user: str) -> str:
+	"""The brand of the customer's GX Account. Staff, partners and content editors are `growthx`."""
+	if get_role(user) != "customer":
+		return "growthx"
+	return account_brand(frappe.db.get_value("GX Account", {"user": user}, "name"))
+
+
+def settings(brand: str) -> frappe._dict:
+	"""The brand's GX Brand record with its fallbacks resolved. Empty fields are None."""
+	brand = normalize(brand)
+	row = frappe.db.get_value("GX Brand", brand, ["enabled", *_TEXT_FIELDS], as_dict=True) or frappe._dict()
+	values = frappe._dict({field: (row.get(field) or "").strip() or None for field in _TEXT_FIELDS})
+	values.brand = brand
+	values.enabled = bool(cint(row.get("enabled")))
+	values.display_name = values.display_name or SEEDS[brand]["display_name"]
+	if brand == "growthx":
+		values.web_url = values.web_url or frappe.conf.get("growthx_web_url") or frappe.utils.get_url()
+		values.sender = None  # the default outgoing Email Account
+		values.support_email = values.support_email or _growthx_support_inbox()
+		values.print_format = values.print_format or GROWTHX_PRINT_FORMAT
+	else:
+		values.sender = f"{values.display_name} <{values.sender_email}>" if values.sender_email else None
+	if values.web_url:
+		values.web_url = values.web_url.rstrip("/")
+	return values
+
+
+def _growthx_support_inbox() -> str:
+	# support.support_inbox() for growthx never reads brand settings, so this can't loop.
+	from growthx_core import support
+
+	return support.support_inbox()
+
+
+def ensure_brands() -> None:
+	"""Insert the GX Brand records that are missing (install and every migrate). An existing record is
+	never changed, so edits made in the desk stay."""
+	for brand in BRANDS:
+		if not frappe.db.exists("GX Brand", brand):
+			frappe.get_doc({"doctype": "GX Brand", "brand": brand, **SEEDS[brand]}).insert(
+				ignore_permissions=True
+			)
