@@ -707,11 +707,13 @@ response shapes.
 - **Redirects:** same-site paths, or `https://` on tbogrowthx.com, printagx.in, willpex.in, billax.in, phoebix.in, stayvex.in (and `www.`). Core rejects loops and chains.
 - **Revalidate (built):** after a page SEO save or delete, a site settings change, a page-text publish, or a save or delete of a live post, Core POSTs a signed `/api/revalidate` to that site with body `{site, paths}` (signature in the `content` tag). A scheduled post going live gets the same call within a minute. It is sent from a background job once the change is saved: one try, 5-second timeout, never failing the save. A site with no secret in Core gets no call. The 5-minute cache is the fallback: without a secret, or when a call fails, changes show within 5 minutes.
 - **Analytics:** `analyticsId` stays `null` in `content.site` until management approves tracking.
-- **Page-text preview (Core side built; the sites' `/api/preview` route is not built yet):** when an editor clicks Preview, the portal calls `admin.page_text_preview_link?site=…&path=…` and opens the returned `url` in a new tab. The link works for 10 minutes. `409 preview_unavailable` means Core has no refresh secret for that site. `422 fields.path` means `_shared` or a path that isn't a page on the site. The `url` is `<baseUrl>/api/preview?path=…&exp=…&sig=…`, and the site's route, `GET /api/preview?path&exp&sig`, must:
-  1. Compare `sig` in constant time with the hex HMAC-SHA256 of `preview:<exp>:<path>`. Use the site's `GROWTHX_REVALIDATE_SECRET` (the same secret as revalidate), with `exp` and `path` exactly as they arrived in the query.
-  2. Refuse if `exp < now` or `exp > now + 600 + 60` (Unix seconds).
-  3. Require `path` to start with exactly one `/`.
-  4. Then call `draftMode().enable()` and redirect to `path` on the site's own origin.
+- **Page-text preview (Core side built; the sites' `/api/preview` route is not built yet):** when an editor clicks Preview, the portal calls `admin.page_text_preview_link?site=…&path=…` and opens the returned `url` in a new tab. The link works for 10 minutes. `409 preview_unavailable` means Core has no refresh secret for that site. `422 fields.path` means `_shared` or a path that isn't a plain page path: Core previews only `/`, or segments that each start with a letter or digit and use only letters, digits, `.`, `_` and `-`. The `url` is `<baseUrl>/api/preview?path=…&exp=…&sig=…`, and the site's route, `GET /api/preview?path&exp&sig`, must check these in order and refuse the request at the first that fails:
+  1. `exp` must match `^\d{1,12}$`.
+  2. `sig` must match `^[0-9a-f]{64}$`.
+  3. `path` must fully match `^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`, the same rule as Core's.
+  4. Compare `sig` in constant time with the hex HMAC-SHA256 of `preview:<exp>:<path>`. Use the site's `GROWTHX_REVALIDATE_SECRET` (the same secret as revalidate), with `exp` and `path` exactly as they arrived in the query.
+  5. Refuse if `exp < now` or `exp > now + 660` (Unix seconds: the 600-second link plus 60 seconds of clock difference).
+  6. Then call `draftMode().enable()` and redirect to the raw relative `path`, exactly as given. Never redirect to a pathname rebuilt by resolving the URL.
 
   A revalidate message always starts with a digit and a preview message starts with `preview:`, so neither signature can be used as the other.
 

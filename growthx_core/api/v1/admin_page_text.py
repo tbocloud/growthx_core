@@ -11,6 +11,7 @@ refresh the page; restore and discard change only the draft. Preview signs a sho
 page on its site, which opens it in draft mode (guide §5.17).
 """
 
+import re
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode
@@ -40,6 +41,9 @@ from growthx_core.api.v1.admin_content import _utc_second
 CONTENT_ROLES = ("admin", "content_editor")
 NOTE_MAX = 200
 PREVIEW_SECONDS = 600
+# What the site redirects to: "/" or segments that each start with a letter or digit. No empty, "." or ".."
+# segments (they resolve to //host) and no %, : or \ (%2e is a dot; : could re-split the signed message).
+PREVIEW_PATH_RE = re.compile(r"/|(?:/[A-Za-z0-9][A-Za-z0-9._-]*)+")
 # GX Page Text field -> the contract's field, for the controller's own errors.
 API_FIELDS = {"site": "site", "path": "path", "draft": "values", "published": "values"}
 _COLUMNS = [
@@ -96,6 +100,8 @@ def page_text_preview_link():
 	site, path = _site_path(query())
 	if path == pt.SHARED:
 		raise validation_error({"path": "Preview a page: _shared text is on every page."})
+	if not PREVIEW_PATH_RE.fullmatch(path):
+		raise validation_error({"path": "Preview needs a plain page path, like /about."})
 	key = website_refresh.secret(site)
 	if not key:
 		raise ApiError(409, "preview_unavailable", "Preview isn't set up for this site yet.")

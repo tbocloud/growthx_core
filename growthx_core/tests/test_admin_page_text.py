@@ -334,11 +334,37 @@ class TestAdminPageText(IntegrationTestCase):
 		self.assertEqual((frappe.db.count("GX Audit Log"), frappe.db.count(pt.PAGE_TEXT)), (audits, 0))
 
 	def test_preview_refuses_bad_paths(self):
-		# Review Focus 3: the site redirects to `path`, so it must stay on the site's own domain.
-		for path in ("//evil.example", "/\\evil.example", "https://evil.example", "_shared", "/blog/x"):
+		# Review Focus 3: the site redirects to `path`, so it must stay on the site's own domain. Paths that
+		# resolve to //host (dot segments, %2e) or that re-split the signed message (:) are refused too.
+		paths = (
+			"//evil.example",
+			"/\\evil.example",
+			"https://evil.example",
+			"_shared",
+			"/blog/x",
+			"/a/..//evil.example",
+			"/%2e%2e//evil.example",
+			"/x:/about",
+			"/a/./b",
+			"/a/..",
+			"/.hidden",
+		)
+		for path in paths:
 			status, body = self._preview(path)
 			self.assertEqual(status, 422, (path, body))
 			self.assertIn("path", body["error"].get("fields", {}), (path, body))
+
+	def test_preview_plain_paths(self):
+		status, body = self._preview("/")
+		self.assertEqual(status, 200, body)
+		params = parse_qs(urlsplit(body["url"]).query)
+		self.assertEqual(params["path"], ["/"])
+		self.assertEqual(
+			params["sig"], [hmac.new(SECRET.encode(), b"preview:1765790600:/", hashlib.sha256).hexdigest()]
+		)
+		status, body = self._preview("/features/channel-manager")
+		self.assertEqual(status, 200, body)
+		self.assertEqual(parse_qs(urlsplit(body["url"]).query)["path"], ["/features/channel-manager"])
 
 	def test_preview_without_secret(self):
 		self.assertEqual(_error(self._preview(secret=None)), (409, "preview_unavailable"))

@@ -116,10 +116,12 @@ tags:
 
       **Preview link (Core → editor → site, built in Core).** `admin.page_text_preview_link` returns
       `<baseUrl>/api/preview?path=…&exp=…&sig=…`, where `exp` is Unix seconds 10 minutes ahead and `sig` is the
-      hex HMAC-SHA256 of `preview:<exp>:<path>` with the same per-site secret. The site's `/api/preview` compares
-      `sig` in constant time, refuses `exp < now` or `exp > now + 600 + 60`, requires `path` to start with
-      exactly one `/`, then turns on draft mode and redirects to `path` on its own origin. A refresh message
-      always starts with a digit, so neither signature can stand in for the other.
+      hex HMAC-SHA256 of `preview:<exp>:<path>` with the same per-site secret. Core signs only plain page paths
+      (`/`, or segments that each start with a letter or digit). The site's `/api/preview` first requires `exp`
+      to match `^\d{1,12}$`, `sig` `^[0-9a-f]{64}$` and `path` `^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`, then
+      compares `sig` in constant time, refuses `exp < now` or `exp > now + 660`, turns on draft mode and
+      redirects to the raw relative `path` as given (guide §5.17). A refresh message always starts with a
+      digit, so neither signature can stand in for the other.
 
 paths:
   # ---------------------------------------------------------------- health
@@ -5034,13 +5036,17 @@ paths:
         `url` is `<baseUrl>/api/preview?path=<path>&exp=<exp>&sig=<sig>`: `path` as Core keeps it (a trailing
         `/` dropped), `exp` the expiry in Unix seconds (now + 600), and `sig` the hex HMAC-SHA256 of
         `preview:<exp>:<path>` with the site's refresh secret (Core site_config
-        `growthx_revalidate_secrets.<site>`, `GROWTHX_REVALIDATE_SECRET` on the site). The site compares `sig`
-        in constant time, refuses `exp < now` or `exp > now + 600 + 60`, and requires `path` to start with
-        exactly one `/` before it redirects (guide §5.17).
+        `growthx_revalidate_secrets.<site>`, `GROWTHX_REVALIDATE_SECRET` on the site). The site requires `exp`
+        to match `^\d{1,12}$`, `sig` `^[0-9a-f]{64}$` and `path` `^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`,
+        compares `sig` in constant time, refuses `exp < now` or `exp > now + 660`, and redirects to the raw
+        relative `path` as given, never to a pathname rebuilt by resolving the URL (guide §5.17).
 
         `path` must be a page: `_shared` (text on every page) is `422 fields.path`; preview a page that shows
-        it instead. Paths that aren't a single `/…` on the site (`//host`, `/\host`, `https://…`) or are
-        under `/blog/` are `422 fields.path` too.
+        it instead. Preview also needs a plain page path: `/`, or segments that each start with a letter or
+        digit and use only letters, digits, `.`, `_` and `-` (`^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`).
+        Anything else is `422 fields.path` ("Preview needs a plain page path, like /about."), including
+        `//host`, `/\host`, `https://…`, `/a/..//host`, `/%2e%2e/…`, `/x:/y` and `/.hidden`. Some of these can
+        hold saved page text but can't be previewed. Paths under `/blog/` are refused as on every page-text call.
       operationId: adminPageTextPreviewLink
       x-content-phase: 2
       x-phase: 4
