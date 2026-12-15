@@ -304,7 +304,8 @@ def _trial_archived(sub, site, what, dates, brand):
 			f"Your site {what} was paused when its trial or plan ended on <b>{_day(dates['due'])}</b>"
 			f" without payment, and was deleted on <b>{_day(dates['today'])}</b>, as we wrote before."
 			" Its data can't be recovered.",
-			# GrowthX's line as before; a tbo customer paid for TBO Cloud, so "using" it, not "trying".
+			# GrowthX's line as before; tbo's says "using" TBO Cloud (Arun, 15 Dec 2026), for a paid plan and a
+			# trial that ended unpaid alike.
 			f"Thank you for {'trying' if brand == 'growthx' else 'using'} {_product(brand)}."
 			" You are welcome back any time.",
 		],

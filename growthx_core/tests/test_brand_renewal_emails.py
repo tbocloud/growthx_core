@@ -448,7 +448,7 @@ class TestTboRenewalEmails(RenewalEmailCase):
 			self.assertTboRenewal(case, kwargs)
 			self.assertEqual(kwargs["subject"], TBO_SUBJECTS[case], case)
 			self.assertEqual(kwargs["subject"], _tbo(GOLDEN[case][0]), case)
-			# the same email as GrowthX's, but for the brand's name, inbox and links
+			# the same email as GrowthX's, but for the product name, inbox and links
 			self.assertEqual(brand_mail._key(kwargs["message"]), _tbo(GOLDEN[case][1]), case)
 
 	def test_tbo_renewal_wording(self):

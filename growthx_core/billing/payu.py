@@ -259,17 +259,42 @@ def cancel_open_checkouts(account_name: str, product: str):
 		_cancel(row)
 
 
+def invoice_line(brand: str, plan) -> frappe._dict:
+	"""What an invoice issued under `brand` says it sells: `row`, the text of its line, and `remarks`, how its
+	remarks start (each path adds how it was paid).
+
+	growthx, as before: the GX Product's name in the line's description (its item_name is the Item's) and
+	"GrowthX {product} {plan}". tbo: the brand's product name (TBO Cloud), never the GX Product (ERPNext Direct),
+	in the description, the item_name and the remarks. The Item is shared with growthx invoices and isn't
+	changed: the tbo line carries its own text."""
+	if brand == "growthx":
+		product = frappe.db.get_value("GX Product", plan.product, "product_name")
+		return frappe._dict(
+			row={"description": f"{product}, {plan.plan_name} plan"},
+			remarks=f"GrowthX {product} {plan.plan_name}",
+		)
+	product = brands.settings(brand).product_name
+	return frappe._dict(
+		row={
+			"description": f"{product}, {plan.plan_name} plan",
+			"item_name": f"{product} {plan.plan_name}"[:140],  # Sales Invoice Item's item_name holds 140
+		},
+		remarks=f"{product} {plan.plan_name}",
+	)
+
+
 def _make_invoice(account, plan, buyer, remarks: str | None = None):
-	"""The plan's GST tax invoice (submitted), for the buyer from tax_invoice.buyer().
+	"""The plan's GST tax invoice (submitted), for the buyer from tax_invoice.buyer(). Its line and remarks name
+	what it sells as invoice_line() does for the brand; `remarks`, if given, replaces the remarks (Record
+	payment's, from manual_invoice).
 
 	The account's brand now is stored on the invoice (gx_brand), so its print format never changes, even if
 	the account's brand does. A brand with an invoice series (tbo's) names it with that series; otherwise
 	(growthx) the Sales Invoice default, GX/.GXFY./.####, names it."""
-	product_name = frappe.db.get_value("GX Product", plan.product, "product_name")
 	brand = brands.account_brand(account.name)
 	look = brands.settings(brand)
-	name = "GrowthX" if brand == "growthx" else look.display_name  # GrowthX's remarks as before
-	remarks = remarks or f"{name} {product_name} {plan.plan_name}, paid online (PayU)"
+	line = invoice_line(brand, plan)
+	remarks = remarks or f"{line.remarks}, paid online (PayU)"
 	customer = ensure_customer(account)
 	seller = company()
 	tax_invoice.sync_customer_name(customer, buyer)
@@ -282,14 +307,7 @@ def _make_invoice(account, plan, buyer, remarks: str | None = None):
 				"gx_brand": brand,
 				"posting_date": nowdate(),
 				"due_date": nowdate(),
-				"items": [
-					{
-						"item_code": plan.item,
-						"qty": 1,
-						"rate": plan.price,
-						"description": f"{product_name}, {plan.plan_name} plan",
-					}
-				],
+				"items": [{"item_code": plan.item, "qty": 1, "rate": plan.price, **line.row}],
 				"remarks": remarks,
 			}
 		)

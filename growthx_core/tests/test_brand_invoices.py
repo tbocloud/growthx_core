@@ -1,6 +1,10 @@
 """Invoices by brand: the brand is fixed on the Sales Invoice when it is issued (gx_brand), and the invoice's
 naming series and print format follow it. tbo: the brand's series (a setting) and "Team Back Office Tax
-Invoice"; growthx: the GX series and "GrowthX Tax Invoice", exactly as before."""
+Invoice"; growthx: the GX series and "GrowthX Tax Invoice", exactly as before.
+
+What a tbo invoice sells is the brand's product, TBO Cloud: its line (description and item_name) and remarks name
+it, on every path that issues one (PayU checkout, Record payment), never the GX Product (ERPNext Direct). The Item
+is shared with growthx invoices and stays as it is; a growthx invoice's line and remarks are as before."""
 
 import base64
 import io
@@ -9,6 +13,7 @@ import os
 import tempfile
 import unittest
 from contextlib import contextmanager
+from datetime import date
 from unittest.mock import patch
 
 import frappe
@@ -16,8 +21,9 @@ from frappe.tests import IntegrationTestCase
 
 from growthx_core import brands
 from growthx_core.api.v1 import customer as customer_api
-from growthx_core.billing import payu, tax_invoice
+from growthx_core.billing import manual_invoice, payu, tax_invoice
 from growthx_core.setup import gst
+from growthx_core.tests.test_brand_payu import GATEWAY, TOKEN, fake_payu
 from growthx_core.tests.test_checkout_payu import (
 	COMPANY,
 	IC,
@@ -36,6 +42,9 @@ TBO_FORMAT = "Team Back Office Tax Invoice"
 GX_FORMAT = "GrowthX Tax Invoice"
 TBO_SERIES = "TBO/.GXFY./.####"
 GX_REMARKS = "GrowthX Checkout Test Lifetime, paid online (PayU)"  # today's text, byte for byte
+GX_LINE = ("Checkout Test, Lifetime plan", "Checkout Test Lifetime")  # today's (description, item_name)
+TBO_LINE = ("TBO Cloud, Lifetime plan", "TBO Cloud Lifetime")
+TBO_REMARKS = "TBO Cloud Lifetime, paid online (PayU)"
 TBO_FOLDER = ("billing", "print_format", "team_back_office_tax_invoice")
 GX_FOLDER = ("billing", "print_format", "growthx_tax_invoice")
 CORE_HOST = "https://growthx-core.tbogrowthx.com"  # Core's production address
@@ -152,6 +161,44 @@ class TestBrandInvoices(IntegrationTestCase):
 		"""The plan's tax invoice for the account, issued as checkout and Record payment issue it."""
 		return payu._make_invoice(account, self.plan, tax_invoice.buyer(account, COMPANY), **kwargs)
 
+	def _checkout_invoice(self, account):
+		"""The invoice payu.create_checkout issues (PayU checkout), with frappe_payu mocked as in
+		test_brand_payu: its Payment Request gets a PayU payment link."""
+		real = payu._payment_request
+
+		def with_link(invoice, account, gateway):
+			name = real(invoice, account, gateway)
+			url = frappe.utils.get_url(f"/payu_checkout?token={TOKEN}")
+			frappe.db.set_value("Payment Request", name, "payment_url", url)
+			return name
+
+		with (
+			fake_payu(),
+			patch.object(payu, "gateway_account", return_value=GATEWAY),
+			patch.object(payu, "_payment_request", side_effect=with_link),
+		):
+			checkout, _ = payu.create_checkout(account, self.plan)
+		return frappe.get_doc("Sales Invoice", checkout.sales_invoice)
+
+	def _recorded_invoice(self, account, reference: str):
+		"""The invoice Record payment issues for a bank transfer (manual_invoice.make, as admin.record_payment and
+		add_direct_site's "already paid offline" call it)."""
+		bank = frappe.db.get_value(
+			"Account", {"company": COMPANY, "account_type": ("in", ["Bank", "Cash"]), "is_group": 0}
+		)
+		if not bank:
+			self.skipTest("the test company has no Bank or Cash account")
+		with patch.dict(frappe.local.conf, {"growthx_bank_account": bank}):
+			invoice, why = manual_invoice.make(account, self.plan, reference, 150000, date.today())
+		self.assertIsNone(why, _last_error())
+		return frappe.get_doc("Sales Invoice", invoice)
+
+	def _line(self, si) -> tuple[str, str]:
+		"""The invoice's one line: (description, item_name)."""
+		self.assertEqual(len(si.items), 1)
+		row = frappe.db.get_value("Sales Invoice Item", si.items[0].name, ["description", "item_name"])
+		return tuple(row)
+
 	def _year(self, si) -> str:
 		"""The invoice's financial year as the series writes it ("26-27"), from its posting date."""
 		from erpnext.accounts.utils import get_fiscal_year
@@ -206,7 +253,7 @@ class TestBrandInvoices(IntegrationTestCase):
 		self.assertLessEqual(len(si.name), 16)  # GST's limit on an invoice number
 		self.assertEqual(si.naming_series, TBO_SERIES)
 		self.assertEqual(self._brand(si.name), "tbo")
-		self.assertEqual(si.remarks, "Team Back Office Checkout Test Lifetime, paid online (PayU)")
+		self.assertEqual(si.remarks, TBO_REMARKS)
 		self.assertEqual(tax_invoice.print_format_for(si.name), TBO_FORMAT)
 
 	def test_growthx_invoice_unchanged(self):
@@ -226,10 +273,73 @@ class TestBrandInvoices(IntegrationTestCase):
 				self.assertEqual(si.naming_series, gst.SERIES)
 				self.assertEqual(self._brand(si.name), "growthx")
 				self.assertEqual(si.remarks, GX_REMARKS)
+				self.assertEqual(self._line(si), GX_LINE)
 				self.assertEqual(tax_invoice.print_format_for(si.name), GX_FORMAT)
 		# Record payment's own remarks are kept as given
 		si = self._invoice(cases["a GrowthX app customer"][0], remarks="GrowthX bank transfer remarks")
 		self.assertEqual(si.remarks, "GrowthX bank transfer remarks")
+
+	# ------------------------------------------------------------ what the invoice sells: TBO Cloud for tbo
+
+	def test_tbo_checkout_invoice_names_tbo_cloud(self):
+		_, account = self._account("checkout", DIRECT)
+		si = self._checkout_invoice(account)
+		self.assertEqual(self._brand(si.name), "tbo")
+		self.assertEqual(self._line(si), TBO_LINE)
+		self.assertEqual(si.remarks, TBO_REMARKS)
+		# the Item, shared with growthx invoices, is as it was
+		self.assertEqual(frappe.db.get_value("Item", self.plan.item, "item_name"), "Checkout Test Lifetime")
+
+	def test_tbo_record_payment_invoice_names_tbo_cloud(self):
+		_, account = self._account("recorded", DIRECT)
+		si = self._recorded_invoice(account, "NEFT-TBO-1")
+		self.assertEqual((self._brand(si.name), si.status), ("tbo", "Paid"))
+		self.assertEqual(self._line(si), TBO_LINE)
+		self.assertEqual(si.remarks, "TBO Cloud Lifetime, paid by bank transfer, reference NEFT-TBO-1")
+
+	def test_growthx_checkout_and_record_payment_invoices_unchanged(self):
+		_, account = self._account("gxpaths", APP)
+		si = self._checkout_invoice(account)
+		self.assertEqual((self._brand(si.name), self._line(si), si.remarks), ("growthx", GX_LINE, GX_REMARKS))
+		si = self._recorded_invoice(account, "NEFT-GX-1")
+		self.assertEqual(self._line(si), GX_LINE)
+		self.assertEqual(
+			si.remarks, "GrowthX Checkout Test Lifetime, paid by bank transfer, reference NEFT-GX-1"
+		)
+
+	def test_tbo_invoice_line_follows_the_product_name_setting(self):
+		_, account = self._account("setting", DIRECT)
+		frappe.db.set_value("GX Brand", "tbo", "product_name", "TBO Cloud ERP")
+		si = self._invoice(account)
+		self.assertEqual(self._line(si), ("TBO Cloud ERP, Lifetime plan", "TBO Cloud ERP Lifetime"))
+		self.assertEqual(si.remarks, "TBO Cloud ERP Lifetime, paid online (PayU)")
+		# item_name is cut to its 140 characters; the description is whole
+		frappe.db.set_value("GX Brand", "tbo", "product_name", "P" * 140)
+		si = self._invoice(account)
+		self.assertEqual(self._line(si), ("P" * 140 + ", Lifetime plan", "P" * 140))
+		# and empty: TBO Cloud
+		frappe.db.set_value("GX Brand", "tbo", "product_name", None)
+		self.assertEqual(self._line(self._invoice(account)), TBO_LINE)
+
+	def test_tbo_pdf_names_tbo_cloud_not_the_gx_product(self):
+		"""The product and Item named as seed.py names them for ERPNext Direct: the tbo invoice's page says TBO
+		Cloud; a growthx invoice of the same plan still names the GX Product."""
+		frappe.db.set_value("GX Product", self.plan.product, "product_name", "ERPNext Direct")
+		frappe.db.set_value(
+			"Item",
+			self.plan.item,
+			{"item_name": "ERPNext Direct Lifetime", "description": "ERPNext Direct, Lifetime plan"},
+		)
+		_, account = self._account("pdfline", DIRECT)
+		si = self._invoice(account)
+		html = self._pdf_html(si.name)
+		self.assertIn("<td>TBO Cloud, Lifetime plan</td>", html)
+		self.assertNotIn("ERPNext Direct", html)
+		self.assertNotIn("ERPNext Direct", self._wkhtmltopdf_html(si.name))
+
+		_, app_account = self._account("pdfline-gx", APP)
+		gx = self._invoice(app_account)
+		self.assertEqual(self._line(gx), ("ERPNext Direct, Lifetime plan", "ERPNext Direct Lifetime"))
 
 	def test_series_change_registers_option(self):
 		_, account = self._account("series", DIRECT)

@@ -30,6 +30,7 @@ SAVEPOINT = "gx_manual_invoice"
 def make(account, plan, reference: str, amount: float, paid_on: date) -> tuple[str | None, str | None]:
 	"""(Sales Invoice, None); (None, why not); or (None, None) when switched off. `amount` is what
 	arrived, in rupees. Never raises."""
+	from growthx_core import brands
 	from growthx_core.billing import billing_details, payu, tax_invoice
 
 	if not frappe.conf.get("growthx_bank_account") or not billing_details.available():
@@ -53,12 +54,10 @@ def make(account, plan, reference: str, amount: float, paid_on: date) -> tuple[s
 
 	frappe.db.savepoint(SAVEPOINT)
 	try:
-		product = frappe.db.get_value("GX Product", plan.product, "product_name")
+		# "GrowthX {product} {plan}, paid by bank transfer, …" as before; for tbo, "TBO Cloud {plan}, …"
+		sold = payu.invoice_line(brands.account_brand(account.name), plan).remarks
 		invoice = payu._make_invoice(
-			account,
-			plan,
-			buyer,
-			remarks=f"GrowthX {product} {plan.plan_name}, paid by bank transfer, reference {reference}",
+			account, plan, buyer, remarks=f"{sold}, paid by bank transfer, reference {reference}"
 		)
 		_pay(invoice.name, bank, reference, amount, paid_on)
 	except frappe.QueryDeadlockError:
