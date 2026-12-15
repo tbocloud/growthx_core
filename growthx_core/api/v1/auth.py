@@ -10,6 +10,7 @@ from frappe.utils.password import check_password, update_password
 from growthx_core import (
 	accounts,
 	apple_signin,
+	brands,
 	github_signin,
 	google_signin,
 	microsoft_signin,
@@ -47,6 +48,11 @@ RESET_KEY_TTL = timedelta(hours=24)
 
 def _client(data) -> str:
 	return get_choice(data, "client", ("web", "mobile"), default="web")
+
+
+def _brand(data) -> str:
+	"""The website the sign-in is for: `growthx` (none given) or `tbo` (the Team Back Office portal)."""
+	return brands.normalize(data.get("brand"))
 
 
 def _password(data, key="password") -> str:
@@ -94,12 +100,17 @@ def _with_growthx_role(user: str | None, editors: bool = False) -> str | None:
 )
 def login():
 	data = body()
+	brand = _brand(data)
 	email = get_email(data)
 	password = data.get("password")
 	if not isinstance(password, str) or not password:
 		raise validation_error({"password": "Password is required."})
 
 	user = _growthx_user(email, editors=True)
+	if user and brand == "tbo" and brands.user_brand(user) != "tbo":
+		# The portal signs in only customers of a tbo account. Anyone else is an unknown email there,
+		# decided before the password is checked: the same 401 as a wrong password, and no token.
+		user = None
 	try:
 		if not user:
 			raise frappe.AuthenticationError
@@ -158,6 +169,31 @@ def _social_login(identity: dict, data):
 	}
 
 
+def _portal_login(identity: dict, data):
+	"""Sign in on the Team Back Office portal (`brand: tbo`) with a verified Google or Microsoft identity.
+	Only an existing customer of a `tbo` account signs in, matched like `_social_login` (the linked
+	provider id, else a verified email). Anyone else, staff and unknown emails included, gets the same
+	`404 no_account`: the portal never starts a sign-up, creates a user or adds a role."""
+	provider = identity["provider"]
+	if identity.get("staff"):
+		raise _no_portal_account(provider)  # staff sign in on the GrowthX website, never here
+	linked = accounts.user_by_social(provider, identity["id"])
+	if linked:
+		user = _with_growthx_role(linked)
+	else:
+		user = _growthx_user(identity["email"]) if identity.get("emailVerified") is True else None
+	if not user or brands.user_brand(user) != "tbo":
+		raise _no_portal_account(provider)
+	if not linked:
+		accounts.link_social(user, provider, identity["id"])
+	return s.auth_session(tokens.issue(user, _client(data)), user)
+
+
+def _no_portal_account(provider: str) -> ApiError:
+	name = brands.settings("tbo").display_name
+	return ApiError(404, "no_account", f"There's no {name} account for this {provider.title()} account.")
+
+
 def _oauth_input(data) -> tuple[str, str | None]:
 	code = get_str(data, "code", required=True, max_length=2048, label="Code")
 	return code, get_str(data, "codeVerifier", max_length=128, label="Code verifier")
@@ -173,9 +209,13 @@ def _apple_extras(data) -> dict:
 @endpoint(methods=("POST",), auth=False, rate_limit=RateLimit(20, 15 * 60))
 def google():
 	"""Sign in with Google: an existing account is logged in (200); a new email gets a sign-up
-	token for `auth.signup` (202), or `404 no_account` with `signInOnly` (signing in to a site)."""
+	token for `auth.signup` (202), or `404 no_account` with `signInOnly` (signing in to a site).
+	With `brand: tbo` (the portal's own Google client) only a tbo customer signs in (`_portal_login`)."""
 	data = body()
-	identity = google_signin.verified_identity(*_oauth_input(data))
+	brand = _brand(data)
+	identity = google_signin.verified_identity(*_oauth_input(data), brand=brand)
+	if brand == "tbo":
+		return _portal_login(identity, data)
 	return _social_login(identity, data)
 
 
@@ -200,9 +240,13 @@ def apple():
 @endpoint(methods=("POST",), auth=False, rate_limit=RateLimit(20, 15 * 60))
 def microsoft():
 	"""Sign in with Microsoft (one multi-tenant app). A member of the staff directory is logged in as
-	a GrowthX Admin (created on first sign-in); anyone else signs in or signs up as a customer."""
+	a GrowthX Admin (created on first sign-in); anyone else signs in or signs up as a customer.
+	With `brand: tbo` (the portal's own app) only a tbo customer signs in, never staff (`_portal_login`)."""
 	data = body()
-	identity = microsoft_signin.verified_identity(*_oauth_input(data))
+	brand = _brand(data)
+	identity = microsoft_signin.verified_identity(*_oauth_input(data), brand=brand)
+	if brand == "tbo":
+		return _portal_login(identity, data)
 	if identity["staff"]:
 		return _microsoft_staff(identity, data)
 	return _social_login(identity, data)
@@ -608,22 +652,32 @@ VERIFIERS = {
 	accounts.GITHUB: github_signin,
 	accounts.APPLE: apple_signin,
 }
+PORTAL_PROVIDERS = (accounts.GOOGLE, accounts.MICROSOFT)  # the portal has no GitHub or Apple
 
 
 @endpoint(methods=("POST",), rate_limit=RateLimit(10, 15 * 60, by_user=True))
 def link_provider():
 	"""Link Google, Microsoft, GitHub or Apple to the logged-in account: the same `code` flow as signing in,
-	sent with the user's own token. The provider account must not belong to another user."""
+	sent with the user's own token. The provider account must not belong to another user.
+	With `brand: tbo` (the portal): Google or Microsoft only, with the portal's keys, and only for a
+	customer of a tbo account (anyone else gets `404 no_account`)."""
 	data = body()
-	provider = get_choice(data, "provider", tuple(VERIFIERS), required=True)
+	brand = _brand(data)
+	providers = PORTAL_PROVIDERS if brand == "tbo" else tuple(VERIFIERS)
+	provider = get_choice(data, "provider", providers, required=True)
 	user = current_user()
+	if brand == "tbo" and brands.user_brand(user) != "tbo":
+		raise _no_portal_account(provider)
 	extras = _apple_extras(data) if provider == accounts.APPLE else {}
+	if brand == "tbo":
+		extras["brand"] = brand
 	identity = VERIFIERS[provider].verified_identity(*_oauth_input(data), **extras)
 	if provider == accounts.MICROSOFT and identity["staff"]:
 		raise ApiError(409, "not_linkable", "Staff Microsoft accounts sign in with the staff login.")
 	owner = accounts.user_by_social(provider, identity["id"])
 	if owner and owner != user:
-		raise ApiError(409, "already_linked", "This account is already linked to another GrowthX user.")
+		other = "another user" if brand == "tbo" else "another GrowthX user"
+		raise ApiError(409, "already_linked", f"This account is already linked to {other}.")
 	if provider in accounts.social_providers(user) and not owner:
 		raise ApiError(409, "provider_linked", f"A different {provider.title()} account is already linked.")
 	accounts.link_social(user, provider, identity["id"])

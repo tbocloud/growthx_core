@@ -520,6 +520,14 @@ paths:
                 email: { type: string, format: email }
                 password: { type: string, format: password }
                 client: { $ref: "#/components/schemas/ClientKind" }
+                brand:
+                  allOf:
+                    - $ref: "#/components/schemas/Brand"
+                  description: |
+                    The website the sign-in is for; default `growthx` (today's behaviour). With `tbo` (the Team Back
+                    Office portal) only a customer whose `user.brand` is `tbo` signs in. Anyone else (a `growthx`
+                    customer, staff, a partner, a content editor, and everyone while the switch is off) gets the same
+                    `401 invalid_credentials` as a wrong password, and no token. Any other value: `422`.
       responses:
         "200":
           description: Logged in
@@ -527,7 +535,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AuthSession" }
         "401":
-          description: "`invalid_credentials`: wrong email or password, or the account is disabled (the response does not say which)"
+          description: "`invalid_credentials`: wrong email or password, the account is disabled, or with `brand: tbo` it isn't a `tbo` customer (the response does not say which)"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -569,6 +577,15 @@ paths:
                 signInOnly:
                   type: boolean
                   description: "Sign-in-only mode (`/login?site=`): a new email gets `404 no_account` instead of a `202`"
+                brand:
+                  allOf:
+                    - $ref: "#/components/schemas/Brand"
+                  description: |
+                    The website the sign-in is for; default `growthx` (today's behaviour). With `tbo` (the Team Back
+                    Office portal) Core exchanges the code with the portal's own Google client (`tbo_google_oauth_*`
+                    in site_config; redirect URI `https://portal.teambackoffice.com/api/auth/google/callback`) and signs
+                    in only an existing customer whose `user.brand` is `tbo`. Anyone else, and everyone while the switch
+                    is off, gets `404 no_account`, as an unknown email does; there's never a `202`. Any other value: `422`.
       responses:
         "200":
           description: Logged in
@@ -601,7 +618,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "404":
-          description: "`no_account`: with `signInOnly`, there's no GrowthX account for this Google account"
+          description: "`no_account`: with `signInOnly`, there's no GrowthX account for this Google account; with `brand: tbo`, no `tbo` customer has it"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -654,6 +671,17 @@ paths:
                 signInOnly:
                   type: boolean
                   description: "Sign-in-only mode (`/login?site=`): a new customer email gets `404 no_account` instead of a `202`"
+                brand:
+                  allOf:
+                    - $ref: "#/components/schemas/Brand"
+                  description: |
+                    The website the sign-in is for; default `growthx` (today's behaviour). With `tbo` (the Team Back
+                    Office portal) Core exchanges the code with the portal's own app registration
+                    (`tbo_microsoft_oauth_*` in site_config; redirect URI
+                    `https://portal.teambackoffice.com/api/auth/microsoft/callback`) and signs in only an existing
+                    customer whose `user.brand` is `tbo`. Staff are never signed in, created or made admin there. Anyone
+                    else, and everyone while the switch is off, gets `404 no_account`, as an unknown email does; there's
+                    never a `202`. Any other value: `422`.
       responses:
         "200":
           description: Logged in
@@ -672,7 +700,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "404":
-          description: "`no_account`: with `signInOnly`, there's no GrowthX account for this Microsoft account"
+          description: "`no_account`: with `signInOnly`, there's no GrowthX account for this Microsoft account; with `brand: tbo`, no `tbo` customer has it (staff included)"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -834,6 +862,14 @@ paths:
                 provider: { type: string, enum: [google, microsoft, github, apple] }
                 code: { type: string, maxLength: 2048 }
                 codeVerifier: { type: string, maxLength: 128 }
+                brand:
+                  allOf:
+                    - $ref: "#/components/schemas/Brand"
+                  description: |
+                    The website the link is made on; default `growthx` (today's behaviour). With `tbo` (the Team Back
+                    Office portal) `provider` must be `google` or `microsoft`, the code is exchanged with the portal's
+                    own keys (as in `auth.google` and `auth.microsoft`), and a user whose `user.brand` isn't `tbo` gets
+                    `404 no_account`. Any other value: `422`.
       responses:
         "200":
           description: Linked
@@ -846,11 +882,17 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404":
+          description: "`no_account`: with `brand: tbo`, the logged-in user isn't a `tbo` customer"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "409":
           description: "`already_linked`, `provider_linked` or `not_linkable`"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /growthx_core.api.v1.auth.unlink_provider:
