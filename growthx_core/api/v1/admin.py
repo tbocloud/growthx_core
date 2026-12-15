@@ -1670,6 +1670,7 @@ from growthx_core.api.v1.admin_content_seo import (
 from growthx_core.api.v1.admin_page_text import (
 	discard_page_text_draft,
 	page_text,
+	page_text_preview_link,
 	page_text_versions,
 	page_texts,
 	publish_page_text,

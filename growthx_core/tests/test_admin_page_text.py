@@ -1,22 +1,28 @@
 """Product-site page text in the /content portal: admin.page_texts / page_text / save_page_text_draft /
-publish_page_text / page_text_versions / restore_page_text_version / discard_page_text_draft."""
+publish_page_text / page_text_versions / restore_page_text_version / discard_page_text_draft /
+page_text_preview_link."""
 
+import hashlib
+import hmac
 import json
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import frappe
 from frappe.tests import IntegrationTestCase
 
 from growthx_core import page_text as pt
-from growthx_core.api.v1 import admin
+from growthx_core.api.v1 import admin, admin_page_text
 from growthx_core.tests.test_page_text_store import EXACT
 
 EDITOR_ROLE = "GrowthX Content Editor"
 V1 = EXACT
 V2 = {"t": "Second"}
 CONFLICT = (409, "edit_conflict")
+SECRET = "preview-test-secret-0123456789abcdef"  # at least 32 characters, as website_refresh.secret needs
+NOW = 1765790000
 
 
 def _call(fn, **data):
@@ -73,6 +79,15 @@ class TestAdminPageText(IntegrationTestCase):
 
 	def _read(self, path, site="stayvex"):
 		return _call(admin.page_text, site=site, path=path)[1]
+
+	def _preview(self, path="/about", site="stayvex", secret=SECRET):
+		"""admin.page_text_preview_link at NOW, with `secret` as stayvex's (only)."""
+		secrets = {"stayvex": secret} if secret else {}
+		with (
+			patch.dict(frappe.conf, {"growthx_revalidate_secrets": secrets}),
+			patch.object(admin_page_text.time, "time", return_value=NOW),
+		):
+			return _call(admin.page_text_preview_link, site=site, path=path)
 
 	def _audited(self, action, path="/about", details=None):
 		filters = {"action": action, "reference_name": pt.record_name("stayvex", path)}
@@ -294,6 +309,45 @@ class TestAdminPageText(IntegrationTestCase):
 			self.assertEqual(_call(fn, site="stayvex", path="/about")[0], 403, fn.__name__)
 		frappe.set_user(self._user("GrowthX Admin", "Ad"))
 		self.assertEqual(self._save("/about", V1)[0], 200)
+
+	# ------------------------------------------------------------ preview links
+
+	def test_preview_link_is_signed_and_expires(self):
+		audits = frappe.db.count("GX Audit Log")
+		status, body = self._preview("/about/")
+		self.assertEqual(status, 200, body)
+		self.assertEqual(set(body), {"url", "expiresAt"})
+		url = urlsplit(body["url"])
+		self.assertEqual((url.scheme, url.netloc, url.path), ("https", "stayvex.in", "/api/preview"))
+		params = parse_qs(url.query)
+		self.assertEqual(set(params), {"path", "exp", "sig"})
+		self.assertEqual((params["path"], params["exp"]), (["/about"], ["1765790600"]))
+		self.assertEqual(
+			params["sig"],
+			[hmac.new(SECRET.encode(), b"preview:1765790600:/about", hashlib.sha256).hexdigest()],
+		)
+		self.assertEqual(
+			body["expiresAt"],
+			datetime.fromtimestamp(1765790600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+		)
+		# It writes nothing.
+		self.assertEqual((frappe.db.count("GX Audit Log"), frappe.db.count(pt.PAGE_TEXT)), (audits, 0))
+
+	def test_preview_refuses_bad_paths(self):
+		# Review Focus 3: the site redirects to `path`, so it must stay on the site's own domain.
+		for path in ("//evil.example", "/\\evil.example", "https://evil.example", "_shared", "/blog/x"):
+			status, body = self._preview(path)
+			self.assertEqual(status, 422, (path, body))
+			self.assertIn("path", body["error"].get("fields", {}), (path, body))
+
+	def test_preview_without_secret(self):
+		self.assertEqual(_error(self._preview(secret=None)), (409, "preview_unavailable"))
+		self.assertEqual(_error(self._preview(site="willpex")), (409, "preview_unavailable"))  # per site
+
+	def test_preview_roles(self):
+		self.assertEqual(self._preview()[0], 200)  # the editor
+		frappe.set_user(self._user("GrowthX Customer", "Cu"))
+		self.assertEqual(self._preview()[0], 403)
 
 	def test_audit_log_lists_page_text(self):
 		self._save("/about", V1)

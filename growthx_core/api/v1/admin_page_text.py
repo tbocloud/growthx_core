@@ -1,16 +1,19 @@
 """Product-site page text for the /content portal (admin.page_texts, admin.page_text,
 admin.save_page_text_draft, admin.publish_page_text, admin.page_text_versions,
-admin.restore_page_text_version, admin.discard_page_text_draft). Re-exported from admin.py, so the paths
-are `growthx_core.api.v1.admin.*`.
+admin.restore_page_text_version, admin.discard_page_text_draft, admin.page_text_preview_link). Re-exported
+from admin.py, so the paths are `growthx_core.api.v1.admin.*`.
 
 For the `admin` and `content_editor` roles. Each page (or `_shared`, text on every page) has one
 GX Page Text with a draft and the published text. Every write takes `expectedDraftUpdatedAt`, the
 `draftUpdatedAt` the editor loaded (none for a page they saw with no draft), and answers 409
 edit_conflict if the draft changed since. Publish keeps a GX Page Text Version and asks the site to
-refresh the page; restore and discard change only the draft.
+refresh the page; restore and discard change only the draft. Preview signs a short-lived link to the
+page on its site, which opens it in draft mode (guide §5.17).
 """
 
 import time
+from datetime import datetime, timezone
+from urllib.parse import urlencode
 
 import frappe
 from frappe.utils import get_fullname, now_datetime
@@ -36,6 +39,7 @@ from growthx_core.api.v1.admin_content import _utc_second
 
 CONTENT_ROLES = ("admin", "content_editor")
 NOTE_MAX = 200
+PREVIEW_SECONDS = 600
 # GX Page Text field -> the contract's field, for the controller's own errors.
 API_FIELDS = {"site": "site", "path": "path", "draft": "values", "published": "values"}
 _COLUMNS = [
@@ -82,6 +86,25 @@ def page_text_versions():
 		limit=page_size,
 	)
 	return page_meta(page, page_size, frappe.db.count(pt.VERSION, filters), [_version(r) for r in rows])
+
+
+@endpoint(roles=CONTENT_ROLES)
+def page_text_preview_link():
+	"""A link to the page on its site, signed with the site's refresh secret, valid for 10 minutes. The site's
+	/api/preview checks it, turns on draft mode and redirects to `path`. "preview:" keeps the signature apart
+	from the refresh one, whose message starts with a digit. Writes nothing."""
+	site, path = _site_path(query())
+	if path == pt.SHARED:
+		raise validation_error({"path": "Preview a page: _shared text is on every page."})
+	key = website_refresh.secret(site)
+	if not key:
+		raise ApiError(409, "preview_unavailable", "Preview isn't set up for this site yet.")
+	exp = int(time.time()) + PREVIEW_SECONDS
+	sig = website_refresh.sign(key, f"preview:{exp}:{path}")
+	return {
+		"url": f"{wc.SITE_BASE_URLS[site]}/api/preview?" + urlencode({"path": path, "exp": exp, "sig": sig}),
+		"expiresAt": datetime.fromtimestamp(exp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+	}
 
 
 # ---------------------------------------------------------------- writing
