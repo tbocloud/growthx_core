@@ -77,7 +77,9 @@ tags:
       Blog and SEO for the six marketing sites. **Built:** `content.site`, `content.posts`, `content.post`,
       `content.sitemap`, `content_editor` sign-in, and the /content portal's posts, site SEO settings and page SEO
       (`admin.content_posts`/`content_post`/`save_content_post`/`delete_content_post`, `admin.content_sites`,
-      `admin.update_content_site`, `admin.content_pages`, `admin.save_content_page`, `admin.delete_content_page`).
+      `admin.update_content_site`, `admin.content_pages`, `admin.save_content_page`, `admin.delete_content_page`),
+      and product-site page text (`admin.page_texts`, `page_text`, `save_page_text_draft`, `publish_page_text`,
+      `page_text_versions`, `restore_page_text_version`, `discard_page_text_draft`).
       Images (`admin.upload_content_image`) are built too. Still **[PROPOSED]**: redirects and revalidate. Public `content.*` calls are for the sites'
       servers and return live content only. `admin.*content*` calls are for /admin → Website content and take the
       `admin` or `content_editor` role. A `content_editor` sees these endpoints and nothing else in /admin: no
@@ -4674,6 +4676,262 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /growthx_core.api.v1.admin.page_texts:
+    get:
+      tags: [content]
+      summary: "A product site's page text records"
+      description: |
+        One item per page (or `_shared`) that has been saved at least once, sorted by path. Not paged (a site has
+        a few dozen pages at most). Items have no text; `hasDraft` is true when the draft differs from the
+        published text.
+      operationId: adminPageTexts
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      parameters:
+        - $ref: "#/components/parameters/PageTextSite"
+      responses:
+        "200":
+          description: Page text records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/AdminPageTextSummary" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.page_text:
+    get:
+      tags: [content]
+      summary: "One page's draft and published text"
+      description: |
+        A page never saved answers `200` with `draft: {}`, `published: {}`, `hasDraft: false` and the times and
+        people `null`. Keep `draftUpdatedAt` and send it back as `expectedDraftUpdatedAt` on every write.
+      operationId: adminPageText
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      parameters:
+        - $ref: "#/components/parameters/PageTextSite"
+        - $ref: "#/components/parameters/PageTextPath"
+      responses:
+        "200":
+          description: The page's text
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPageText" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.save_page_text_draft:
+    post:
+      tags: [content]
+      summary: "Save a page's draft"
+      description: |
+        Replaces the whole draft with `values` (send every key). The live page doesn't change until
+        `admin.publish_page_text`. The first save of a page creates its record.
+
+        **Edit conflicts (strict).** `expectedDraftUpdatedAt` is the `draftUpdatedAt` the editor loaded. Leave it
+        out only for a page that had no draft (`draftUpdatedAt: null`): a missing value means "I saw no draft".
+        If the draft changed since, or the value is missing or unreadable while the page has a draft, the answer
+        is `409 edit_conflict` and nothing is saved. Two editors saving a never-saved page at once: the second
+        gets `409`, never a second record or an overwrite. Times compare to the second.
+
+        `values` errors (`422 fields.values`): not an object, more than 400 keys, a key that isn't letters, digits,
+        `.`, `_` or `-` (at most 100, starting with a letter or digit), a value that isn't text or a list of at
+        most 50 texts, a text over 2,000 characters or containing `<` or `>`, or over 200,000 characters in all.
+        Text is stored exactly as sent (`&`, quotes, emoji and any script come back unchanged).
+
+        Audit-logged (`content.page_text_saved`).
+      operationId: adminSavePageTextDraft
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/PageTextTarget"
+                - type: object
+                  required: [values]
+                  properties:
+                    values: { $ref: "#/components/schemas/PageTextValues" }
+      responses:
+        "200":
+          description: The page after the save
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPageText" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`edit_conflict`: someone else changed the draft; reload it"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.publish_page_text:
+    post:
+      tags: [content]
+      summary: "Publish a page's draft"
+      description: |
+        The draft becomes the published text, a version is kept (with the optional `note`, at most 200
+        characters) and the site is asked to refresh the page (`/` for `_shared`, whose text is on every page).
+        The refresh runs in the background after the save; if it fails, the site's 5-minute cache still picks the
+        change up. `draftUpdatedAt` doesn't change.
+
+        Same strict `expectedDraftUpdatedAt` check as `admin.save_page_text_draft` (`409 edit_conflict`). `404`
+        for a page never saved. Audit-logged (`content.page_text_published`, with the version id and note).
+      operationId: adminPublishPageText
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/PageTextTarget"
+                - type: object
+                  properties:
+                    note: { type: string, maxLength: 200, nullable: true, example: Hero copy }
+      responses:
+        "200":
+          description: The page after publishing, and the version kept
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [page, version]
+                properties:
+                  page: { $ref: "#/components/schemas/AdminPageText" }
+                  version: { $ref: "#/components/schemas/PageTextVersion" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`edit_conflict`: someone else changed the draft; reload it"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.page_text_versions:
+    get:
+      tags: [content]
+      summary: "A page's published versions"
+      description: Newest first. A page never published has none.
+      operationId: adminPageTextVersions
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      parameters:
+        - $ref: "#/components/parameters/PageTextSite"
+        - $ref: "#/components/parameters/PageTextPath"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+      responses:
+        "200":
+          description: Versions
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/PageMeta"
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: "#/components/schemas/PageTextVersion" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.restore_page_text_version:
+    post:
+      tags: [content]
+      summary: "Copy an earlier version into the draft"
+      description: |
+        Only the draft changes; publish to put it live (no refresh is sent). `version` must be one of this page's
+        own versions: another page's or site's version, or an unknown id, is `404`, as is a page never saved.
+        Same strict `expectedDraftUpdatedAt` check as `admin.save_page_text_draft` (`409 edit_conflict`).
+        Audit-logged (`content.page_text_restored`, with the version id).
+      operationId: adminRestorePageTextVersion
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/PageTextTarget"
+                - type: object
+                  required: [version]
+                  properties:
+                    version: { type: string, example: GXV-00012, description: "A `PageTextVersion.id`" }
+      responses:
+        "200":
+          description: The page after the restore
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPageText" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`edit_conflict`: someone else changed the draft; reload it"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.discard_page_text_draft:
+    post:
+      tags: [content]
+      summary: "Throw the draft away"
+      description: |
+        The draft goes back to the published text (empty for a page never published). The live page doesn't
+        change. `404` for a page never saved. Same strict `expectedDraftUpdatedAt` check as
+        `admin.save_page_text_draft` (`409 edit_conflict`). Audit-logged (`content.page_text_discarded`).
+      operationId: adminDiscardPageTextDraft
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PageTextTarget" }
+      responses:
+        "200":
+          description: The page after the discard
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPageText" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`edit_conflict`: someone else changed the draft; reload it"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
   /growthx_core.api.v1.admin.content_redirects:
     get:
       tags: [content]
@@ -5205,6 +5463,17 @@ components:
       in: query
       required: true
       schema: { $ref: "#/components/schemas/ContentSiteSlugValue" }
+
+    PageTextSite:
+      name: site
+      in: query
+      required: true
+      schema: { $ref: "#/components/schemas/PageTextSiteValue" }
+    PageTextPath:
+      name: path
+      in: query
+      required: true
+      schema: { $ref: "#/components/schemas/PageTextPath" }
 
   responses:
     SocialSignupRequired:
@@ -6588,6 +6857,77 @@ components:
           required: [site]
           properties:
             site: { $ref: "#/components/schemas/ContentSiteSlugValue" }
+
+    PageTextSiteValue:
+      type: string
+      enum: [printagx, willpex, billax, phoebix, stayvex]
+      description: The product sites. tbogrowthx.com (`growthx`) has no page text (`422 fields.site`).
+
+    PageTextPath:
+      type: string
+      maxLength: 200
+      example: /pricing
+      description: |
+        `_shared` (text on every page of the site), or a page path: starts with a single `/`, no query (`?`),
+        fragment (`#`), spaces or quotes, not under `/blog/`. A trailing `/` is dropped (`/pricing/` → `/pricing`).
+
+    PageTextValues:
+      type: object
+      description: |
+        The page's text by key: each value is text or a list of texts. Plain text, no `<` or `>`. At most 400 keys
+        (letters, digits, `.`, `_` or `-`, at most 100, starting with a letter or digit), 50 items in a list,
+        2,000 characters in a text and 200,000 characters in all. `{}` means the site's built-in text.
+      additionalProperties:
+        oneOf:
+          - { type: string, maxLength: 2000 }
+          - type: array
+            maxItems: 50
+            items: { type: string, maxLength: 2000 }
+      example: { home.hero.title: "Hotels & Resorts, run from one screen", home.faq.items: ["One", "Two"] }
+
+    PageTextTarget:
+      type: object
+      required: [site, path]
+      properties:
+        site: { $ref: "#/components/schemas/PageTextSiteValue" }
+        path: { $ref: "#/components/schemas/PageTextPath" }
+        expectedDraftUpdatedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            The `draftUpdatedAt` the editor loaded; leave out (or `null`) only if it was `null`. Strict: a
+            missing or unreadable value while the page has a draft is `409 edit_conflict`.
+
+    AdminPageTextSummary:
+      type: object
+      required: [path, hasDraft, draftUpdatedAt, draftUpdatedBy, publishedAt, publishedBy]
+      properties:
+        path: { $ref: "#/components/schemas/PageTextPath" }
+        hasDraft: { type: boolean, description: The draft differs from the published text }
+        draftUpdatedAt: { type: string, format: date-time, nullable: true }
+        draftUpdatedBy: { type: string, nullable: true, description: The person's name }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        publishedBy: { type: string, nullable: true, description: The person's name }
+
+    AdminPageText:
+      allOf:
+        - $ref: "#/components/schemas/AdminPageTextSummary"
+        - type: object
+          required: [site, draft, published]
+          properties:
+            site: { $ref: "#/components/schemas/PageTextSiteValue" }
+            draft: { $ref: "#/components/schemas/PageTextValues" }
+            published: { $ref: "#/components/schemas/PageTextValues" }
+
+    PageTextVersion:
+      type: object
+      required: [id, publishedAt, publishedBy, note]
+      properties:
+        id: { type: string, example: GXV-00012 }
+        publishedAt: { type: string, format: date-time }
+        publishedBy: { type: string, nullable: true, description: The person's name }
+        note: { type: string, nullable: true, maxLength: 200 }
 
     ContentRedirectRule:
       type: object
