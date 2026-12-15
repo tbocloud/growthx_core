@@ -1,19 +1,24 @@
-"""Public website content for the six marketing sites' servers: SEO settings (content.site) and the
-blog (content.posts, content.post, content.sitemap).
+"""Public website content for the six marketing sites' servers: SEO settings (content.site), the
+blog (content.posts, content.post, content.sitemap) and the product sites' page text
+(content.page_texts, and content.page_texts_draft for previews, behind the product server's own key).
 
 Live posts only: `published`, or `scheduled` once `published_at` has passed, and only while the
 site's blog is on. Editors work in Core desk or the /content portal. Images are on the media host (S3).
 """
 
+import hashlib
+
 import frappe
 from frappe.utils import now_datetime
 
+from growthx_core import page_text as pt
 from growthx_core import website_content as wc
 from growthx_core.api.v1._core import (
 	ApiError,
 	RateLimit,
 	endpoint,
 	get_str,
+	has_product_web_key,
 	iso,
 	not_found,
 	page_meta,
@@ -23,8 +28,9 @@ from growthx_core.api.v1._core import (
 )
 
 POSTS_PAGE_SIZE = 12
-# Visitors' requests reach Core through the sites' servers, which send the web key and are not limited.
-PUBLIC_LIMIT = RateLimit(60, 60, skip_with_web_key=True)
+# Visitors' requests reach Core through the sites' servers, which send the web key (or, for the
+# product sites, the product server's key) and are not limited.
+PUBLIC_LIMIT = RateLimit(60, 60, skip_with_web_key=True, skip_with_product_key=True)
 
 SUMMARY_FIELDS = [
 	"slug",
@@ -158,6 +164,55 @@ def site():
 		],
 		"redirects": [],  # redirects come in a later step
 		"version": wc.site_version(slug),
+	}
+
+
+@endpoint(auth=False, rate_limit=PUBLIC_LIMIT)
+def page_texts():
+	"""A product site's published page text: every page with published values, in one call."""
+	return _page_texts(_page_text_site(query()), "published", "published_at")
+
+
+@endpoint(auth=False, rate_limit=PUBLIC_LIMIT)
+def page_texts_draft():
+	"""The drafts, for a site in preview mode. Only the product server's own key opens it. A page
+	without a draft is left out, so the site shows its built-in text (the preview of "back to original")."""
+	if not has_product_web_key():
+		raise ApiError(403, "forbidden", "This endpoint is for the GrowthX website's server only.")
+	return _page_texts(_page_text_site(query()), "draft", "draft_updated_at")
+
+
+def _page_text_site(data) -> str:
+	"""Page text is for the product sites only (not `growthx`, which content.site accepts)."""
+	site = get_str(data, "site", required=True, label="Site")
+	if site not in pt.SITES:
+		raise ApiError(404, "site_not_found", "Unknown site.")
+	return site
+
+
+def _page_texts(site: str, values_field: str, stamp_field: str) -> dict:
+	"""`values_field` / `stamp_field` are fixed column names: published / published_at or
+	draft / draft_updated_at. `version` changes when a record gets a new stamp or is removed."""
+	rows = frappe.get_all(
+		pt.PAGE_TEXT,
+		filters={"site": site, values_field: ("is", "set")},
+		fields=["path", values_field],
+		order_by="path asc",
+	)
+	pages = {}
+	for r in rows:
+		values = pt.loads(r[values_field])
+		if values:  # an empty value means the site's built-in text
+			pages[r.path] = values
+	stamp = frappe.db.sql(
+		f"""select count(*), max(`{stamp_field}`) from `tab{pt.PAGE_TEXT}`
+		where site=%s and `{stamp_field}` is not null""",
+		site,
+	)[0]
+	return {
+		"site": site,
+		"pages": pages,
+		"version": hashlib.sha256(repr(tuple(stamp)).encode()).hexdigest()[:16],
 	}
 
 

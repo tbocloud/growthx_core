@@ -79,9 +79,11 @@ tags:
       (`admin.content_posts`/`content_post`/`save_content_post`/`delete_content_post`, `admin.content_sites`,
       `admin.update_content_site`, `admin.content_pages`, `admin.save_content_page`, `admin.delete_content_page`),
       and product-site page text (`admin.page_texts`, `page_text`, `save_page_text_draft`, `publish_page_text`,
-      `page_text_versions`, `restore_page_text_version`, `discard_page_text_draft`).
+      `page_text_versions`, `restore_page_text_version`, `discard_page_text_draft`), which the product sites read
+      with `content.page_texts` (published) and, in preview mode, `content.page_texts_draft` (drafts; only with the
+      product server's own key, see `webKey`).
       Images (`admin.upload_content_image`) are built too. Still **[PROPOSED]**: redirects and revalidate. Public `content.*` calls are for the sites'
-      servers and return live content only. `admin.*content*` calls are for /admin → Website content and take the
+      servers and return live content only (except `content.page_texts_draft`, for previews). `admin.*content*` calls are for /admin → Website content and take the
       `admin` or `content_editor` role. A `content_editor` sees these endpoints and nothing else in /admin: no
       customers, partners, payments, revenue, audit log or messages (`403 forbidden` there).
 
@@ -4304,6 +4306,78 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
+  /growthx_core.api.v1.content.page_texts:
+    get:
+      tags: [content]
+      summary: "A product site's published page text"
+      description: |
+        Every page of the site (and `_shared`) with published text, in one call. A page that is not in `pages`
+        shows the site's built-in text. Editors publish in /admin → Website content (`admin.publish_page_text`),
+        which sends the site a revalidate call for that page. `growthx` and any other site are
+        `404 site_not_found`.
+      operationId: contentPageTexts
+      x-content-phase: 2
+      x-phase: 4
+      security: [{}, { webKey: [] }]
+      parameters:
+        - name: site
+          in: query
+          required: true
+          description: A product site. `growthx` or anything else is `404 site_not_found`.
+          schema: { $ref: "#/components/schemas/PageTextSiteValue" }
+      responses:
+        "200":
+          description: The site's published page text
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ContentPageTexts" }
+        "404":
+          description: "`site_not_found`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /growthx_core.api.v1.content.page_texts_draft:
+    get:
+      tags: [content]
+      summary: "A product site's draft page text (preview mode)"
+      description: |
+        The same shape as `content.page_texts`, built from the drafts, for a site in preview mode. Only the product
+        server's own key opens it (Core's `growthx_product_web_key`, in `X-GrowthX-Web-Key`). No key, the
+        website's key or a wrong key is `403 forbidden`. A page without a draft is left out, so the preview shows
+        the site's built-in text (what "back to original" will look like once published). `version` changes when
+        a draft is saved.
+      operationId: contentPageTextsDraft
+      x-content-phase: 2
+      x-phase: 4
+      security: [{ webKey: [] }]
+      parameters:
+        - name: site
+          in: query
+          required: true
+          description: A product site. `growthx` or anything else is `404 site_not_found`.
+          schema: { $ref: "#/components/schemas/PageTextSiteValue" }
+      responses:
+        "200":
+          description: The site's draft page text
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ContentPageTexts" }
+        "403":
+          description: "`forbidden`: not the product server's key"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: "`site_not_found`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
   /growthx_core.api.v1.content.posts:
     get:
       tags: [content]
@@ -5434,9 +5508,18 @@ components:
       in: header
       name: X-GrowthX-Web-Key
       description: |
-        The websites' shared server secret (Core's `growthx_web_key`, `GROWTHX_WEB_KEY` on the sites). Optional on
-        `content.*`: with the right key those calls skip the per-IP rate limit (all six sites call Core from one
-        server address). Without it they are limited to 60 per minute per IP. Never sent from a browser.
+        A server secret. Never sent from a browser. Core accepts two keys in this header, and each opens different
+        calls:
+
+        - **The website's key** (Core's `growthx_web_key`, `GROWTHX_WEB_KEY` on the sites): optional on `content.*`,
+          where it skips the per-IP rate limit (all six sites call Core from one server address). It also makes
+          Core trust the visitor IP in `X-GrowthX-Client-IP`, and it is required by `referral.record_click`. It does
+          not open `content.page_texts_draft`.
+        - **The product server's key** (Core's `growthx_product_web_key`): optional on `content.*`, where it skips
+          the per-IP rate limit, and required by `content.page_texts_draft`. Nothing else: with it, Core ignores
+          `X-GrowthX-Client-IP`, and `referral.record_click` answers `403 forbidden`.
+
+        Without a key, `content.*` calls are limited to 60 per minute per IP.
   parameters:
     Page:
       name: page
@@ -6884,6 +6967,25 @@ components:
             maxItems: 50
             items: { type: string, maxLength: 2000 }
       example: { home.hero.title: "Hotels & Resorts, run from one screen", home.faq.items: ["One", "Two"] }
+
+    ContentPageTexts:
+      type: object
+      description: "A product site's page text by path (`content.page_texts` and `content.page_texts_draft`)."
+      required: [site, pages, version]
+      properties:
+        site: { $ref: "#/components/schemas/PageTextSiteValue" }
+        pages:
+          type: object
+          description: |
+            Path (`_shared` or `/…`) → that page's values. Only pages with text: a missing page shows the site's
+            built-in text.
+          additionalProperties: { $ref: "#/components/schemas/PageTextValues" }
+          example: { _shared: { footer.tagline: "Run your hotel from one screen" }, /pricing: { pricing.title: "Simple pricing" } }
+        version:
+          type: string
+          pattern: "^[0-9a-f]{16}$"
+          example: 3f9c2a7d1b0e4c56
+          description: Opaque. Changes when a page is published (drafts, when a draft is saved) or a record is deleted.
 
     PageTextTarget:
       type: object
