@@ -25,6 +25,7 @@ SAMPLES: dict[str, tuple[Callable[[str], Email], bool]] = {}  # id -> (builder f
 MODULES: list[str] = [  # builder modules that register samples
 	"growthx_core.emails.billing",
 	"growthx_core.emails.account",
+	"growthx_core.emails.appointments",
 ]
 
 

@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import frappe
 from frappe.utils import cint, get_system_timezone, get_time, now_datetime
 
+from growthx_core import brands
 from growthx_core.api.v1._core import (
 	ApiError,
 	RateLimit,
@@ -34,6 +35,8 @@ from growthx_core.api.v1._core import (
 	validation_error,
 	web_url,
 )
+from growthx_core.emails import appointments as appointment_emails
+from growthx_core.emails import formats, layout
 
 MAX_DAYS = 60
 DEFAULT_DAYS = 28
@@ -505,6 +508,11 @@ def _ics(appointment, cancelled=False) -> str:
 
 	# Calendar apps replace the event when the UID matches and SEQUENCE is higher.
 	sequence = int(now_datetime().timestamp()) - 1_700_000_000
+	description = (
+		f"Join: {appointment.meeting_url}"
+		if appointment.meeting_url
+		else f"No video-call link yet. Write to {brands.settings('growthx').support_email} for it."
+	)
 	lines = [
 		"BEGIN:VCALENDAR",
 		"VERSION:2.0",
@@ -518,7 +526,7 @@ def _ics(appointment, cancelled=False) -> str:
 		f"DTEND:{utc(appointment.end)}",
 		f"SUMMARY:{text('GrowthX: talk to an expert')}",
 		f"STATUS:{'CANCELLED' if cancelled else 'CONFIRMED'}",
-		f"DESCRIPTION:{text('Join: ' + appointment.meeting_url if appointment.meeting_url else 'We will email you the video link before the call.')}",
+		f"DESCRIPTION:{text(description)}",
 	]
 	if appointment.meeting_url:
 		lines.append(f"LOCATION:{text(appointment.meeting_url)}")
@@ -526,51 +534,43 @@ def _ics(appointment, cancelled=False) -> str:
 	return "\r\n".join(lines) + "\r\n"
 
 
-SUBJECTS = {
-	"booked": "Your GrowthX call is booked",
-	"rescheduled": "Your GrowthX call has a new time",
-	"cancelled": "Your GrowthX call is cancelled",
-	"assigned": "Your GrowthX call",
-	"reminder_24h": "Reminder: your GrowthX call is tomorrow",
-	"reminder_1h": "Starting soon: your GrowthX call",
-}
+def _email(appointment, kind: str, token: str | None, by: str) -> layout.Email:
+	"""The visitor's email about `kind`, in the copy deck's words, always GrowthX (appointments have no brand).
+	The time is written in the site's time zone, as stored; the expert, stored as an email address, by their
+	User's full name, else as "one of our experts"."""
+	start = appointment.start.replace(tzinfo=ZoneInfo(get_system_timezone()))
+	call = {
+		"name": (appointment.full_name or "").strip() or None,
+		"when": appointment_emails.when_label(start),
+	}
+	if kind == "cancelled":
+		return appointment_emails.appt_cancelled("growthx", **call, by_visitor=by == "Visitor")
+	call["expert"] = formats.greeting_name(appointment.expert, None)  # the User's name, never the address
+	call["meeting_url"] = appointment.meeting_url or None
+	if kind == "booked":
+		manage_url = web_url("/appointments/manage?token=" + token)
+		return appointment_emails.appt_booked("growthx", **call, manage_url=manage_url)
+	if kind == "rescheduled":
+		return appointment_emails.appt_rescheduled("growthx", **call, by_visitor=by == "Visitor")
+	builder = {
+		"assigned": appointment_emails.appt_assigned,
+		"reminder_24h": appointment_emails.appt_reminder_24h,
+		"reminder_1h": appointment_emails.appt_reminder_1h,
+	}[kind]
+	return builder("growthx", **call)
 
 
 def _notify(appointment, kind: str, token: str | None = None, by: str = "Team"):
-	"""Email the visitor (copy to the expert) about a booking change, with a calendar update.
-	Never fails the request. The manage link is only in the first email: the token is not stored."""
-	when = appointment.start.strftime("%A %d %B %Y, %I:%M %p") + f" ({get_system_timezone()})"
-	name = frappe.utils.escape_html(appointment.full_name)
-	join = (
-		f'<p><a href="{appointment.meeting_url}">Join the video call</a></p>'
-		if appointment.meeting_url
-		else "<p>We'll email you the video-call link before the call.</p>"
-	)
-	manage = (
-		f'<p>Need to change it? <a href="{web_url("/appointments/manage?token=" + token)}">Reschedule or cancel</a>.</p>'
-		if token
-		else ""
-	)
-	bodies = {
-		"booked": f"<p>Your call with a GrowthX expert is booked for <b>{when}</b>.</p>{join}{manage}<p>The calendar invite is attached.</p>",
-		"rescheduled": f"<p>Your GrowthX call is now on <b>{when}</b>.</p>{join}<p>The updated invite is attached.</p>",
-		"cancelled": (
-			"<p>Your GrowthX call has been cancelled as you asked.</p>"
-			if by == "Visitor"
-			else "<p>We're sorry — we had to cancel your GrowthX call. We'll be in touch to find a new time.</p>"
-		)
-		+ f'<p>You can <a href="{web_url("/talk-to-an-expert")}">book another time</a> whenever you like.</p>',
-		"assigned": f"<p>Your call on <b>{when}</b> is now with {frappe.utils.escape_html(appointment.expert or 'a GrowthX expert')}.</p>{join}",
-		"reminder_24h": f"<p>A reminder that your GrowthX call is tomorrow, <b>{when}</b>.</p>{join}",
-		"reminder_1h": f"<p>Your GrowthX call starts at <b>{when}</b>.</p>{join}",
-	}
+	"""Email the visitor (copy to the expert) about a booking change, with a calendar update except on the
+	reminders. Replies go to GrowthX's support inbox. Never fails the request. The manage link is only in the
+	first email: the token is not stored."""
 	cancelled = kind == "cancelled"
 	try:
-		frappe.sendmail(
-			recipients=[appointment.email],
+		layout.send(
+			"growthx",
+			_email(appointment, kind, token, by),
+			[appointment.email],
 			cc=[appointment.expert] if appointment.expert else None,
-			subject=SUBJECTS[kind],
-			message=f"<p>Hi {name},</p>{bodies[kind]}",
 			attachments=None
 			if kind.startswith("reminder")
 			else [{"fname": "growthx-call.ics", "fcontent": _ics(appointment, cancelled=cancelled)}],
