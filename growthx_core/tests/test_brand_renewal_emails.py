@@ -13,7 +13,8 @@ from typing import NamedTuple
 import frappe
 from frappe.utils import getdate, now_datetime, sha256_hash
 
-from growthx_core import accounts, brands
+from growthx_core import accounts, brands, direct
+from growthx_core.api.v1._core import ApiError
 from growthx_core.billing import renewal_emails
 from growthx_core.tests import test_brand_emails as brand_mail
 
@@ -463,3 +464,61 @@ class TestTboRenewalEmails(RenewalEmailCase):
 		self.assertEqual(
 			frappe.db.get_value("User", self.account.user, "reset_password_key"), sha256_hash(key)
 		)
+
+
+# ---------------------------------------------------------------- R6: a Direct customer's plan errors
+
+
+class TestDirectPlanErrorsBrand(RenewalEmailCase):
+	"""direct.require_assigned_plan's two messages, which only Direct customers get, name their brand."""
+
+	def _error(self, account, plan: str) -> ApiError:
+		with self.assertRaises(ApiError) as caught:
+			direct.require_assigned_plan(account.name, frappe.get_doc("GX Plan", plan))
+		return caught.exception
+
+	def _assert_errors(self, account, sub, name: str):
+		"""Paying another plan of the product, then paying after billing ended: status, code, message."""
+		error = self._error(account, brand_mail.PLAN)  # another plan of the Direct product
+		self.assertEqual(
+			(error.status, error.code, error.message, error.fields),
+			(
+				422,
+				"invalid_plan",
+				f"Your plan is set by {name}. Please contact us to change it.",
+				{"planId": "Not your plan."},
+			),
+		)
+		frappe.db.set_value("GX Subscription", sub.name, "status", "canceled")
+		error = self._error(account, DIRECT_PLAN)
+		self.assertEqual(
+			(error.status, error.code, error.message),
+			(409, "invalid_transition", f"Your billing has ended. Please contact {name}."),
+		)
+
+	def test_tbo_direct_plan_errors_name_team_back_office(self):
+		account, sub, _ = self._renewal_customer("plan-tbo", brand_mail.DIRECT, DIRECT_PLAN)
+		self.assertEqual(brands.account_brand(account.name), "tbo")
+		self.assertIsNone(direct.require_assigned_plan(account.name, frappe.get_doc("GX Plan", DIRECT_PLAN)))
+		self._assert_errors(account, sub, "Team Back Office")
+
+	def test_growthx_direct_plan_errors_unchanged(self):
+		"""Exactly today's messages: a Direct-only account with the switch off, and an account that also has a
+		GrowthX app site with the switch on."""
+		account, sub, _ = self._renewal_customer("plan-off", brand_mail.DIRECT, DIRECT_PLAN)
+		self._switch(0)
+		self._assert_errors(account, sub, "GrowthX")
+		self._switch(1)
+		account, sub, _ = self._renewal_customer("plan-mixed", brand_mail.DIRECT, DIRECT_PLAN)
+		frappe.get_doc(
+			{
+				"doctype": "GX Tenant",
+				"account": account.name,
+				"product": brand_mail.APP,
+				"origin": "provisioned",
+				"subdomain": "brand-renewal-" + frappe.generate_hash(length=10),
+				"status": "ready",
+			}
+		).insert(ignore_permissions=True)
+		self.assertEqual(brands.account_brand(account.name), "growthx")
+		self._assert_errors(account, sub, "GrowthX")

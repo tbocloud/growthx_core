@@ -81,12 +81,14 @@ def require_assigned_plan(account_name: str, plan):
 	if not sub:
 		raise validation_error({"planId": "You have no subscription for this plan."})
 	if sub.status == "canceled":
-		raise ApiError(409, "invalid_transition", "Your billing has ended. Please contact GrowthX.")
+		name = _WORDS[brands.account_brand(account_name)]["name"]  # a tbo customer is told Team Back Office
+		raise ApiError(409, "invalid_transition", f"Your billing has ended. Please contact {name}.")
 	if sub.plan != plan.name:
+		name = _WORDS[brands.account_brand(account_name)]["name"]
 		raise ApiError(
 			422,
 			"invalid_plan",
-			"Your plan is set by GrowthX. Please contact us to change it.",
+			f"Your plan is set by {name}. Please contact us to change it.",
 			fields={"planId": "Not your plan."},
 		)
 
