@@ -1,9 +1,10 @@
-"""How emails write dates, times and the reader's name (email redesign spec: 6.6 item 5, layout point 5)."""
+"""How emails write dates, times, the reader's name and the reset-link lifetime (email redesign spec: 6.6
+items 5 and 16, layout point 5)."""
 
 from datetime import date, datetime
 
 import frappe
-from frappe.utils import getdate
+from frappe.utils import cint, getdate
 
 
 def day(value: date | datetime | str) -> str:
@@ -40,3 +41,15 @@ def greeting_name(email: str | None, fallback: str | None) -> str | None:
 	if full_name and full_name.lower() != email.strip().lower():
 		return full_name
 	return (fallback or "").strip() or None
+
+
+def link_lifetime() -> str:
+	"""How long a reset or set-password link works (copy deck F-LINK-LIFE), as auth.reset_password checks it:
+	System Settings reset_password_link_expiry_duration seconds, or 24 hours when that is 0. Whole hours when
+	the seconds divide by 3600 (1 hour, 24 hours), else whole minutes (1 minute, 20 minutes)."""
+	seconds = cint(frappe.get_system_settings("reset_password_link_expiry_duration")) or 24 * 3600
+	if seconds % 3600 == 0:
+		hours = seconds // 3600
+		return "1 hour" if hours == 1 else f"{hours} hours"
+	minutes = max(1, seconds // 60)
+	return "1 minute" if minutes == 1 else f"{minutes} minutes"

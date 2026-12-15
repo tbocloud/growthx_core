@@ -8,13 +8,16 @@ from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.core.utils import html_to_plain_text
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, nowdate
 
 from growthx_core import accounts, direct
 from growthx_core.api.v1 import _core, admin, admin_direct, auth, billing, customer
 from growthx_core.billing import billing_details, payments, payu
+from growthx_core.emails import formats
 from growthx_core.provisioning import press, runner
+from growthx_core.support import support_inbox
 from growthx_core.tests import test_locks
 
 PRODUCT = "erpnext-direct-test"
@@ -138,6 +141,14 @@ def _reset_key(sendmail) -> str:
 	return re.search(r"reset-password\?key=([0-9a-f]+)", html).group(1)
 
 
+def _lines(sendmail) -> list[str]:
+	"""The plain-text part Frappe makes from the last email sent, one entry per line, whitespace collapsed."""
+	return [
+		" ".join(line.split())
+		for line in html_to_plain_text(sendmail.call_args.kwargs["message"]).splitlines()
+	]
+
+
 class TestAddDirectSite(DirectCase):
 	def test_only_admins_can_use_the_endpoints(self):
 		self._add()  # a customer exists to be the caller
@@ -194,6 +205,91 @@ class TestAddDirectSite(DirectCase):
 		self.assertTrue(accounts.has_password(user))
 		# single use
 		self.assertEqual(_call(auth.reset_password, {"key": key, "newPassword": strong + "1"})[0], 400)
+
+	def test_the_invite_is_the_copy_decks_for_each_kind_of_start(self):
+		"""core-direct-invite: due now; billing later; already paid offline, until a date or for life (the copy
+		deck's variants), from the subscription add_direct_site made. PLAN is "+ GST", so online payment is off
+		for it: the button only sets the password."""
+		self._add()
+		kwargs = self.sendmail.call_args.kwargs
+		self.assertEqual(kwargs["subject"], "Pay for your ERPNext site on GrowthX")
+		self.assertEqual(kwargs["reply_to"], support_inbox())
+		self.assertIs(kwargs["now"], True)
+		text = _lines(self.sendmail)
+		for line in (
+			"PENDING PAYMENT",
+			"Your ERPNext site is awaiting payment",
+			"Hello Asha Nair,",
+			f"Your ERPNext site {SITE} is now billed through GrowthX.",
+			"Your first payment of ₹ 1,000.00 + 18% GST is due today.",
+			f"Site: {SITE}",
+			"Plan: Direct Monthly, billed monthly",
+			f"Due date: {formats.day(nowdate())}",
+			"Sign-in email: asha@acme-traders.example.com",
+			"Total due ₹ 1,000.00 + 18% GST",
+			"Set password",
+		):
+			self.assertIn(line, text)
+
+		start = add_days(nowdate(), 20)
+		self._add(site="later.example.com", email="later@example.com", phone="9844444444", billingStart=start)
+		self.assertIn(
+			f"Your first payment of ₹ 1,000.00 + 18% GST is due on {formats.day(start)}. You can pay any time"
+			" before then.",
+			_lines(self.sendmail),
+		)
+
+		_, body = self._add(
+			site="paid.example.com",
+			email="paid@example.com",
+			phone="9855555555",
+			paidOffline={"reference": "UTR-7", "amount": 118000, "paidOn": nowdate()},
+		)
+		until = formats.day(
+			frappe.db.get_value("GX Subscription", self._tenant(body).subscription, "current_period_end")
+		)
+		self.assertEqual(
+			self.sendmail.call_args.kwargs["subject"], "Set your GrowthX password for your ERPNext site"
+		)
+		text = _lines(self.sendmail)
+		for line in (
+			"PAID",
+			"Your payment is recorded",
+			f"We've recorded your payment, so there's nothing to pay now. Your plan runs until {until}.",
+			f"Paid until: {until}",
+			"Set your password with the button below, so you can sign in with paid@example.com.",
+			"Set password",
+		):
+			self.assertIn(line, text)
+		self.assertFalse([line for line in text if line.startswith("Total due")])
+
+		self._add(
+			site="life.example.com",
+			email="life@example.com",
+			phone="9866666666",
+			plan=LIFETIME,
+			paidOffline={"reference": "UTR-8", "amount": 150000, "paidOn": nowdate()},
+		)
+		text = _lines(self.sendmail)
+		self.assertIn(
+			"We've recorded your payment, so there's nothing to pay now. Your plan is paid for life.", text
+		)
+		self.assertIn("Plan: Direct Lifetime, one-time payment", text)
+		self.assertFalse([line for line in text if line.startswith("Paid until")])
+
+	def test_the_invite_offers_paying_when_online_payment_is_open(self):
+		frappe.db.set_single_value("GX Billing Settings", "online_payments", 1)
+		frappe.db.set_value("GX Plan", PLAN, "gst_included", 1)
+		self._add()
+		text = _lines(self.sendmail)
+		for line in (
+			"Your ERPNext site is ready for payment",
+			"Your first payment of ₹ 1,000.00 incl. GST is due today.",
+			"First set your password with the button below. Then sign in with asha@acme-traders.example.com and"
+			" pay on your billing page, securely on PayU by card, UPI or net banking.",
+			"Set password and pay",
+		):
+			self.assertIn(line, text)
 
 	def test_a_plan_without_gst_included_warns_that_online_payment_wont_work(self):
 		status, body = self._add()
@@ -687,8 +783,12 @@ class TestDirectBilling(DirectCase):
 		self.assertEqual((status, body), (200, {"sent": True, "to": self.email}))
 		kwargs = self.sendmail.call_args.kwargs
 		self.assertEqual(kwargs["recipients"], [self.email])
+		self.assertEqual(kwargs["subject"], f"Your GrowthX payment for {SITE}")
 		self.assertIn("/customer/billing", kwargs["message"])
 		self.assertIn("reset-password?key=", kwargs["message"])  # no password yet
+		text = _lines(self.sendmail)
+		self.assertIn(f"Due date: {formats.day(nowdate())}", text)  # day 0 of a "due now" subscription
+		self.assertIn("Open billing page", text)  # PLAN is "+ GST": not payable online
 		self.assertTrue(
 			frappe.db.exists(
 				"GX Audit Log", {"action": "tenant.send_payment_link", "reference_name": self.tenant.name}

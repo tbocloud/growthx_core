@@ -27,6 +27,13 @@ from growthx_core.tests import test_locks
 PRODUCT = "test-renewals"
 PLAN = "test-renewals-month"
 YEARLY = "test-renewals-year"
+# The copy deck's payment lines (S-PAY-OFF starts with NOT_OPEN; S-PAY-ON, S-PAY-ON-PLAN)
+NOT_OPEN = "Online payment isn't open yet."
+PAY_ON = "Open your billing page with the button below, sign in and pay securely on PayU by card, UPI or net banking."
+PAY_ON_PLAN = (
+	"Open your billing page with the button below, sign in, choose a plan and pay securely on PayU by card, UPI"
+	" or net banking."
+)
 
 
 class RecordingPressClient(press.FakePressClient):
@@ -1136,44 +1143,42 @@ class TestRenewalJob(RenewalsCase):
 			offline["recipients"], [frappe.db.get_value("GX Account", sub.account, "contact_email")]
 		)
 		plan = frappe.get_doc("GX Plan", PLAN)
+		message = html.unescape(offline["message"])
 		for text in (
-			"Renewals Co",
+			"Hello Renewals,",  # the account's user's name (copy deck {name})
 			tenant.site_url.removeprefix("https://"),
-			plan.plan_name,
+			f"{plan.plan_name}, billed monthly",
 			payments.plan_price(plan),
+			"Renewals, Monthly plan (1 month)",  # the invoice line, with the period
 			"26 Dec 2026",
 			web_url("/customer/billing"),
-			renewal_emails.NOT_OPEN_YET,
+			NOT_OPEN,
 		):
-			self.assertIn(text, offline["message"])
-		self.assertNotIn("Pay now", offline["message"])
-		self.assertNotIn("bank", offline["message"].lower())
+			self.assertIn(text, message)
+		self.assertNotIn("Renew now", message)
+		self.assertNotIn("bank", message.lower())
 		# online payment on, but an old row is still "+ GST" (no save can make one now): PayU can't take
 		# it, so online payment isn't open for it either (bank transfer is paused)
 		frappe.db.set_value("GX Plan", PLAN, "gst_included", 0)
 		self._settings(online_payments=1)
 		self._run("2026-12-23 10:00:00")
-		plus_gst = self.sendmail.call_args.kwargs["message"]
-		self.assertIn(renewal_emails.NOT_OPEN_YET, plus_gst)
-		self.assertNotIn("Pay now", plus_gst)
+		plus_gst = html.unescape(self.sendmail.call_args.kwargs["message"])
+		self.assertIn(NOT_OPEN, plus_gst)
+		self.assertNotIn("Renew now", plus_gst)
 		self.assertNotIn("bank transfer", plus_gst)
 		frappe.db.set_value("GX Plan", PLAN, "gst_included", 1)
 		self._run("2026-12-25 10:00:00")
-		online = self.sendmail.call_args.kwargs["message"]
-		self.assertIn("Pay now", online)
+		online = html.unescape(self.sendmail.call_args.kwargs["message"])
+		self.assertIn(">Renew now<", online)
+		self.assertIn(PAY_ON, online)
 		self.assertNotIn("bank transfer", online)
-		self.assertNotIn(renewal_emails.NOT_OPEN_YET, online)
+		self.assertNotIn(NOT_OPEN, online)
 
 	def test_no_bank_transfer_wording_while_online_payment_is_off(self):
 		"""Bank transfer is paused (28 Nov 2026): while online payment is off, every renewal email that asks for
-		payment says it isn't open yet and whom to ask; with it on, the Pay now wording is as before."""
-		sentence = (
-			"Online payment isn't open yet. We'll email you when it is. Questions: support@tbogrowthx.com"
-		)
-		pay_now = (
-			f'<a href="{web_url("/customer/billing")}">Open your billing page</a>, sign in and press'
-			" <b>Pay now</b>. You pay securely on PayU with a card, UPI or net banking."
-		)
+		payment says it isn't open yet and whom to ask, with no pay button and no promise of a later email
+		(spec 6.2); with it on, it offers paying on PayU."""
+		sentence = f"Online payment isn't open yet. If you have any questions, write to {support_inbox()}."
 		frappe.db.set_value("GX Plan", PLAN, "gst_included", 1)
 		account, sub, tenant = self._gx_customer("active", current_period_end="2026-12-26")
 		dates = {
@@ -1188,20 +1193,22 @@ class TestRenewalJob(RenewalsCase):
 		def email(kind):
 			self.assertTrue(renewal_emails.send(sub, tenant, account, kind, None, dates), kind)
 			message = self.sendmail.call_args.kwargs["message"]
-			return message, html.unescape(re.sub(r"<[^>]+>", "", message))
+			return message, " ".join(html.unescape(re.sub(r"<[^>]+>", " ", message)).split())
 
 		self._settings(online_payments=0)
 		for kind in asking:
 			message, text = email(kind)
 			self.assertIn(sentence, text, kind)
-			self.assertIn('href="mailto:support@tbogrowthx.com"', message, kind)
+			self.assertIn("Open billing page", text, kind)
+			self.assertNotIn("email you", text, kind)
 			self.assertNotIn("bank", message.lower(), kind)
 			self.assertNotIn("Pay now", message, kind)
 		self._settings(online_payments=1)
 		for kind in asking:
 			message, text = email(kind)
-			self.assertIn(pay_now, message, kind)
-			self.assertNotIn(renewal_emails.NOT_OPEN_YET, text, kind)
+			self.assertIn(PAY_ON_PLAN if kind.startswith("trial_") else PAY_ON, text, kind)
+			self.assertNotIn(NOT_OPEN, text, kind)
+			self.assertNotIn("Open billing page", text, kind)
 			self.assertNotIn("bank transfer", message, kind)
 
 	# ---------------------------------------------------------------- fix round 1
@@ -1509,8 +1516,10 @@ class TestRenewalJob(RenewalsCase):
 		# a final notice now, naming a day at least two days on; nobody suspended yet
 		self.assertEqual(self._emails(paid), [("paid_expired", 0), ("paid_final", 5)])
 		self.assertEqual(self._emails(trial), [("trial_reminder", -1), ("trial_reminder", -1)])
-		self.assertTrue(any("suspended on <b>23 Dec 2026</b>" in m for m in self._messages()))
-		self.assertTrue(any("from <b>22 Dec 2026</b> it is paused" in m for m in self._messages()))
+		self.assertTrue(any("will be suspended on 23 Dec 2026" in m for m in self._messages()))
+		self.assertTrue(
+			any("your site is paused from 22 Dec 2026 until you do" in m for m in self._messages())
+		)
 		for sub in (paid, trial):
 			self.assertEqual(
 				getdate(frappe.db.get_value("GX Subscription", sub.name, "final_warning_on")),

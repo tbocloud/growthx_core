@@ -1,12 +1,18 @@
 """Brand-aware emails: the password reset, the Direct invite and payment link, the support-ticket emails and
 the contact form; /pay_for_site's redirect; the footer patch (System Settings → the default Email Account).
 
-The GrowthX golden checks pin today's exact subject and message for a growthx account, and for a Direct-only
-account while the tbo switch is off. For a tbo account, the customer's emails come from Team Back Office
-(sender, reply-to, wording, portal links only) and the team's alerts go to the TBO inbox; those alerts keep
-their links to the GrowthX admin, which only staff use (spec 6.3). frappe.sendmail is patched: nothing is
-ever sent."""
+The GrowthX golden checks pin the exact email for a growthx account, and for a Direct-only account while the
+tbo switch is off: today's subject and message, or for the emails in the new layout (the Direct invite and
+payment link) the copy deck's text (docs/superpowers/plans/2026-12-15-email-copy.md), as `deck` writes an
+Email, sent as layout.render of it. For a tbo account, the customer's emails come from Team Back Office
+(sender, reply-to, wording, links on the portal or Team Back Office's own footer links only) and the team's
+alerts go to the TBO inbox; those alerts keep their links to the GrowthX admin, which only staff use
+(spec 6.3). frappe.sendmail is patched: nothing is ever sent.
 
+The billing email builders (emails/billing.py) are checked against the copy deck for both brands with the
+deck's sample values, every variant included."""
+
+import html
 import io
 import json
 import re
@@ -15,14 +21,18 @@ from unittest.mock import patch
 
 import frappe
 from frappe.cache_manager import clear_defaults_cache
+from frappe.core.utils import html_to_plain_text
 from frappe.email.email_body import get_footer
 from frappe.tests import IntegrationTestCase
-from frappe.utils import cint, sha256_hash
+from frappe.utils import cint, nowdate, sha256_hash
+from markupsafe import Markup
 
 from growthx_core import accounts, brands, direct
 from growthx_core import support as rules
 from growthx_core.api.v1 import _core, auth, contact
 from growthx_core.billing import pay_for_site, site_sync
+from growthx_core.emails import billing, formats, layout
+from growthx_core.emails.layout import Email
 from growthx_core.setup import install
 
 DIRECT = "erpnext-direct-test"  # a Direct product: an account with only these sites is `tbo`
@@ -40,11 +50,149 @@ CONTACT = "Asha Nair"
 SITE = "acme-erp.example.com"
 STAFF = "gx-brand-mail-staff@example.com"
 VISITOR = "asha@sun.example.com"
+# The tbo layout's own links besides the portal (its logo links to PORTAL): the footer's company, privacy
+# policy and Contact us (the global constraints' footer).
+TBO_FOOTER_LINKS = {
+	"https://teambackoffice.com",
+	"https://teambackoffice.com/privacy-policy",
+	f"mailto:{TBO_INBOX}",
+}
+LINK_SECONDS = 86400  # System Settings reset_password_link_expiry_duration in these tests, unless a test says
+PRICE = "₹ 1,000.00 incl. GST"  # PLAN's price (GST included: payable online once online payment is on)
+GX_ITEM = f"{DIRECT}, Direct Monthly plan (1 month)"  # PLAN's line on a growthx invoice (its product's name)
+
+# The copy deck's brand values (section 1.1) and shared lines (section 3)
+WEB = {"growthx": GROWTHX_WEB, "tbo": PORTAL}
+INBOX = {"growthx": GX_INBOX, "tbo": TBO_INBOX}
+PRODUCT = {"growthx": "GrowthX", "tbo": "TBO Cloud"}
+PAY_ON = "Open your billing page with the button below, sign in and pay securely on PayU by card, UPI or net banking."
+PAY_ON_PLAN = (
+	"Open your billing page with the button below, sign in, choose a plan and pay securely on PayU by card, UPI"
+	" or net banking."
+)
+
+
+def pay_off(brand: str) -> str:
+	"""S-PAY-OFF"""
+	return f"Online payment isn't open yet. If you have any questions, write to {INBOX[brand]}."
+
+
+def pw_new(link: str, lifetime: str) -> str:
+	"""S-PW-NEW"""
+	return (
+		f"You haven't set a password yet: [set your password]({link}) first, so you can sign in. The link works"
+		f" once and expires in {lifetime}."
+	)
+
+
+def pw_recent(brand: str) -> str:
+	"""S-PW-RECENT"""
+	return (
+		"You haven't set a password yet. Use the link in our earlier email, or if it has expired, get a new one"
+		f" with [Forgot password]({WEB[brand]}/forgot-password)."
+	)
 
 
 def _key(text: str) -> str:
 	"""The text with each set-password key replaced by KEY (a key is random)."""
 	return re.sub(r"key=[0-9a-f]+", "key=KEY", text)
+
+
+_LINK = re.compile(r'<a\b[^>]*?\bhref="([^"]*)"[^>]*>(.*?)</a>')
+
+
+def _paragraph(value) -> str:
+	"""A paragraph as the copy deck writes it: plain text, with a link as [text](url)."""
+	if isinstance(value, Markup):
+		return html.unescape(_LINK.sub(lambda m: f"[{m.group(2)}]({m.group(1)})", str(value)))
+	return value
+
+
+def deck(email: Email) -> dict:
+	"""An Email as the copy deck writes it: every part, links as [text](url), details rows as "Label: value"
+	(a row without a value is left out, as the layout leaves it out), set-password keys as KEY."""
+	button = email.button
+	return {
+		"subject": email.subject,
+		"label": email.label,
+		"tone": email.tone,
+		"title": email.title,
+		"greeting": email.greeting_name,
+		"intro": [_paragraph(line) for line in email.intro],
+		"details_heading": email.details_heading,
+		"details": [f"{label}: {value}" for label, value in email.details if value is not None],
+		"items": [(item.name, item.qty, item.price, item.total) for item in email.items],
+		"total": email.total,
+		"button": (button.label, _key(button.url), button.pay) if button else None,
+		"closing": [_key(_paragraph(line)) for line in email.closing],
+	}
+
+
+def lines(email: Email, brand: str) -> list[str]:
+	"""The plain-text part Frappe makes from the rendered email, one entry per line, whitespace collapsed."""
+	return [" ".join(line.split()) for line in html_to_plain_text(layout.render(brand, email)).splitlines()]
+
+
+# ---------------------------------------------------------------- the copy deck's Direct emails
+
+
+def gx_invite(email):
+	"""core-direct-invite for the test customer: due today, online payment off."""
+	return {
+		"subject": "Pay for your ERPNext site on GrowthX",
+		"label": "PENDING PAYMENT",
+		"tone": "attention",
+		"title": "Your ERPNext site is awaiting payment",
+		"greeting": CONTACT,
+		"intro": [
+			"Your ERPNext site acme-erp.example.com is now billed through GrowthX.",
+			f"Your first payment of {PRICE} is due today.",
+		],
+		"details_heading": "Payment details",
+		"details": [
+			"Site: acme-erp.example.com",
+			"Plan: Direct Monthly, billed monthly",
+			f"Amount: {PRICE}",
+			f"Due date: {formats.day(nowdate())}",
+			f"Sign-in email: {email}",
+		],
+		"items": [(GX_ITEM, 1, PRICE, PRICE)],
+		"total": ("Total due", PRICE),
+		"button": ("Set password", "https://tbogrowthx.com/reset-password?key=KEY", False),
+		"closing": [
+			f"First set your password with the button below, so you can sign in with {email}. Online payment"
+			" isn't open yet. If you have any questions, write to support@tbogrowthx.com.",
+			"The link works once and expires in 24 hours. After that, use"
+			" [Forgot password](https://tbogrowthx.com/forgot-password) to get a new one.",
+		],
+	}
+
+
+def gx_payment_link():
+	"""core-payment-link for the test customer, who has no password yet: due today, online payment off."""
+	return {
+		"subject": "Your GrowthX payment for acme-erp.example.com",
+		"label": "PENDING PAYMENT",
+		"tone": "attention",
+		"title": "Your plan is awaiting payment",
+		"greeting": CONTACT,
+		"intro": ["Here are the payment details for your GrowthX plan for acme-erp.example.com."],
+		"details_heading": "Payment details",
+		"details": [
+			"Site: acme-erp.example.com",
+			"Plan: Direct Monthly, billed monthly",
+			f"Amount: {PRICE}",
+			f"Due date: {formats.day(nowdate())}",
+		],
+		"items": [(GX_ITEM, 1, PRICE, PRICE)],
+		"total": ("Total due", PRICE),
+		"button": ("Open billing page", "https://tbogrowthx.com/customer/billing", False),
+		"closing": [
+			"You haven't set a password yet: [set your password](https://tbogrowthx.com/reset-password?key=KEY)"
+			" first, so you can sign in. The link works once and expires in 24 hours.",
+			"Online payment isn't open yet. If you have any questions, write to support@tbogrowthx.com.",
+		],
+	}
 
 
 # ---------------------------------------------------------------- today's GrowthX emails
@@ -59,39 +207,6 @@ def gx_reset(email):
 			'<p><a href="https://tbogrowthx.com/reset-password?key=KEY">Choose a new password</a>.'
 			" The link works once and expires in 24 hours.</p>"
 			"<p>If you didn't ask for this, you can ignore this email.</p>"
-		),
-	}
-
-
-def gx_invite(email):
-	return {
-		"recipients": [email],
-		"subject": "Pay for your ERPNext site on GrowthX",
-		"message": (
-			"<p>Hello Acme Traders,</p>"
-			"<p>Your ERPNext site <b>acme-erp.example.com</b> is now billed through GrowthX"
-			" (Direct Monthly).</p>"
-			'<p><a href="https://tbogrowthx.com/reset-password?key=KEY">Set your password</a> to sign in'
-			" to your GrowthX dashboard and pay securely with PayU. The link works once and expires in"
-			" 24 hours; after that, use"
-			' <a href="https://tbogrowthx.com/forgot-password">Forgot password</a>.</p>'
-			f"<p>Sign in at https://tbogrowthx.com/login with {email}.</p>"
-		),
-	}
-
-
-def gx_payment_link(email):
-	return {
-		"recipients": [email],
-		"subject": "Your GrowthX payment link",
-		"message": (
-			"<p>Hello Acme Traders,</p>"
-			"<p>Your payment for <b>acme-erp.example.com</b> (Direct Monthly) is due.</p>"
-			'<p><a href="https://tbogrowthx.com/customer/billing">Open your billing page</a>, sign in and'
-			" press <b>Pay now</b>. You pay securely on PayU with a card, UPI or net banking.</p>"
-			"<p>You have not set a password yet:"
-			' <a href="https://tbogrowthx.com/reset-password?key=KEY">set it here</a>'
-			" (the link works once and expires in 24 hours).</p>"
 		),
 	}
 
@@ -181,10 +296,27 @@ class BrandEmailCase(IntegrationTestCase):
 		self._switch(1)
 		self.conf = patch.dict(frappe.local.conf, {"growthx_web_url": GROWTHX_WEB})
 		self.conf.start()
+		frappe.db.set_single_value("GX Billing Settings", "online_payments", 0)
 		self.mail = patch.object(frappe, "sendmail")
 		self.sendmail = self.mail.start()
+		# What layout.send was given (brand, Email): the senders' Email, sent through the real layout.send.
+		self.layout_patch = patch.object(layout, "send", wraps=layout.send)
+		self.layout_send = self.layout_patch.start()
+		# The reset-link lifetime the emails state (copy deck F-LINK-LIFE), whatever this site has.
+		self.link_seconds = LINK_SECONDS
+		real = frappe.get_system_settings
+		self.settings_patch = patch.object(
+			frappe,
+			"get_system_settings",
+			side_effect=lambda key: (
+				self.link_seconds if key == "reset_password_link_expiry_duration" else real(key)
+			),
+		)
+		self.settings_patch.start()
 
 	def tearDown(self):
+		self.settings_patch.stop()
+		self.layout_patch.stop()
 		self.mail.stop()
 		self.conf.stop()
 		frappe.set_user("Administrator")
@@ -232,16 +364,40 @@ class BrandEmailCase(IntegrationTestCase):
 		self.assertEqual(response.status_code, 202)
 		return self._sent()
 
-	def _invite(self, user, account) -> dict:
+	def _billed(self, account, **fields):
+		"""The account's tenant, billed on PLAN by a new GX Subscription: "due now" (past_due, due today)
+		unless `fields` say otherwise."""
+		tenant = frappe.get_doc("GX Tenant", {"account": account.name})
+		sub = frappe.get_doc(
+			{
+				"doctype": "GX Subscription",
+				"account": account.name,
+				"plan": PLAN,
+				"tenant": tenant.name,
+				"status": "past_due",
+				"due_date": nowdate(),
+				**fields,
+			}
+		).insert(ignore_permissions=True)
+		tenant.db_set("subscription", sub.name)
+		return tenant
+
+	def _invite(self, user, account, **fields) -> dict:
+		tenant = self._billed(account, **fields)
 		self.sendmail.reset_mock()
-		self.assertTrue(direct.send_invite(account, SITE, frappe.get_doc("GX Plan", PLAN), user))
+		self.assertTrue(direct.send_invite(account, SITE, frappe.get_doc("GX Plan", PLAN), user, tenant))
 		return self._sent()
 
-	def _payment_link(self, user, account) -> dict:
+	def _payment_link(self, user, account, with_password: bool = True, **fields) -> dict:
+		tenant = self._billed(account, **fields)
 		self.sendmail.reset_mock()
 		plan = frappe.get_doc("GX Plan", PLAN)
-		self.assertTrue(direct.send_payment_link(account, SITE, plan, user, with_password=True))
+		self.assertTrue(direct.send_payment_link(account, SITE, plan, user, with_password, tenant))
 		return self._sent()
+
+	def _email(self) -> Email:
+		"""The Email the last layout.send sent."""
+		return self.layout_send.call_args.args[1]
 
 	def _new_ticket(self, user, account):
 		"""(ticket, the new-ticket alert)."""
@@ -307,9 +463,26 @@ class BrandEmailCase(IntegrationTestCase):
 		if "reply_to" not in expected:
 			self.assertIsNone(kwargs.get("reply_to"))
 
+	def assertLayoutEmail(self, kwargs: dict, brand: str, expected: dict):
+		"""The copy deck's email (`expected`, as `deck` writes it), sent in the brand's layout: frappe.sendmail
+		got layout.render of it as the whole message, with the brand's images, sender and Reply-To its support
+		inbox."""
+		sent_brand, email, recipients = self.layout_send.call_args.args[:3]
+		self.assertEqual(sent_brand, brand)
+		self.assertEqual(deck(email), expected)
+		self.assertEqual(kwargs["recipients"], recipients)
+		self.assertEqual(kwargs["subject"], email.subject)
+		self.assertEqual(kwargs["message"], layout.render(brand, email))
+		self.assertEqual((kwargs["raw_html"], kwargs["add_css"]), (True, False))
+		self.assertEqual(kwargs["inline_images"], layout.images(brand))
+		self.assertEqual(kwargs["reply_to"], INBOX[brand])
+		if brand == "growthx":
+			self.assertIsNone(kwargs.get("sender"))  # the default outgoing Email Account, as before
+
 
 class TestGrowthXEmailsUnchanged(BrandEmailCase):
-	"""A growthx account (a GrowthX app site) with the tbo switch on: every email is exactly today's."""
+	"""A growthx account (a GrowthX app site) with the tbo switch on: every email is exactly today's, or for
+	the Direct invite and payment link exactly the copy deck's."""
 
 	def setUp(self):
 		super().setUp()
@@ -320,10 +493,138 @@ class TestGrowthXEmailsUnchanged(BrandEmailCase):
 		self.assertGolden(self._forgot_password(self.email), gx_reset(self.email))
 
 	def test_growthx_send_invite_golden(self):
-		self.assertGolden(self._invite(self.user, self.account), gx_invite(self.email))
+		kwargs = self._invite(self.user, self.account)
+		self.assertEqual(kwargs["recipients"], [self.email])
+		self.assertIs(kwargs["now"], True)  # at once: the admin sees whether it went
+		self.assertLayoutEmail(kwargs, "growthx", gx_invite(self.email))
 
 	def test_growthx_send_payment_link_golden(self):
-		self.assertGolden(self._payment_link(self.user, self.account), gx_payment_link(self.email))
+		kwargs = self._payment_link(self.user, self.account)
+		self.assertEqual(kwargs["recipients"], [self.email])
+		self.assertIs(kwargs["now"], True)
+		self.assertLayoutEmail(kwargs, "growthx", gx_payment_link())
+
+	def test_growthx_direct_emails_with_online_payment(self):
+		"""F-ONLINE: online payment on (GX Billing Settings) and a plan payable online (GST included) offer
+		paying; either one missing doesn't."""
+		frappe.db.set_single_value("GX Billing Settings", "online_payments", 1)
+		self._payment_link(self.user, self.account)
+		paying = deck(self._email())
+		self.assertEqual(
+			(paying["title"], paying["button"], paying["closing"][-1]),
+			("Your plan is ready for payment", ("Pay now", f"{GROWTHX_WEB}/customer/billing", True), PAY_ON),
+		)
+		# an old row still priced "+ GST" (no save can make one now): PayU can't take it
+		frappe.db.set_value("GX Plan", PLAN, "gst_included", 0)
+		self._payment_link(self.user, self.account)
+		plus_gst = deck(self._email())
+		self.assertEqual(plus_gst["button"][0], "Open billing page")
+		self.assertIn("Amount: ₹ 1,000.00 + 18% GST", plus_gst["details"])
+		frappe.db.set_value("GX Plan", PLAN, "gst_included", 1)
+		self._invite(self.user, self.account)
+		invite = deck(self._email())
+		self.assertEqual(
+			(invite["title"], invite["button"]),
+			(
+				"Your ERPNext site is ready for payment",
+				("Set password and pay", "https://tbogrowthx.com/reset-password?key=KEY", True),
+			),
+		)
+		self.assertEqual(
+			invite["closing"][0],
+			f"First set your password with the button below. Then sign in with {self.email} and pay on your"
+			" billing page, securely on PayU by card, UPI or net banking.",
+		)
+		frappe.db.set_single_value("GX Billing Settings", "online_payments", 0)
+		self._invite(self.user, self.account)
+		self.assertEqual(deck(self._email())["button"][0], "Set password")
+
+	def test_direct_email_variants_from_the_subscription(self):
+		"""The invite says what the subscription says: billing later (trialing, due later), already paid offline
+		(active, until its period end, or for life); the payment link has a due date only when the renewal
+		timeline has one, and the password line only without a password."""
+		later = frappe.utils.add_days(nowdate(), 20)
+		self._invite(self.user, self.account, status="trialing", due_date=later, trial_ends_at=later)
+		invite = deck(self._email())
+		self.assertEqual(
+			invite["intro"][1],
+			f"Your first payment of {PRICE} is due on {formats.day(later)}. You can pay any time before then.",
+		)
+		self.assertIn(f"Due date: {formats.day(later)}", invite["details"])
+
+		self._invite(self.user, self.account, status="active", due_date=None, current_period_end=later)
+		paid = deck(self._email())
+		self.assertEqual(
+			(paid["subject"], paid["label"], paid["tone"], paid["title"], paid["items"], paid["total"]),
+			(
+				"Set your GrowthX password for your ERPNext site",
+				"PAID",
+				"success",
+				"Your payment is recorded",
+				[],
+				None,
+			),
+		)
+		self.assertEqual(
+			paid["intro"][1],
+			"We've recorded your payment, so there's nothing to pay now. Your plan runs until"
+			f" {formats.day(later)}.",
+		)
+		self.assertIn(f"Paid until: {formats.day(later)}", paid["details"])
+
+		# the payment link: the due date is day 0 of the renewal timeline; a password: no password line
+		self._payment_link(self.user, self.account, with_password=False, due_date=later)
+		link = deck(self._email())
+		self.assertIn(f"Due date: {formats.day(later)}", link["details"])
+		self.assertEqual(link["closing"], [pay_off("growthx")])
+		self.assertNotIn("reset-password", self.sendmail.call_args.kwargs["message"])
+
+		frappe.db.set_value("GX Plan", PLAN, "billing_interval", "one_time")
+		self._invite(self.user, self.account, status="active", due_date=None)
+		lifetime = deck(self._email())
+		self.assertEqual(
+			lifetime["intro"][1],
+			"We've recorded your payment, so there's nothing to pay now. Your plan is paid for life.",
+		)
+		self.assertEqual(
+			lifetime["details"],
+			[
+				"Site: acme-erp.example.com",
+				"Plan: Direct Monthly, one-time payment",
+				f"Sign-in email: {self.email}",
+			],
+		)
+		# a paid lifetime plan has no day 0 (renewals.day0): no due date row
+		self._payment_link(self.user, self.account, with_password=False, status="active", due_date=None)
+		self.assertNotIn("Due date", " ".join(deck(self._email())["details"]))
+
+	def test_link_lifetime_comes_from_system_settings(self):
+		"""F-LINK-LIFE: the lifetime the reset-password link really has, from System Settings (24 hours when
+		it is 0)."""
+		for seconds, lifetime in (
+			(1200, "20 minutes"),
+			(3600, "1 hour"),
+			(0, "24 hours"),
+			(172800, "48 hours"),
+		):
+			self.link_seconds = seconds
+			self.assertEqual(formats.link_lifetime(), lifetime, seconds)
+			self._payment_link(self.user, self.account)
+			self.assertIn(
+				f"The link works once and expires in {lifetime}.", deck(self._email())["closing"][0]
+			)
+			self._invite(self.user, self.account)
+			self.assertIn(
+				f"The link works once and expires in {lifetime}.", deck(self._email())["closing"][1]
+			)
+		for seconds, lifetime in (
+			(60, "1 minute"),
+			(90, "1 minute"),
+			(5400, "90 minutes"),
+			(7200, "2 hours"),
+		):
+			self.link_seconds = seconds
+			self.assertEqual(formats.link_lifetime(), lifetime, seconds)
 
 	def test_growthx_email_new_ticket_golden(self):
 		ticket, kwargs = self._new_ticket(self.user, self.account)
@@ -350,8 +651,8 @@ class TestSwitchOff(BrandEmailCase):
 		email = account.contact_email
 		self._switch(0)
 		self.assertGolden(self._forgot_password(email), gx_reset(email))
-		self.assertGolden(self._invite(user, account), gx_invite(email))
-		self.assertGolden(self._payment_link(user, account), gx_payment_link(email))
+		self.assertLayoutEmail(self._invite(user, account), "growthx", gx_invite(email))
+		self.assertLayoutEmail(self._payment_link(user, account), "growthx", gx_payment_link())
 		ticket, kwargs = self._new_ticket(user, account)
 		self.assertGolden(kwargs, gx_new_ticket(ticket.name, email))
 		ticket, kwargs = self._staff_reply(user, account)
@@ -373,7 +674,8 @@ class TestTboEmails(BrandEmailCase):
 
 	def assertTboCustomerEmail(self, kwargs: dict, subject: str):
 		"""The leak rule for an email to a tbo customer: no GrowthX anywhere, sent by Team Back Office with
-		replies to its inbox, and every link on the portal."""
+		replies to its inbox, and every link on the portal, or one of the layout's Team Back Office footer
+		links (company, privacy policy, Contact us)."""
 		self.assertEqual(kwargs["recipients"], [self.email])
 		self.assertEqual(kwargs["subject"], subject)
 		for field in ("subject", "message"):
@@ -385,7 +687,7 @@ class TestTboEmails(BrandEmailCase):
 		hrefs = re.findall(r'href="([^"]*)"', kwargs["message"])
 		self.assertTrue(hrefs)
 		for href in hrefs:
-			self.assertTrue(href.startswith(PORTAL + "/"), href)
+			self.assertTrue(href == PORTAL or href.startswith(PORTAL + "/") or href in TBO_FOOTER_LINKS, href)
 
 	def assertTboTeamAlert(self, kwargs: dict, admin_link: str):
 		"""Spec 6.3: the team's alert goes to the TBO inbox; today's sender, and its link stays on the
@@ -409,16 +711,43 @@ class TestTboEmails(BrandEmailCase):
 		self.assertTboCustomerEmail(kwargs, "Pay for your ERPNext site")
 		self.assertRegex(kwargs["message"], rf'href="{PORTAL}/reset-password\?key=[0-9a-f]+"')
 		self.assertIn(f'href="{PORTAL}/forgot-password"', kwargs["message"])
-		self.assertIn(f"Sign in at {PORTAL}/login with {self.email}.", kwargs["message"])
+		invite = deck(self._email())
+		# billed through the company; the password is their Team Back Office portal password (R10)
+		self.assertEqual(
+			invite["intro"][0],
+			"Your ERPNext site acme-erp.example.com is now billed through Team Back Office.",
+		)
+		self.assertEqual(invite["items"], [("TBO Cloud, Direct Monthly plan (1 month)", 1, PRICE, PRICE)])
+		self.assertEqual(
+			invite["closing"],
+			[
+				"First set your Team Back Office portal password with the button below, so you can sign in"
+				f" with {self.email}. Online payment isn't open yet. If you have any questions, write to"
+				f" {TBO_INBOX}.",
+				"The link works once and expires in 24 hours. After that, use"
+				f" [Forgot password]({PORTAL}/forgot-password) to get a new one. This password is only for the"
+				" Team Back Office portal: your ERPNext site keeps its own sign-in.",
+			],
+		)
+		self.assertLayoutEmail(kwargs, "tbo", invite)
 
 	def test_tbo_send_payment_link_no_growthx(self):
 		kwargs = self._payment_link(self.user, self.account)
-		self.assertTboCustomerEmail(kwargs, "Your TBO Cloud payment link")  # the product
+		self.assertTboCustomerEmail(kwargs, "Your TBO Cloud payment for acme-erp.example.com")  # the product
 		self.assertIn(f'href="{PORTAL}/customer/billing"', kwargs["message"])
 		self.assertRegex(kwargs["message"], rf'href="{PORTAL}/reset-password\?key=[0-9a-f]+"')
+		link = deck(self._email())
+		self.assertEqual(
+			link["intro"], ["Here are the payment details for your TBO Cloud plan for acme-erp.example.com."]
+		)
+		self.assertEqual(
+			link["closing"], [pw_new(f"{PORTAL}/reset-password?key=KEY", "24 hours"), pay_off("tbo")]
+		)
+		self.assertLayoutEmail(kwargs, "tbo", link)
 		frappe.db.set_value("GX Brand", "tbo", "product_name", "TBO Cloud ERP")  # the brand's setting
 		self.assertEqual(
-			self._payment_link(self.user, self.account)["subject"], "Your TBO Cloud ERP payment link"
+			self._payment_link(self.user, self.account)["subject"],
+			"Your TBO Cloud ERP payment for acme-erp.example.com",
 		)
 
 	def test_tbo_email_staff_reply_no_growthx(self):
@@ -492,6 +821,305 @@ class TestPayForSiteBrand(BrandEmailCase):
 		self._customer("pay-off", DIRECT, site="acme-off.example.com")
 		self._switch(0)
 		self.assertRedirect("acme-off.example.com", GROWTHX_WEB + BILLING)
+
+
+# ---------------------------------------------------------------- the billing email builders
+
+NAME = "Priya Nair"
+WORST_NAME = "Sree Lakshmi Narasimha Agro Exports & Cold Storage Pvt. Ltd."  # 60 characters
+# The copy deck's realistic sample per brand (core-payment-link and the renewal emails)
+SAMPLE = {
+	"growthx": {
+		"site": "nairtextiles.tbogrowthx.com",
+		"plan_name": "Starter",
+		"billing": "billed monthly",
+		"price": "₹ 1,499.00 incl. GST",
+		"item": "Billax, Starter plan (1 month)",
+	},
+	"tbo": {
+		"site": "nairtextiles.tbo365.io",
+		"plan_name": "Standard",
+		"billing": "billed monthly",
+		"price": "₹ 2,950.00 incl. GST",
+		"item": "TBO Cloud, Standard plan (1 month)",
+	},
+}
+
+
+def money_rows(sample: dict, due_date: str | None) -> list[str]:
+	"""The details rows every money email starts with (copy deck: Site, Plan, Amount, Due date)."""
+	rows = [f"Site: {sample['site']}", f"Plan: {sample['plan_name']}, {sample['billing']}"]
+	rows.append(f"Amount: {sample['price']}")
+	return [*rows, f"Due date: {due_date}"] if due_date else rows
+
+
+def money_items(sample: dict) -> dict:
+	"""The items table and total row of a money email: the plan's line, quantity 1."""
+	price = sample["price"]
+	return {"items": [(sample["item"], 1, price, price)], "total": ("Total due", price)}
+
+
+class BuilderCase(IntegrationTestCase):
+	"""The builders read only the brand (its names, inbox and website); GrowthX's website is GROWTHX_WEB."""
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		brands.ensure_brands()
+		self.conf = patch.dict(frappe.local.conf, {"growthx_web_url": GROWTHX_WEB})
+		self.conf.start()
+
+	def tearDown(self):
+		self.conf.stop()
+		frappe.db.rollback()
+
+	def assertDeck(self, email: Email, expected: dict, msg=None):
+		self.assertEqual(deck(email), expected, msg)
+
+
+class TestDirectEmailBuilders(BuilderCase):
+	def test_core_direct_invite(self):
+		price = "₹ 2,950.00 incl. GST"
+		email = "priya@nairtextiles.in"
+		for brand in brands.BRANDS:
+			portal = brand == "tbo"
+			web = WEB[brand]
+			link = f"{web}/reset-password?key=KEY"
+			item = (
+				"TBO Cloud, Standard plan (1 month)" if portal else "ERPNext Direct, Standard plan (1 month)"
+			)
+			values = {
+				"name": NAME,
+				"site": "erp.nairtextiles.in",
+				"plan_name": "Standard",
+				"billing": "billed monthly",
+				"price": price,
+				"item": item,
+				"due_date": "26 Dec 2026",
+				"email": email,
+				"password_link": link,
+				"link_lifetime": "24 hours",
+			}
+			password = "your Team Back Office portal password" if portal else "your password"
+			after = (
+				"The link works once and expires in 24 hours. After that, use"
+				f" [Forgot password]({web}/forgot-password) to get a new one."
+			)
+			if portal:
+				after += " This password is only for the Team Back Office portal: your ERPNext site keeps its own sign-in."
+			billed = f"Your ERPNext site erp.nairtextiles.in is now billed through {'Team Back Office' if portal else 'GrowthX'}."
+			expected = {
+				"subject": "Pay for your ERPNext site" if portal else "Pay for your ERPNext site on GrowthX",
+				"label": "PENDING PAYMENT",
+				"tone": "attention",
+				"title": "Your ERPNext site is ready for payment",
+				"greeting": NAME,
+				"intro": [billed, f"Your first payment of {price} is due today."],
+				"details_heading": "Payment details",
+				"details": [
+					"Site: erp.nairtextiles.in",
+					"Plan: Standard, billed monthly",
+					f"Amount: {price}",
+					"Due date: 26 Dec 2026",
+					f"Sign-in email: {email}",
+				],
+				"items": [(item, 1, price, price)],
+				"total": ("Total due", price),
+				"button": ("Set password and pay", link, True),
+				"closing": [
+					f"First set {password} with the button below. Then sign in with {email} and pay on your billing"
+					" page, securely on PayU by card, UPI or net banking.",
+					after,
+				],
+			}
+			self.assertDeck(billing.core_direct_invite(brand, **values, online=True), expected, brand)
+
+			# billing starts later
+			self.assertDeck(
+				billing.core_direct_invite(brand, **values, starts_later=True, online=True),
+				{
+					**expected,
+					"intro": [
+						billed,
+						f"Your first payment of {price} is due on 26 Dec 2026. You can pay any time before then.",
+					],
+				},
+				brand,
+			)
+
+			# online payment off: no pay button, and no promise of a later email (spec 6.2, settled point 4)
+			off = billing.core_direct_invite(brand, **values, online=False)
+			self.assertDeck(
+				off,
+				{
+					**expected,
+					"title": "Your ERPNext site is awaiting payment",
+					"button": ("Set password", link, False),
+					"closing": [
+						f"First set {password} with the button below, so you can sign in with {email}. Online payment"
+						f" isn't open yet. If you have any questions, write to {INBOX[brand]}.",
+						after,
+					],
+				},
+				brand,
+			)
+			self.assertNotIn("email you", " ".join(lines(off, brand)))
+
+			# already paid offline: nothing to pay, whether online payment is on or off
+			paid = {
+				"subject": "Set your Team Back Office portal password"
+				if portal
+				else "Set your GrowthX password for your ERPNext site",
+				"label": "PAID",
+				"tone": "success",
+				"title": "Your payment is recorded",
+				"greeting": NAME,
+				"intro": [
+					billed,
+					"We've recorded your payment, so there's nothing to pay now. Your plan runs until 25 Jan 2027.",
+				],
+				"details_heading": "Payment details",
+				"details": [
+					"Site: erp.nairtextiles.in",
+					"Plan: Standard, billed monthly",
+					"Paid until: 25 Jan 2027",
+					f"Sign-in email: {email}",
+				],
+				"items": [],
+				"total": None,
+				"button": ("Set password", link, False),
+				"closing": [f"Set {password} with the button below, so you can sign in with {email}.", after],
+			}
+			for online in (True, False):
+				self.assertDeck(
+					billing.core_direct_invite(
+						brand, **values, paid_offline=True, period_end="25 Jan 2027", online=online
+					),
+					paid,
+					brand,
+				)
+			# a lifetime plan paid offline
+			lifetime = billing.core_direct_invite(
+				brand, **{**values, "billing": "one-time payment"}, paid_offline=True, online=True
+			)
+			self.assertDeck(
+				lifetime,
+				{
+					**paid,
+					"intro": [
+						billed,
+						"We've recorded your payment, so there's nothing to pay now. Your plan is paid for life.",
+					],
+					"details": [
+						"Site: erp.nairtextiles.in",
+						"Plan: Standard, one-time payment",
+						f"Sign-in email: {email}",
+					],
+				},
+				brand,
+			)
+
+			# rendered: the set-password and Forgot password links work; the button's link is written out
+			html_message = layout.render(brand, billing.core_direct_invite(brand, **values, online=True))
+			self.assertIn(f'href="{link}"', html_message)
+			self.assertIn(f'href="{web}/forgot-password"', html_message)
+			text = lines(billing.core_direct_invite(brand, **values, online=True), brand)
+			self.assertIn(link, text)
+			self.assertIn(after.replace(f"[Forgot password]({web}/forgot-password)", "Forgot password"), text)
+
+	def test_core_payment_link(self):
+		for brand in brands.BRANDS:
+			s, product, web = SAMPLE[brand], PRODUCT[brand], WEB[brand]
+			values = {"name": NAME, **s, "due_date": "26 Dec 2026"}
+			expected = {
+				"subject": f"Your {product} payment for {s['site']}",
+				"label": "PENDING PAYMENT",
+				"tone": "attention",
+				"title": "Your plan is ready for payment",
+				"greeting": NAME,
+				"intro": [f"Here are the payment details for your {product} plan for {s['site']}."],
+				"details_heading": "Payment details",
+				"details": money_rows(s, "26 Dec 2026"),
+				**money_items(s),
+				"button": ("Pay now", f"{web}/customer/billing", True),
+				"closing": [PAY_ON],
+			}
+			self.assertDeck(billing.core_payment_link(brand, **values, online=True), expected, brand)
+			# no day 0: no due date row
+			self.assertDeck(
+				billing.core_payment_link(brand, **{**values, "due_date": None}, online=True),
+				{**expected, "details": money_rows(s, None)},
+				brand,
+			)
+			# no password yet: S-PW-NEW first
+			link = f"{web}/reset-password?key=KEY"
+			with_password = billing.core_payment_link(
+				brand, **values, password_link=link, link_lifetime="20 minutes", online=True
+			)
+			self.assertDeck(
+				with_password, {**expected, "closing": [pw_new(link, "20 minutes"), PAY_ON]}, brand
+			)
+			text = lines(with_password, brand)
+			self.assertIn(
+				"You haven't set a password yet: set your password first, so you can sign in. The link works once"
+				" and expires in 20 minutes.",
+				text,
+			)
+			self.assertIn(f'href="{link}"', layout.render(brand, with_password))
+			# online payment off
+			off = {
+				**expected,
+				"title": "Your plan is awaiting payment",
+				"button": ("Open billing page", f"{web}/customer/billing", False),
+			}
+			self.assertDeck(
+				billing.core_payment_link(brand, **values, online=False),
+				{**off, "closing": [pay_off(brand)]},
+				brand,
+			)
+			self.assertDeck(
+				billing.core_payment_link(
+					brand, **values, password_link=link, link_lifetime="24 hours", online=False
+				),
+				{**off, "closing": [pw_new(link, "24 hours"), pay_off(brand)]},
+				brand,
+			)
+
+		# the worst case: no person's name (the account's), the longest site, a long plan, billed yearly
+		worst = billing.core_payment_link(
+			"growthx",
+			name=WORST_NAME,
+			site="sreelakshmi-narasimha-agroexport.tbogrowthx.com",
+			plan_name="Annual Enterprise with Priority Support",
+			billing="billed yearly",
+			price="₹ 59,999.00 no GST (export of services)",
+			item="Billax, Annual Enterprise with Priority Support plan (1 year)",
+			due_date="26 Dec 2026",
+			online=True,
+		)
+		self.assertEqual(deck(worst)["greeting"], WORST_NAME)
+		self.assertIn("Plan: Annual Enterprise with Priority Support, billed yearly", deck(worst)["details"])
+		self.assertIn(f"Hello {WORST_NAME},", lines(worst, "growthx"))
+		no_name = billing.core_payment_link("growthx", name=None, **SAMPLE["growthx"], online=True)
+		self.assertIsNone(no_name.greeting_name)  # no greeting line
+
+	def test_billing_and_period_labels(self):
+		"""{billing} and {period} (copy deck 1.3), from GX Plan billing_interval; n days (F-DATE)."""
+		self.assertEqual(
+			[billing.billing_label(interval) for interval in ("month", "year", "one_time")],
+			["billed monthly", "billed yearly", "one-time payment"],
+		)
+		self.assertEqual(
+			[
+				billing.item_label("Billax, Starter plan", interval)
+				for interval in ("month", "year", "one_time")
+			],
+			[
+				"Billax, Starter plan (1 month)",
+				"Billax, Starter plan (1 year)",
+				"Billax, Starter plan (one-time payment)",
+			],
+		)
+		self.assertEqual([billing.in_days(n) for n in (1, 3, 7)], ["1 day", "3 days", "7 days"])
 
 
 def _text(html: str) -> str:
