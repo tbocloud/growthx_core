@@ -3,7 +3,12 @@ naming series and print format follow it. tbo: the brand's series (a setting) an
 Invoice"; growthx: the GX series and "GrowthX Tax Invoice", exactly as before."""
 
 import base64
+import io
+import json
+import os
+import tempfile
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
@@ -32,6 +37,57 @@ GX_FORMAT = "GrowthX Tax Invoice"
 TBO_SERIES = "TBO/.GXFY./.####"
 GX_REMARKS = "GrowthX Checkout Test Lifetime, paid online (PayU)"  # today's text, byte for byte
 TBO_FOLDER = ("billing", "print_format", "team_back_office_tax_invoice")
+GX_FOLDER = ("billing", "print_format", "growthx_tax_invoice")
+CORE_HOST = "https://growthx-core.tbogrowthx.com"  # Core's production address
+BUNDLE = "/assets/frappe/dist/css/print.bundle.TEST1234.css"  # as assets.json names a built bundle
+# Besides Frappe's Bootstrap (part of the real print bundle): a child selector, a font and an image that url()
+# would load, and a data: URI, which is part of the page.
+BUNDLE_EXTRA_CSS = """
+.tbo-test-bundle > .marker { color: #17667f; }
+@font-face { font-family: "Test"; src: url("/assets/frappe/dist/fonts/test-font.woff2") format("woff2"); }
+.tbo-test-bundle { background-image: url(../images/test-background.png); }
+.tbo-test-check { background: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'></svg>"); }
+"""
+
+
+@contextmanager
+def built_print_bundle():
+	"""A built print.bundle.css as `bench build` leaves it (this bench and CI have none): named in assets.json and
+	kept in sites/assets."""
+	with open(frappe.get_app_path("frappe", "public", "css", "bootstrap.css")) as f:
+		css = f.read() + BUNDLE_EXTRA_CSS
+	with tempfile.TemporaryDirectory() as root:
+		path = os.path.join(root, BUNDLE.removeprefix("/assets/"))
+		os.makedirs(os.path.dirname(path))
+		with open(path, "w") as f:
+			f.write(css)
+		built = {
+			"print.bundle.css": BUNDLE,
+			"print.bundle.js": "/assets/frappe/dist/js/print.bundle.TEST1234.js",
+		}
+		with (
+			patch("frappe.utils.get_assets_json", return_value=built),
+			patch.object(tax_invoice, "_assets_dir", return_value=root),
+		):
+			yield
+
+
+def _blank_pdf() -> bytes:
+	"""A one-page PDF, for a wkhtmltopdf that isn't run."""
+	from pypdf import PdfWriter
+
+	writer = PdfWriter()
+	writer.add_blank_page(width=72, height=72)
+	out = io.BytesIO()
+	writer.write(out)
+	return out.getvalue()
+
+
+def _format_files(folder: tuple, name: str) -> tuple[str, dict]:
+	"""A print format's template and JSON."""
+	path = frappe.get_app_path("growthx_core", *folder, name)
+	with open(f"{path}.html") as html, open(f"{path}.json") as doc:
+		return html.read(), json.load(doc)
 
 
 @unittest.skipUnless(IC, "GST invoices need India Compliance (CI installs it)")
@@ -110,9 +166,33 @@ class TestBrandInvoices(IntegrationTestCase):
 		return frappe.get_meta("Sales Invoice").get_field("naming_series")
 
 	def _pdf_html(self, invoice: str) -> str:
-		"""What tax_invoice.pdf hands wkhtmltopdf."""
-		with patch("frappe.utils.pdf.get_pdf", side_effect=lambda html, *a, **k: html.encode()), print_view():
+		"""The page tax_invoice.pdf hands Frappe's get_pdf, before get_pdf writes the site's address into its
+		relative links (_wkhtmltopdf_html has the page after that)."""
+		with (
+			patch("frappe.utils.pdf.get_pdf", side_effect=lambda html, *a, **k: html.encode()),
+			print_view(),
+			built_print_bundle(),
+		):
 			return tax_invoice.pdf(invoice).decode()
+
+	def _wkhtmltopdf_html(self, invoice: str) -> str:
+		"""The page wkhtmltopdf gets for the invoice's PDF (what get_pdf passes pdfkit.from_string, after its
+		scrub_urls and the rest), on a site at Core's production address."""
+		pages = []
+
+		def from_string(html, *args, **kwargs):
+			pages.append(html)
+			return _blank_pdf()
+
+		with (
+			print_view(),
+			built_print_bundle(),
+			patch.dict(frappe.local.conf, {"host_name": CORE_HOST}),
+			patch("frappe.utils.pdf.pdfkit.from_string", side_effect=from_string),
+		):
+			tax_invoice.pdf(invoice)
+		self.assertEqual(len(pages), 1)
+		return pages[0]
 
 	# ------------------------------------------------------------ series and brand at issue
 
@@ -135,6 +215,8 @@ class TestBrandInvoices(IntegrationTestCase):
 			"a customer with no sites": (self._account("nosites")[1], 1),
 			"a Direct-only customer, switch off": (self._account("off", DIRECT)[1], 0),
 		}
+		# GrowthX's remarks don't follow a display name edited in the desk
+		frappe.db.set_value("GX Brand", "growthx", "display_name", "Edited In Desk")
 		for label, (account, switch) in cases.items():
 			with self.subTest(label):
 				frappe.db.set_value("GX Brand", "tbo", "enabled", switch)
@@ -254,6 +336,7 @@ class TestBrandInvoices(IntegrationTestCase):
 			with (
 				patch("frappe.utils.pdf.get_pdf", side_effect=lambda html, *a, **k: html.encode()),
 				print_view() as request,
+				built_print_bundle(),
 			):
 				status, res = _call(customer_api.invoice_pdf, {"id": si.name}, request=request)
 		finally:
@@ -288,3 +371,82 @@ class TestBrandInvoices(IntegrationTestCase):
 			frappe.db.get_value("Print Format", TBO_FORMAT, ["standard", "doc_type", "disabled"]),
 			("Yes", "Sales Invoice", 0),
 		)
+
+	# ------------------------------------------------------------ the page wkhtmltopdf gets
+
+	def test_tbo_pdf_page_names_no_core_address(self):
+		"""Frappe writes the site's address into every relative link of the page it hands wkhtmltopdf, and Core's
+		address names GrowthX: a tbo invoice's page refers to nothing outside itself."""
+		_, account = self._account("host", DIRECT)
+		si = self._invoice(account)
+		html = self._wkhtmltopdf_html(si.name)
+		self.assertNotIn("growthx", html.lower())
+		self.assertNotIn(CORE_HOST.removeprefix("https://"), html)
+		self.assertIn('alt="Team Back Office"', html)
+		self.assertIn(si.name, html)
+		# no link, script or image from anywhere but the page itself
+		self.assertNotRegex(html, r"""\b(src|href)\s*=\s*(?!["']?data:)""")
+		self.assertNotIn("<link", html)
+		self.assertNotIn("action-banner", html)  # the "Get PDF" link, not printed
+		# the print stylesheet is in the page, child selectors intact; its font and image are left out
+		self.assertIn(".tbo-test-bundle > .marker { color: #17667f; }", html)
+		self.assertIn(".table-bordered", html)  # Bootstrap, from the bundle
+		self.assertNotIn("test-font.woff2", html)
+		self.assertNotIn("test-background.png", html)
+		self.assertIn("url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'></svg>\")", html)
+
+	def test_growthx_pdf_page_unchanged(self):
+		_, account = self._account("gxhost", APP)
+		si = self._invoice(account)
+		with (
+			patch("frappe.utils.pdf.get_pdf", side_effect=lambda html, *a, **k: html.encode()),
+			print_view(),
+			built_print_bundle(),
+		):
+			handed = tax_invoice.pdf(si.name).decode()
+			with payu._as_administrator():
+				rendered = frappe.get_print("Sales Invoice", si.name, GX_FORMAT, no_letterhead=1)
+		self.assertEqual(handed, rendered)  # byte for byte what Frappe renders, as before
+
+		html = self._wkhtmltopdf_html(si.name)
+		# (get_pdf has re-written the tags by then: attributes in another order)
+		self.assertIn(f'<link href="{CORE_HOST}{BUNDLE}" rel="stylesheet"', html)
+		self.assertIn(f'href="{CORE_HOST}/api/method/frappe.utils.print_format.download_pdf', html)
+		self.assertNotIn(".tbo-test-bundle", html)
+
+	def test_tbo_pdf_refuses_a_missing_stylesheet(self):
+		"""Styles are never silently left out: without the built print stylesheet the PDF fails."""
+		_, account = self._account("nobundle", DIRECT)
+		si = self._invoice(account)
+		pdf = patch("frappe.utils.pdf.get_pdf", side_effect=lambda html, *a, **k: html.encode())
+		with self.subTest("not in assets.json"), pdf as get_pdf, print_view():  # links /print.bundle.css
+			with self.assertRaisesRegex(FileNotFoundError, "print.bundle.css"):
+				tax_invoice.pdf(si.name)
+			get_pdf.assert_not_called()
+		with self.subTest("not on disk"), pdf as get_pdf, print_view(), built_print_bundle():
+			with patch.object(tax_invoice, "_assets_dir", return_value=frappe.get_app_path("growthx_core")):
+				with self.assertRaisesRegex(FileNotFoundError, "print.bundle.TEST1234.css"):
+					tax_invoice.pdf(si.name)
+			get_pdf.assert_not_called()
+
+	# ------------------------------------------------------------ the TBO format is GrowthX's plus the logo
+
+	def test_tbo_format_is_the_growthx_format_with_the_logo(self):
+		"""The Team Back Office template is a copy of GrowthX's: a GST fix to one must be made to both."""
+		gx_html, gx = _format_files(GX_FOLDER, "growthx_tax_invoice")
+		tbo_html, tbo = _format_files(TBO_FOLDER, "team_back_office_tax_invoice")
+
+		def without_header(html: str) -> str:
+			self.assertTrue(html.startswith("{#-"), html[:40])
+			return html[html.index("-#}") + len("-#}") :]
+
+		logo = '\t<div class="gx-logo"><img src="{{ tbo_invoice_logo() }}" alt="Team Back Office"></div>\n'
+		self.assertEqual(without_header(tbo_html).count(logo), 1)
+		self.assertEqual(without_header(tbo_html).replace(logo, ""), without_header(gx_html))
+
+		self.assertTrue(tbo["css"].startswith(gx["css"]))
+		added = tbo["css"][len(gx["css"]) :].splitlines()
+		self.assertTrue(added and all(line.startswith(".gx-logo") for line in added), added)
+		for key in ("name", "creation", "modified", "css"):
+			del gx[key], tbo[key]
+		self.assertEqual(tbo, gx)  # margins, page number, PDF generator: the same

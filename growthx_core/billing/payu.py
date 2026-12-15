@@ -260,7 +260,8 @@ def _make_invoice(account, plan, buyer, remarks: str | None = None):
 	product_name = frappe.db.get_value("GX Product", plan.product, "product_name")
 	brand = brands.account_brand(account.name)
 	look = brands.settings(brand)
-	remarks = remarks or f"{look.display_name} {product_name} {plan.plan_name}, paid online (PayU)"
+	name = "GrowthX" if brand == "growthx" else look.display_name  # GrowthX's remarks as before
+	remarks = remarks or f"{name} {product_name} {plan.plan_name}, paid online (PayU)"
 	customer = ensure_customer(account)
 	seller = company()
 	tax_invoice.sync_customer_name(customer, buyer)
