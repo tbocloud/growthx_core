@@ -1,0 +1,98 @@
+"""Tell a product website to refresh its cached pages after a content change (guide §5.17).
+
+The site checks a signed POST to <base>/api/revalidate: the body is {"site": …, "paths": […]} and
+X-GrowthX-Signature is "sha256=" + hex HMAC-SHA256 of "<timestamp>.<raw body>" with the site's secret.
+The secret is site_config growthx_revalidate_secrets[<site>]; no secret means no call. A refresh never
+fails the request that caused it: it is queued after commit, tried once, and any failure is logged
+without the secret or the body.
+"""
+
+import hashlib
+import hmac
+import json
+import re
+import time
+
+import frappe
+import requests
+
+from growthx_core import website_content as wc
+
+SECRETS_KEY = "growthx_revalidate_secrets"
+SECRET_MIN = 32
+# The site's own body check: 1-100 paths, each /… without whitespace, at most 200 characters.
+PATH_RE = re.compile(r"/[^\s]*")
+PATH_MAX = 200
+MAX_PATHS = 100
+TIMEOUT_SECONDS = 5
+
+
+def secret(site: str) -> str | None:
+	secrets = frappe.conf.get(SECRETS_KEY)
+	if not isinstance(secrets, dict):
+		return None
+	value = secrets.get(site)
+	return value if isinstance(value, str) and len(value) >= SECRET_MIN else None
+
+
+def clean_paths(paths) -> list[str]:
+	"""The paths the site accepts, deduplicated in order; ["/"] if none (`_shared` text is on every page)."""
+	kept = []
+	for path in paths or ():
+		if isinstance(path, str) and len(path) <= PATH_MAX and PATH_RE.fullmatch(path) and path not in kept:
+			kept.append(path)
+			if len(kept) == MAX_PATHS:
+				break
+	return kept or ["/"]
+
+
+def sign(secret: str, message: str) -> str:
+	return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+
+def request_refresh(site: str, paths: list[str]) -> None:
+	"""Queue send_refresh for after the commit. Never raises."""
+	try:
+		if not secret(site):
+			return
+		frappe.enqueue(
+			"growthx_core.website_refresh.send_refresh",
+			queue="short",
+			enqueue_after_commit=True,
+			site=site,
+			paths=clean_paths(paths),
+		)
+	except Exception as e:
+		frappe.log_error(title="Website refresh not queued", message=f"{site}: {type(e).__name__}")
+
+
+def send_refresh(site: str, paths: list[str]) -> bool:
+	"""The background job: one signed POST. True on any 2xx. Never raises."""
+	key = secret(site)
+	base = wc.SITE_BASE_URLS.get(site)
+	if not key or not base:
+		return False
+	# data=, not json=, so the bytes sent are the bytes signed.
+	body = json.dumps({"site": site, "paths": clean_paths(paths)}, separators=(",", ":"))
+	ts = str(int(time.time()))
+	headers = {
+		"Content-Type": "application/json",
+		"X-GrowthX-Timestamp": ts,
+		"X-GrowthX-Signature": "sha256=" + sign(key, f"{ts}.{body}"),
+	}
+	try:
+		response = requests.post(
+			f"{base}/api/revalidate",
+			data=body.encode(),
+			headers=headers,
+			timeout=TIMEOUT_SECONDS,
+			allow_redirects=False,
+		)
+	except Exception as e:  # requests.RequestException, or anything else: the job must not fail loudly
+		frappe.log_error(title="Website refresh failed", message=f"{site}: {type(e).__name__}")
+		return False
+	status = response.status_code
+	if 200 <= status < 300:
+		return True
+	frappe.log_error(title="Website refresh failed", message=f"{site}: HTTP {status}")
+	return False
