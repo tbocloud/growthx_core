@@ -123,10 +123,9 @@ def settings(brand: str) -> frappe._dict:
 
 		values.web_url = values.web_url or frappe.conf.get("growthx_web_url") or frappe.utils.get_url()
 		values.sender = None  # the default outgoing Email Account
-		# The same address as support.support_inbox("growthx"), which never calls settings().
-		values.support_email = (
-			values.support_email or frappe.conf.get("growthx_support_email") or SUPPORT_EMAIL
-		)
+		# Exactly support.support_inbox("growthx"), where GrowthX's support mail goes (the record's field isn't
+		# used). That function never calls settings(), and this never calls it.
+		values.support_email = frappe.conf.get("growthx_support_email") or SUPPORT_EMAIL
 		values.print_format = values.print_format or GROWTHX_PRINT_FORMAT
 	else:
 		values.sender = f"{values.display_name} <{values.sender_email}>" if values.sender_email else None
@@ -139,6 +138,17 @@ def sender(brand: str) -> str | None:
 	"""The `sender` for frappe.sendmail: "Name <address>" for tbo; None for growthx, whose mail goes
 	through the default outgoing Email Account as before."""
 	return settings(brand).sender
+
+
+def mail_kwargs(brand: str) -> dict:
+	"""What frappe.sendmail needs, on top of today's arguments, for an email to a customer of the brand:
+	nothing for growthx (the default outgoing Email Account, as before); for tbo, its sender and replies to its
+	support inbox (support.support_inbox("tbo") is this same field)."""
+	brand = normalize(brand)
+	if brand == "growthx":
+		return {}
+	values = settings(brand)
+	return {"sender": values.sender, "reply_to": values.support_email}
 
 
 def ensure_brands() -> None:

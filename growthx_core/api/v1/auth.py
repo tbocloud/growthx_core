@@ -16,7 +16,6 @@ from growthx_core import (
 	microsoft_signin,
 	signup_codes,
 	social_signup,
-	support,
 	tokens,
 )
 from growthx_core.api.v1 import _serializers as s
@@ -546,11 +545,7 @@ def forgot_password():
 					f'<p><a href="{link}">Choose a new password</a>. The link works once and expires in 24 hours.</p>'
 					"<p>If you didn't ask for this, you can ignore this email.</p>"
 				),
-				**(
-					{"sender": brands.sender(brand), "reply_to": support.support_inbox(brand)}
-					if brand == "tbo"
-					else {}
-				),
+				**brands.mail_kwargs(brand),
 			)
 		except Exception:
 			# e.g. no outgoing email account. The client still gets 202: failing here would reveal

@@ -227,7 +227,6 @@ def email_staff_reply(ticket, message):
 	_send(
 		ticket,
 		recipients=[email],
-		reply_to=support_inbox(brand),
 		subject=_subject(ticket, "Re: "),
 		message=(
 			f"<p>{escape_html(message.author_name)} from {team} support replied to your ticket "
@@ -236,7 +235,8 @@ def email_staff_reply(ticket, message):
 			f'<p><a href="{web_url("/customer/support/" + ticket.name, brand)}">View the conversation '
 			"and reply</a> (sign in required).</p>"
 		),
-		**({"sender": brands.sender(brand)} if brand == "tbo" else {}),
+		# replies to the brand's support inbox; for tbo, mail_kwargs adds its sender (and the same reply-to)
+		**{"reply_to": support_inbox(brand), **brands.mail_kwargs(brand)},
 	)
 
 

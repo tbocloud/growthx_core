@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import frappe
 from frappe.utils import sha256_hash
 
-from growthx_core import accounts, brands, support
+from growthx_core import accounts, brands
 from growthx_core.api.v1._core import ApiError, validation_error, web_url
 from growthx_core.billing.site_sync import core_sites
 from growthx_core.provisioning import press, runner
@@ -113,10 +113,9 @@ def send_email(email: str, subject: str, html: str, brand: str = "growthx") -> b
 	"""Send a billing email now. False if it could not be sent (the Error Log has the cause). A tbo email
 	comes from Team Back Office, with replies to its support inbox."""
 	try:
-		extra = {}
-		if brand == "tbo":
-			extra = {"sender": brands.sender(brand), "reply_to": support.support_inbox(brand)}
-		frappe.sendmail(recipients=[email], subject=subject, message=html, now=True, **extra)
+		frappe.sendmail(
+			recipients=[email], subject=subject, message=html, now=True, **brands.mail_kwargs(brand)
+		)
 		return True
 	except Exception:
 		# e.g. no outgoing email account: the admin sees `emailSent: false`, the renewal job retries next run.

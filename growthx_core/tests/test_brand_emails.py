@@ -7,8 +7,10 @@ account while the tbo switch is off. For a tbo account, the customer's emails co
 their links to the GrowthX admin, which only staff use (spec 6.3). frappe.sendmail is patched: nothing is
 ever sent."""
 
+import io
 import json
 import re
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import frappe
@@ -445,6 +447,14 @@ class TestTboEmails(BrandEmailCase):
 			self.assertEqual(rules.support_inbox("growthx"), "help@example.com")
 			self.assertEqual(brands.settings("growthx").support_email, "help@example.com")
 			self.assertEqual(rules.support_inbox("tbo"), TBO_INBOX)
+		self.assertEqual(brands.mail_kwargs("growthx"), {})  # GrowthX email arguments stay as they were
+		self.assertEqual(brands.mail_kwargs("tbo"), {"sender": TBO_SENDER, "reply_to": TBO_INBOX})
+
+	def test_growthx_support_email_is_where_support_mail_goes(self):
+		"""R1: settings("growthx").support_email is support_inbox("growthx"), even with the record's field set."""
+		frappe.db.set_value("GX Brand", "growthx", "support_email", "elsewhere@example.com")
+		self.assertEqual(brands.settings("growthx").support_email, GX_INBOX)
+		self.assertEqual(rules.support_inbox("growthx"), GX_INBOX)
 
 
 class TestPayForSiteBrand(BrandEmailCase):
@@ -481,12 +491,29 @@ def _text(html: str) -> str:
 	return " ".join(re.sub(r"<[^>]*>", " ", html).split())
 
 
+NO_ACCOUNT = (
+	"GrowthX email footer: left in System Settings, as there is no default outgoing Email Account to move it"
+	" to yet.\n"
+)
+
+
+def _printed(fn) -> str:
+	"""Call fn; what it printed."""
+	out = io.StringIO()
+	with redirect_stdout(out):
+		fn()
+	return out.getvalue()
+
+
 class TestFooterPatch(IntegrationTestCase):
-	"""patches/v1/footer_to_email_account: GrowthX's footer line moves from System Settings (under every
-	email, whichever account sends it) to the default outgoing Email Account."""
+	"""install.move_footer_to_email_account, run by patches/v1/footer_to_email_account and after every migrate:
+	GrowthX's footer line moves from System Settings (under every email, whichever account sends it) to the
+	default outgoing Email Account."""
 
 	def setUp(self):
 		frappe.set_user("Administrator")
+		# No default outgoing account but the ones a test makes, whatever this site has (rolled back).
+		frappe.db.set_value("Email Account", {"default_outgoing": 1}, "default_outgoing", 0)
 		# System Settings as install.py left them before this change
 		install._set_system_setting("disable_standard_email_footer", 1)
 		install._set_system_setting("email_footer_address", install.EMAIL_FOOTER)
@@ -514,10 +541,14 @@ class TestFooterPatch(IntegrationTestCase):
 			.name
 		)
 
-	def _execute(self):
+	def _execute(self) -> str:
+		"""Run the patch; what it printed."""
 		from growthx_core.patches.v1 import footer_to_email_account
 
-		footer_to_email_account.execute()
+		return _printed(footer_to_email_account.execute)
+
+	def _footer(self, account: str) -> str:
+		return get_footer(frappe.get_doc("Email Account", account))
 
 	def _system_footer(self):
 		return (
@@ -534,10 +565,10 @@ class TestFooterPatch(IntegrationTestCase):
 
 	def test_footer_patch_moves_footer(self):
 		account = self._account()
-		before = get_footer(frappe.get_doc("Email Account", account))
+		before = self._footer(account)
 		self.assertIn(install.EMAIL_FOOTER, _text(before))
 
-		self._execute()
+		self.assertEqual(self._execute(), "")
 
 		self.assertEqual(frappe.db.get_value("Email Account", account, "footer"), install.EMAIL_FOOTER)
 		self.assertFalse(any(self._system_footer()))
@@ -545,28 +576,59 @@ class TestFooterPatch(IntegrationTestCase):
 			cint(frappe.db.get_single_value("System Settings", "disable_standard_email_footer")), 1
 		)
 		# A GrowthX email reads the same: the line now comes from the sending account, not System Settings.
-		after = get_footer(frappe.get_doc("Email Account", account))
+		after = self._footer(account)
 		self.assertEqual(_text(after), _text(before))
 		self.assertNotIn("sender-address", after)
 		self.assertIn("email-account-footer", after)
 		# Running it again changes nothing.
 		state = self._state(account)
-		self._execute()
+		self.assertEqual(self._execute(), "")
 		self.assertEqual(self._state(account), state)
 
 	def test_footer_patch_without_a_default_account_changes_nothing(self):
 		account = self._account(default=0)
-		self._execute()
+		self.assertEqual(self._execute(), NO_ACCOUNT)
 		self.assertFalse(frappe.db.get_value("Email Account", account, "footer"))
 		self.assertEqual(self._system_footer(), (install.EMAIL_FOOTER, install.EMAIL_FOOTER))
 
+	def test_apply_settings_moves_footer_once_a_default_account_exists(self):
+		"""The patch runs once; apply_settings (after every migrate) finishes the move later."""
+		self.assertEqual(_printed(install.apply_settings), NO_ACCOUNT)
+		self.assertEqual(self._system_footer(), (install.EMAIL_FOOTER, install.EMAIL_FOOTER))
+
+		account = self._account()
+		self.assertEqual(_printed(install.apply_settings), "")
+		self.assertEqual(frappe.db.get_value("Email Account", account, "footer"), install.EMAIL_FOOTER)
+		self.assertFalse(any(self._system_footer()))
+		# and the next migrate changes nothing
+		state = self._state(account)
+		self.assertEqual(_printed(install.apply_settings), "")
+		self.assertEqual(self._state(account), state)
+
 	def test_footer_patch_keeps_footers_someone_set(self):
 		account = self._account(footer="Acme Traders, Kochi")
+		before = _text(self._footer(account))  # the account's line, then System Settings'
+		self.assertEqual(before, f"Acme Traders, Kochi {install.EMAIL_FOOTER}")
+
 		self._execute()
-		self.assertEqual(frappe.db.get_value("Email Account", account, "footer"), "Acme Traders, Kochi")
+
+		# The account's own text first, then GrowthX's line once, as a line of its own
+		footer = frappe.db.get_value("Email Account", account, "footer")
+		self.assertEqual(footer, f"Acme Traders, Kochi<div>{install.EMAIL_FOOTER}</div>")
+		self.assertEqual(footer.count(install.EMAIL_FOOTER), 1)
 		self.assertFalse(any(self._system_footer()))
-		# a System Settings footer that isn't ours stays where it is
+		self.assertEqual(_text(self._footer(account)), before)  # GrowthX mail reads the same
+		# Running it again changes nothing.
+		state = self._state(account)
+		self._execute()
+		self.assertEqual(self._state(account), state)
+		# An account footer that already has the line doesn't get it twice.
+		install._set_system_setting("email_footer_address", install.EMAIL_FOOTER)
+		self._execute()
+		self.assertEqual(frappe.db.get_value("Email Account", account, "footer"), footer)
+		self.assertFalse(any(self._system_footer()))
+		# A System Settings footer that isn't ours stays where it is.
 		install._set_system_setting("email_footer_address", "GrowthX, Kochi")
 		self._execute()
 		self.assertEqual(self._system_footer(), ("GrowthX, Kochi", "GrowthX, Kochi"))
-		self.assertEqual(frappe.db.get_value("Email Account", account, "footer"), "Acme Traders, Kochi")
+		self.assertEqual(frappe.db.get_value("Email Account", account, "footer"), footer)
