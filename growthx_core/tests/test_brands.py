@@ -223,6 +223,71 @@ class TestBrands(IntegrationTestCase):
 		self.assertFalse(frappe.db.get_value("GX Brand", "tbo", "product_name"))
 		self.assertEqual(frappe.db.count("GX Brand"), 2)
 
+	# ------------------------------------------------------------ the record's own checks
+
+	def test_an_enabled_brand_needs_what_its_customers_see(self):
+		"""Blank on an enabled tbo, each of these would fall back to GrowthX's (a blank website URL breaks
+		forgot-password instead): saving it enabled is refused, naming each blank field. Switched off it
+		saves, so the record can be set up before the switch goes on; growthx needs none of them."""
+		required = {
+			"web_url": "Website URL",
+			"sender_email": "Sender Email",
+			"invoice_series": "Invoice Series",
+			"logo_url": "Logo URL",
+			"support_email": "Support Email",
+		}
+		for field, label in required.items():
+			for blank in ("", "   ", None):
+				tbo = frappe.get_doc("GX Brand", "tbo")
+				self.assertEqual(tbo.enabled, 1)
+				tbo.set(field, blank)
+				with self.assertRaises(frappe.ValidationError, msg=f"{field}={blank!r}") as caught:
+					tbo.save(ignore_permissions=True)
+				self.assertIn(label, str(caught.exception))
+				for other in set(required.values()) - {label}:
+					self.assertNotIn(other, str(caught.exception))
+
+		tbo = frappe.get_doc("GX Brand", "tbo")
+		for field in required:
+			tbo.set(field, "")
+		with self.assertRaises(frappe.ValidationError) as caught:
+			tbo.save(ignore_permissions=True)
+		for label in required.values():
+			self.assertIn(label, str(caught.exception))
+
+		tbo = frappe.get_doc("GX Brand", "tbo")  # a refused save leaves the document stale
+		for field in required:
+			tbo.set(field, "")
+		tbo.enabled = 0
+		tbo.save(ignore_permissions=True)
+		self.assertFalse(frappe.db.get_value("GX Brand", "tbo", "web_url"))
+		brands.ensure_brands()  # migrate and install leave the record as it is
+
+		tbo = frappe.get_doc("GX Brand", "tbo")
+		tbo.enabled = 1
+		with self.assertRaises(frappe.ValidationError):
+			tbo.save(ignore_permissions=True)
+		self.assertEqual(frappe.db.get_value("GX Brand", "tbo", "enabled"), 0)
+		tbo = frappe.get_doc("GX Brand", "tbo")
+		tbo.enabled = 1
+		tbo.update(
+			{
+				"web_url": "https://portal.teambackoffice.com",
+				"sender_email": "noreply@teambackoffice.com",
+				"invoice_series": "TBO/.GXFY./.####",
+				"logo_url": "https://portal.teambackoffice.com/brand/tbo-logo.png",
+				"support_email": "support@teambackoffice.com",
+			}
+		)
+		tbo.save(ignore_permissions=True)
+		self.assertEqual(frappe.db.get_value("GX Brand", "tbo", "enabled"), 1)
+
+		growthx = frappe.get_doc("GX Brand", "growthx")
+		self.assertEqual(growthx.enabled, 1)
+		for field in required:
+			growthx.set(field, "")
+		growthx.save(ignore_permissions=True)  # its own fall back to GrowthX's settings, by design
+
 	# ------------------------------------------------------------ what the API returns
 
 	def test_me_has_brand(self):
