@@ -16,6 +16,7 @@ from growthx_core import (
 	microsoft_signin,
 	signup_codes,
 	social_signup,
+	support,
 	tokens,
 )
 from growthx_core.api.v1 import _serializers as s
@@ -531,16 +532,24 @@ def forgot_password():
 			user,
 			{"reset_password_key": sha256_hash(key), "last_reset_password_key_generated_on": now_datetime()},
 		)
-		link = web_url(f"/reset-password?key={key}")
+		# The user's brand, never the request's: a tbo customer's email comes from Team Back Office.
+		brand = brands.user_brand(user)
+		name = "Team Back Office" if brand == "tbo" else "GrowthX"
+		link = web_url(f"/reset-password?key={key}", brand)
 		try:
 			frappe.sendmail(
 				recipients=[email],
-				subject="Reset your GrowthX password",
+				subject=f"Reset your {name} password",
 				now=True,  # at once, not via the queue: the user is waiting for it
 				message=(
-					"<p>We received a request to reset your GrowthX password.</p>"
+					f"<p>We received a request to reset your {name} password.</p>"
 					f'<p><a href="{link}">Choose a new password</a>. The link works once and expires in 24 hours.</p>'
 					"<p>If you didn't ask for this, you can ignore this email.</p>"
+				),
+				**(
+					{"sender": brands.sender(brand), "reply_to": support.support_inbox(brand)}
+					if brand == "tbo"
+					else {}
 				),
 			)
 		except Exception:

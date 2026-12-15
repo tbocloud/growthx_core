@@ -3,6 +3,10 @@
 Email: Frappe adds "Sent via ERPNext" (a link to frappe.io/erpnext) under every email. It's a
 white-label leak, and the outside link makes spam filters treat GrowthX mail as phishing (DevOps,
 28 Oct 2026). Customer sites get the same from growthx_theme.
+
+The footer line is the sending Email Account's own `footer`, one per account (GrowthX, Team Back Office), not
+System Settings → Email Footer Address, which goes under every email whichever account sends it.
+patches/v1/footer_to_email_account moved GrowthX's line from there to the default outgoing account.
 """
 
 import frappe
@@ -12,6 +16,7 @@ from growthx_core.billing.doctype.gx_billing_settings import gx_billing_settings
 from growthx_core.partners import program
 from growthx_core.setup import defaults
 
+# The GrowthX Email Account's footer line (patches/v1/footer_to_email_account).
 EMAIL_FOOTER = "TBO GrowthX · https://tbogrowthx.com"
 
 
@@ -33,9 +38,6 @@ def apply_settings():
 	# A Customer Group and Territory for sign-ups and partners (ERPNext's wizard may never have run).
 	defaults.ensure_all()
 	_set_system_setting("disable_standard_email_footer", 1)
-	# Our own footer, unless someone has set one (System Settings → Email Footer Address).
-	if not frappe.db.get_single_value("System Settings", "email_footer_address"):
-		_set_system_setting("email_footer_address", EMAIL_FOOTER)
 	_enable_two_factor()
 	# SEO settings rows for the six marketing sites (website content).
 	website_content.ensure_sites()

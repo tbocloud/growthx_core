@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import frappe
 from frappe.utils import sha256_hash
 
-from growthx_core import accounts
+from growthx_core import accounts, brands, support
 from growthx_core.api.v1._core import ApiError, validation_error, web_url
 from growthx_core.billing.site_sync import core_sites
 from growthx_core.provisioning import press, runner
@@ -94,9 +94,9 @@ def require_assigned_plan(account_name: str, plan):
 # ---------------------------------------------------------------- emails
 
 
-def issue_password_link(user: str) -> str:
-	"""A set-password link, through the same single-use key `auth.forgot_password` makes (stored hashed;
-	`auth.reset_password` consumes it, 24 hours)."""
+def issue_password_link(user: str, brand: str = "growthx") -> str:
+	"""A set-password link on the brand's website, through the same single-use key `auth.forgot_password`
+	makes (stored hashed; `auth.reset_password` consumes it, 24 hours)."""
 	key = frappe.generate_hash()
 	frappe.db.set_value(
 		"User",
@@ -106,13 +106,17 @@ def issue_password_link(user: str) -> str:
 			"last_reset_password_key_generated_on": frappe.utils.now_datetime(),
 		},
 	)
-	return web_url(f"/reset-password?key={key}")
+	return web_url(f"/reset-password?key={key}", brand)
 
 
-def send_email(email: str, subject: str, html: str) -> bool:
-	"""Send a billing email now. False if it could not be sent (the Error Log has the cause)."""
+def send_email(email: str, subject: str, html: str, brand: str = "growthx") -> bool:
+	"""Send a billing email now. False if it could not be sent (the Error Log has the cause). A tbo email
+	comes from Team Back Office, with replies to its support inbox."""
 	try:
-		frappe.sendmail(recipients=[email], subject=subject, message=html, now=True)
+		extra = {}
+		if brand == "tbo":
+			extra = {"sender": brands.sender(brand), "reply_to": support.support_inbox(brand)}
+		frappe.sendmail(recipients=[email], subject=subject, message=html, now=True, **extra)
 		return True
 	except Exception:
 		# e.g. no outgoing email account: the admin sees `emailSent: false`, the renewal job retries next run.
@@ -123,25 +127,46 @@ def send_email(email: str, subject: str, html: str) -> bool:
 _send = send_email  # the earlier name
 
 
+# The words of the two emails below that differ by the account's brand (growthx's are today's).
+_WORDS = {
+	"growthx": {
+		"name": "GrowthX",
+		"dashboard": "GrowthX dashboard",
+		"invite": "Pay for your ERPNext site on GrowthX",
+		"payment_link": "Your GrowthX payment link",
+	},
+	"tbo": {
+		"name": "Team Back Office",
+		"dashboard": "Team Back Office portal",
+		"invite": "Pay for your ERPNext site",
+		"payment_link": "Your Team Back Office payment link",
+	},
+}
+
+
 def send_invite(account, site: str, plan, user: str) -> bool:
 	esc = frappe.utils.escape_html
-	link = issue_password_link(user)
+	brand = brands.account_brand(account.name)
+	words = _WORDS[brand]
+	link = issue_password_link(user, brand)
 	return send_email(
 		account.contact_email,
-		"Pay for your ERPNext site on GrowthX",
+		words["invite"],
 		f"<p>Hello {esc(account.account_name)},</p>"
-		f"<p>Your ERPNext site <b>{esc(site)}</b> is now billed through GrowthX"
+		f"<p>Your ERPNext site <b>{esc(site)}</b> is now billed through {words['name']}"
 		f" ({esc(plan.plan_name)}).</p>"
-		f'<p><a href="{esc(link)}">Set your password</a> to sign in to your GrowthX dashboard and pay securely'
-		" with PayU. The link works once and expires in 24 hours; after that, use"
-		f' <a href="{esc(web_url("/forgot-password"))}">Forgot password</a>.</p>'
-		f"<p>Sign in at {esc(web_url('/login'))} with {esc(account.contact_email)}.</p>",
+		f'<p><a href="{esc(link)}">Set your password</a> to sign in to your {words["dashboard"]} and pay'
+		" securely with PayU. The link works once and expires in 24 hours; after that, use"
+		f' <a href="{esc(web_url("/forgot-password", brand))}">Forgot password</a>.</p>'
+		f"<p>Sign in at {esc(web_url('/login', brand))} with {esc(account.contact_email)}.</p>",
+		brand,
 	)
 
 
 def send_payment_link(account, site: str, plan, user: str, with_password: bool) -> bool:
 	esc = frappe.utils.escape_html
-	billing = web_url("/customer/billing")
+	brand = brands.account_brand(account.name)
+	billing = web_url("/customer/billing", brand)
 	html = (
 		f"<p>Hello {esc(account.account_name)},</p>"
 		f"<p>Your payment for <b>{esc(site)}</b> ({esc(plan.plan_name)}) is due.</p>"
@@ -150,10 +175,10 @@ def send_payment_link(account, site: str, plan, user: str, with_password: bool) 
 	)
 	if with_password:
 		html += (
-			f'<p>You have not set a password yet: <a href="{esc(issue_password_link(user))}">set it here</a>'
-			" (the link works once and expires in 24 hours).</p>"
+			f'<p>You have not set a password yet: <a href="{esc(issue_password_link(user, brand))}">set it'
+			" here</a> (the link works once and expires in 24 hours).</p>"
 		)
-	return send_email(account.contact_email, "Your GrowthX payment link", html)
+	return send_email(account.contact_email, _WORDS[brand]["payment_link"], html, brand)
 
 
 def random_password() -> str:

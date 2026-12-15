@@ -9,6 +9,7 @@ closed. A customer reply reopens a resolved ticket; a closed ticket takes no mor
 import frappe
 from frappe.utils import escape_html, now_datetime
 
+from growthx_core import brands
 from growthx_core.api.v1._core import ApiError, web_url
 
 SUPPORT_EMAIL = "support@tbogrowthx.com"
@@ -28,7 +29,11 @@ TRANSITIONS = {
 }
 
 
-def support_inbox() -> str:
+def support_inbox(brand: str = "growthx") -> str:
+	"""Where the brand's support email goes. growthx never reads the brand settings (brands.settings uses
+	the same conf/constant for growthx, so neither calls the other)."""
+	if brand == "tbo":
+		return brands.settings("tbo").support_email
 	return frappe.conf.get("growthx_support_email") or SUPPORT_EMAIL
 
 
@@ -169,6 +174,9 @@ def is_staff_user(user: str) -> bool:
 # Each is best effort: the ticket and message are saved either way, and a failure goes to the
 # Error Log. Text from people is escaped; headers (subject) are collapsed to one line. Nothing
 # secret is ever sent: only the ticket id, subject, message text and a link to the portal.
+# The team's alerts (new ticket, customer reply) go to the support inbox of the account's brand; their
+# links stay on the GrowthX admin, which only staff use. The customer's email (staff reply) is the brand's:
+# sender, reply-to, wording and link.
 
 
 def _subject(ticket, prefix="") -> str:
@@ -186,12 +194,16 @@ def _send(ticket, **kwargs):
 		frappe.log_error(title=f"GrowthX: could not email support ticket {ticket.name}")
 
 
+def _brand(ticket) -> str:
+	return brands.account_brand(ticket.account)
+
+
 def email_new_ticket(ticket, message):
 	account_name = frappe.db.get_value("GX Account", ticket.account, "account_name")
 	email = frappe.db.get_value("User", ticket.customer_user, "email")
 	_send(
 		ticket,
-		recipients=[support_inbox()],
+		recipients=[support_inbox(_brand(ticket))],
 		reply_to=email,
 		subject=_subject(ticket, "New ticket "),
 		message=(
@@ -210,18 +222,21 @@ def email_staff_reply(ticket, message):
 	email = frappe.db.get_value("User", ticket.customer_user, "email")
 	if not email:
 		return
+	brand = _brand(ticket)
+	team = "Team Back Office" if brand == "tbo" else "GrowthX"
 	_send(
 		ticket,
 		recipients=[email],
-		reply_to=support_inbox(),
+		reply_to=support_inbox(brand),
 		subject=_subject(ticket, "Re: "),
 		message=(
-			f"<p>{escape_html(message.author_name)} from GrowthX support replied to your ticket "
+			f"<p>{escape_html(message.author_name)} from {team} support replied to your ticket "
 			f"{escape_html(ticket.name)}:</p>"
 			f"<p>{_text(message.body)}</p>"
-			f'<p><a href="{web_url("/customer/support/" + ticket.name)}">View the conversation '
+			f'<p><a href="{web_url("/customer/support/" + ticket.name, brand)}">View the conversation '
 			"and reply</a> (sign in required).</p>"
 		),
+		**({"sender": brands.sender(brand)} if brand == "tbo" else {}),
 	)
 
 
@@ -229,7 +244,7 @@ def email_customer_reply(ticket, message):
 	assignee_email = ticket.assigned_to and frappe.db.get_value("User", ticket.assigned_to, "email")
 	_send(
 		ticket,
-		recipients=[assignee_email or support_inbox()],
+		recipients=[assignee_email or support_inbox(_brand(ticket))],
 		reply_to=frappe.db.get_value("User", ticket.customer_user, "email"),
 		subject=_subject(ticket, "Customer reply "),
 		message=(

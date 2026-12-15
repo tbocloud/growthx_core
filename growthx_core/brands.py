@@ -118,9 +118,15 @@ def settings(brand: str) -> frappe._dict:
 	values.enabled = bool(cint(row.get("enabled")))
 	values.display_name = values.display_name or SEEDS[brand]["display_name"]
 	if brand == "growthx":
+		# support.py imports this module, so its constant is imported here, at call time.
+		from growthx_core.support import SUPPORT_EMAIL
+
 		values.web_url = values.web_url or frappe.conf.get("growthx_web_url") or frappe.utils.get_url()
 		values.sender = None  # the default outgoing Email Account
-		values.support_email = values.support_email or _growthx_support_inbox()
+		# The same address as support.support_inbox("growthx"), which never calls settings().
+		values.support_email = (
+			values.support_email or frappe.conf.get("growthx_support_email") or SUPPORT_EMAIL
+		)
 		values.print_format = values.print_format or GROWTHX_PRINT_FORMAT
 	else:
 		values.sender = f"{values.display_name} <{values.sender_email}>" if values.sender_email else None
@@ -129,11 +135,10 @@ def settings(brand: str) -> frappe._dict:
 	return values
 
 
-def _growthx_support_inbox() -> str:
-	# support.support_inbox() for growthx never reads brand settings, so this can't loop.
-	from growthx_core import support
-
-	return support.support_inbox()
+def sender(brand: str) -> str | None:
+	"""The `sender` for frappe.sendmail: "Name <address>" for tbo; None for growthx, whose mail goes
+	through the default outgoing Email Account as before."""
+	return settings(brand).sender
 
 
 def ensure_brands() -> None:

@@ -1,6 +1,7 @@
 import frappe
 from frappe.utils import escape_html, get_url_to_form
 
+from growthx_core import brands, support
 from growthx_core.api.v1._core import (
 	RateLimit,
 	body,
@@ -12,16 +13,15 @@ from growthx_core.api.v1._core import (
 	ok,
 )
 
-# Where new contact requests are emailed. site_config `growthx_support_email` overrides it.
-SUPPORT_EMAIL = "support@tbogrowthx.com"
 SOURCES = ("contact", "support")
 
 
 @endpoint(methods=("POST",), auth=False, rate_limit=RateLimit(5, 60 * 60))
 def submit():
 	"""The website's Contact form (source "contact") and the customer Support form (source "support",
-	sent with the customer's token). Saved as a GX Contact Request and emailed to support. The customer
-	comes only from a signed-in caller's token, never from the body."""
+	sent with the customer's token). Saved as a GX Contact Request and emailed to support: the support
+	inbox of the customer's brand (support.support_inbox; site_config `growthx_support_email` overrides
+	GrowthX's). The customer comes only from a signed-in caller's token, never from the body."""
 	data = body()
 	source = get_choice(data, "source", SOURCES, default="contact")
 	doc = frappe.get_doc(
@@ -57,7 +57,7 @@ def _email_support(doc):
 		esc = escape_html
 		text = esc(doc.message).replace("\n", "<br>")
 		frappe.sendmail(
-			recipients=[frappe.conf.get("growthx_support_email") or SUPPORT_EMAIL],
+			recipients=[support.support_inbox(brands.account_brand(doc.customer))],
 			reply_to=doc.email,
 			subject=f"{'Support' if doc.source == 'support' else 'Contact'} request from {_one_line(doc.full_name)}"
 			+ (f" ({_one_line(doc.company)})" if _one_line(doc.company) else ""),
