@@ -192,7 +192,7 @@ class TestBrands(IntegrationTestCase):
 		self.assertEqual(tbo.enabled, 0)  # the switch is off by default
 		self.assertEqual(tbo.web_url, "https://portal.teambackoffice.com")
 		self.assertEqual(tbo.sender_email, "noreply@teambackoffice.com")
-		self.assertFalse(tbo.print_format)
+		self.assertEqual(tbo.print_format, "Team Back Office Tax Invoice")  # filled in while empty
 		growthx = frappe.get_doc("GX Brand", "growthx")
 		self.assertEqual(growthx.enabled, 1)
 		self.assertEqual(growthx.print_format, "GrowthX Tax Invoice")

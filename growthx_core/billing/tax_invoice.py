@@ -31,12 +31,24 @@ supplier's address (it expects a letterhead to), shows the company logo even whe
 puts its heading in the page header, which wkhtmltopdf repeats on every page. Ours has one heading in
 the page: the company with its address, state, state code and GSTIN, "Tax Invoice", the number and
 the date. No letterhead.
+
+The print format follows the brand stored on the invoice when it was issued (Sales Invoice gx_brand,
+print_format_for), never the account's brand now: an invoice issued under tbo is always "Team Back Office
+Tax Invoice", the same invoice with the Team Back Office logo, and one issued under growthx (or before
+brands) always GrowthX's. The logo is in the page as a data: URI (tbo_invoice_logo), since wkhtmltopdf
+fetches any other image from the site's own address, and a failed fetch fails the whole PDF.
 """
+
+import base64
 
 import frappe
 from frappe.utils import cint, flt, nowdate
 
-PRINT_FORMAT = "GrowthX Tax Invoice"
+from growthx_core import brands
+
+# GrowthX's print format: growthx invoices' (brands.settings), and the Sales Invoice default in the desk.
+PRINT_FORMAT = brands.GROWTHX_PRINT_FORMAT
+TBO_LOGO = ("public", "images", "tbo-logo.png")
 # GST on each line is rounded to the paisa, so the computed tax may differ from the exact split by a
 # paisa or two.
 TAX_TOLERANCE = 0.05
@@ -269,14 +281,29 @@ def check(si, details, plan):
 		raise _unavailable(f"invoice for plan {plan.name}: " + "; ".join(problems))
 
 
+def print_format_for(invoice: str) -> str:
+	"""The invoice's print format: that of the brand stored on it when it was issued (gx_brand). Empty, on
+	invoices from before brands, is growthx."""
+	brand = frappe.db.get_value("Sales Invoice", invoice, "gx_brand") or "growthx"
+	return brands.settings(brand).print_format
+
+
+def tbo_invoice_logo() -> str:
+	"""Jinja method (hooks.py) for the Team Back Office Tax Invoice: its logo, as a data: URI."""
+	with open(frappe.get_app_path("growthx_core", *TBO_LOGO), "rb") as f:
+		return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+
+
 def pdf(invoice: str) -> bytes:
-	"""What frappe.get_print(as_pdf=True) does for wkhtmltopdf, with no letterhead."""
+	"""What frappe.get_print(as_pdf=True) does for wkhtmltopdf, with no letterhead, in the invoice's own
+	print format (print_format_for)."""
 	from frappe.utils.pdf import get_pdf
 
 	from growthx_core.billing.payu import _as_administrator
 
+	print_format = print_format_for(invoice)
 	with _as_administrator():
-		return get_pdf(frappe.get_print("Sales Invoice", invoice, PRINT_FORMAT, no_letterhead=1))
+		return get_pdf(frappe.get_print("Sales Invoice", invoice, print_format, no_letterhead=1))
 
 
 def filename(invoice: str) -> str:

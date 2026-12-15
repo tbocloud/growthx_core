@@ -291,8 +291,12 @@ after_install = "growthx_core.setup.install.after_install"
 after_migrate = ["growthx_core.setup.install.after_migrate"]
 
 # Online checkout (PayU): a payment that settles a GX Checkout's invoice activates its plan.
-# GST invoice numbers GX/26-27/0001 (growthx_core.setup.gst): the financial year from its dates.
+# GST invoice numbers GX/26-27/0001 (growthx_core.setup.gst): the financial year from its dates. A brand's
+# own series (GX Brand invoice_series, e.g. TBO/.GXFY./.####) uses it too.
 naming_series_variables = {"GXFY": "growthx_core.setup.gst.naming_fiscal_year"}
+
+# The Team Back Office Tax Invoice prints its logo from the page itself (growthx_core.billing.tax_invoice).
+jinja = {"methods": ["growthx_core.billing.tax_invoice.tbo_invoice_logo"]}
 
 doc_events = {
 	"Payment Entry": {

@@ -135,6 +135,79 @@ def ensure_gst_company():
 	frappe.db.commit()
 
 
+def make_plan():
+	"""PRODUCT, its Item ITEM and the plan PLAN (₹1,50,000 once, GST 18% included). Returns the plan."""
+	frappe.get_doc(
+		{
+			"doctype": "GX Product",
+			"slug": PRODUCT,
+			"product_name": "Checkout Test",
+			"availability": "available",
+		}
+	).insert()
+	frappe.get_doc(
+		{
+			"doctype": "Item",
+			"item_code": ITEM,
+			"item_name": "Checkout Test Lifetime",
+			"item_group": "Services",
+			"stock_uom": "Nos",
+			"is_stock_item": 0,
+			**item_gst(),
+		}
+	).insert()
+	return frappe.get_doc(
+		{
+			"doctype": "GX Plan",
+			"plan_id": PLAN,
+			"product": PRODUCT,
+			"plan_name": "Lifetime",
+			"billing_interval": "one_time",
+			"price": 150000,
+			"gst_included": 1,
+			"gst_rate": 18,
+			"is_active": 1,
+			"item": ITEM,
+		}
+	).insert()
+
+
+def make_customer(email, company):
+	"""(user, GX Account) of a customer trialing PLAN, with an ERPNext Customer and Kerala billing details."""
+	user, _ = accounts.create_customer_account(
+		email=email, full_name="Checkout Test", company=company, password="Long-Enough-Pass-91"
+	)
+	account = frappe.db.get_value("GX Account", {"user": user})
+	frappe.get_doc(
+		{
+			"doctype": "GX Subscription",
+			"account": account,
+			"plan": PLAN,
+			"status": "trialing",
+			"price": 150000,
+		}
+	).insert(ignore_permissions=True)
+	doc = frappe.get_doc("GX Account", account)
+	payu.ensure_customer(doc)
+	billing_details.save(doc, KERALA)
+	return user, account
+
+
+@contextmanager
+def print_view():
+	"""What Frappe's print view needs in a test. CI's bench has no built assets (bench init
+	--skip-assets), so include_style('print.bundle.css') would find no assets.json; and the website
+	router reads the request's environ. Yields the request."""
+	with patch("frappe.utils.get_assets_json", return_value={}):
+		request = EnvironBuilder(path="/api/method/growthx_core.api.v1.customer.invoice_pdf").get_request()
+		previous = getattr(frappe.local, "request", None)
+		frappe.local.request = request
+		try:
+			yield request
+		finally:
+			frappe.local.request = previous
+
+
 def _last_error() -> str:
 	"""The newest Error Log, for assert messages: a 500's traceback is only there (e.g. on CI)."""
 	row = frappe.get_all("Error Log", fields=["method", "error"], order_by="creation desc", limit=1)
@@ -195,39 +268,7 @@ class TestCheckoutPayU(IntegrationTestCase):
 	def setUp(self):
 		self.started = now_datetime()
 		frappe.set_user("Administrator")
-		frappe.get_doc(
-			{
-				"doctype": "GX Product",
-				"slug": PRODUCT,
-				"product_name": "Checkout Test",
-				"availability": "available",
-			}
-		).insert()
-		frappe.get_doc(
-			{
-				"doctype": "Item",
-				"item_code": ITEM,
-				"item_name": "Checkout Test Lifetime",
-				"item_group": "Services",
-				"stock_uom": "Nos",
-				"is_stock_item": 0,
-				**item_gst(),
-			}
-		).insert()
-		self.plan = frappe.get_doc(
-			{
-				"doctype": "GX Plan",
-				"plan_id": PLAN,
-				"product": PRODUCT,
-				"plan_name": "Lifetime",
-				"billing_interval": "one_time",
-				"price": 150000,
-				"gst_included": 1,
-				"gst_rate": 18,
-				"is_active": 1,
-				"item": ITEM,
-			}
-		).insert()
+		self.plan = make_plan()
 		self.user, self.account = self._customer("gx-checkout@example.com", "Checkout Solar")
 		self.patches = [
 			patch.dict(frappe.local.conf, {"growthx_company": COMPANY}),
@@ -245,23 +286,7 @@ class TestCheckoutPayU(IntegrationTestCase):
 		frappe.db.rollback()
 
 	def _customer(self, email, company):
-		user, _ = accounts.create_customer_account(
-			email=email, full_name="Checkout Test", company=company, password="Long-Enough-Pass-91"
-		)
-		account = frappe.db.get_value("GX Account", {"user": user})
-		frappe.get_doc(
-			{
-				"doctype": "GX Subscription",
-				"account": account,
-				"plan": PLAN,
-				"status": "trialing",
-				"price": 150000,
-			}
-		).insert(ignore_permissions=True)
-		doc = frappe.get_doc("GX Account", account)
-		payu.ensure_customer(doc)
-		billing_details.save(doc, KERALA)
-		return user, account
+		return make_customer(email, company)
 
 	def _checkout(self, user=None, **data):
 		frappe.set_user(user or self.user)
@@ -1267,21 +1292,8 @@ class TestCheckoutPayU(IntegrationTestCase):
 			frappe.db.exists("Sales Invoice", {"customer": self._erp_customer(), "docstatus": 1})
 		)
 
-	@contextmanager
 	def _print_view(self):
-		"""What Frappe's print view needs in a test. CI's bench has no built assets (bench init
-		--skip-assets), so include_style('print.bundle.css') would find no assets.json; and the website
-		router reads the request's environ. Yields the request."""
-		with patch("frappe.utils.get_assets_json", return_value={}):
-			request = EnvironBuilder(
-				path="/api/method/growthx_core.api.v1.customer.invoice_pdf"
-			).get_request()
-			previous = getattr(frappe.local, "request", None)
-			frappe.local.request = request
-			try:
-				yield request
-			finally:
-				frappe.local.request = previous
+		return print_view()
 
 	def _pdf(self, invoice, user=None):
 		frappe.set_user(user or self.user)

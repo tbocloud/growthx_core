@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 import frappe
 from frappe.utils import add_to_date, flt, get_datetime, getdate, now_datetime, nowdate
 
+from growthx_core import brands
 from growthx_core.api.v1._core import ApiError, audit
 from growthx_core.billing import payments, tax_invoice
 from growthx_core.partners import commissions
@@ -251,8 +252,15 @@ def cancel_open_checkouts(account_name: str, product: str):
 
 
 def _make_invoice(account, plan, buyer, remarks: str | None = None):
-	"""The plan's GST tax invoice (submitted), for the buyer from tax_invoice.buyer()."""
+	"""The plan's GST tax invoice (submitted), for the buyer from tax_invoice.buyer().
+
+	The account's brand now is stored on the invoice (gx_brand), so its print format never changes, even if
+	the account's brand does. A brand with an invoice series (tbo's) names it with that series; otherwise
+	(growthx) the Sales Invoice default, GX/.GXFY./.####, names it."""
 	product_name = frappe.db.get_value("GX Product", plan.product, "product_name")
+	brand = brands.account_brand(account.name)
+	look = brands.settings(brand)
+	remarks = remarks or f"{look.display_name} {product_name} {plan.plan_name}, paid online (PayU)"
 	customer = ensure_customer(account)
 	seller = company()
 	tax_invoice.sync_customer_name(customer, buyer)
@@ -262,6 +270,7 @@ def _make_invoice(account, plan, buyer, remarks: str | None = None):
 				"doctype": "Sales Invoice",
 				"customer": customer,
 				"company": seller,
+				"gx_brand": brand,
 				"posting_date": nowdate(),
 				"due_date": nowdate(),
 				"items": [
@@ -272,9 +281,11 @@ def _make_invoice(account, plan, buyer, remarks: str | None = None):
 						"description": f"{product_name}, {plan.plan_name} plan",
 					}
 				],
-				"remarks": remarks or f"GrowthX {product_name} {plan.plan_name}, paid online (PayU)",
+				"remarks": remarks,
 			}
 		)
+		if look.invoice_series:
+			si.naming_series = look.invoice_series
 		tax_invoice.apply(si, buyer, plan, seller)
 		si.insert(ignore_permissions=True)
 		tax_invoice.check(si, buyer, plan)

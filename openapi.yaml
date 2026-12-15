@@ -5742,7 +5742,7 @@ components:
       required: [id, number, status, subtotal, tax, total, issuedAt]
       properties:
         id: { type: string }
-        number: { type: string, example: GX/26-27/0001, description: "GST invoice number: GX/<financial year>/<sequence>, at most 16 characters" }
+        number: { type: string, example: GX/26-27/0001, description: "GST invoice number in the series of the brand it was issued under, at most 16 characters: GX/<financial year>/<sequence> (growthx), TBO/<financial year>/<sequence> by default (tbo; the series is a setting). Do not parse it." }
         status: { $ref: "#/components/schemas/InvoiceStatus" }
         subtotal: { $ref: "#/components/schemas/Money" }
         tax: { $ref: "#/components/schemas/Money", description: "Total GST (CGST+SGST, or IGST)" }

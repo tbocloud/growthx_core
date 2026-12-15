@@ -15,6 +15,20 @@ from growthx_core.api.v1._core import ROLE_MAP, validation_error
 
 BRANDS = ("growthx", "tbo")
 GROWTHX_PRINT_FORMAT = "GrowthX Tax Invoice"
+TBO_PRINT_FORMAT = "Team Back Office Tax Invoice"
+
+# Sales Invoice's gx_brand: the brand an invoice is issued under (payu._make_invoice). Its print format follows
+# it for good (tax_invoice.print_format_for); empty, on invoices from before brands, means growthx.
+INVOICE_BRAND_FIELD = {
+	"fieldname": "gx_brand",
+	"label": "Brand",
+	"fieldtype": "Select",
+	"options": "\n".join(BRANDS),
+	"read_only": 1,
+	"print_hide": 1,
+	"insert_after": "naming_series",
+	"description": "Set by Core when it issues the invoice; picks its print format. Empty: growthx.",
+}
 
 # What ensure_brands() inserts for a brand that has no record yet.
 SEEDS = {
@@ -129,6 +143,7 @@ def settings(brand: str) -> frappe._dict:
 		values.print_format = values.print_format or GROWTHX_PRINT_FORMAT
 	else:
 		values.sender = f"{values.display_name} <{values.sender_email}>" if values.sender_email else None
+		values.print_format = values.print_format or TBO_PRINT_FORMAT
 	if values.web_url:
 		values.web_url = values.web_url.rstrip("/")
 	return values
@@ -153,9 +168,44 @@ def mail_kwargs(brand: str) -> dict:
 
 def ensure_brands() -> None:
 	"""Insert the GX Brand records that are missing (install and every migrate). An existing record is
-	never changed, so edits made in the desk stay."""
+	never changed, so edits made in the desk stay; only tbo's print format is filled in while it is empty.
+	Then Sales Invoice's gx_brand field, and each brand's invoice series as a naming-series option. Running
+	it again changes nothing."""
 	for brand in BRANDS:
 		if not frappe.db.exists("GX Brand", brand):
 			frappe.get_doc({"doctype": "GX Brand", "brand": brand, **SEEDS[brand]}).insert(
 				ignore_permissions=True
 			)
+	if not frappe.db.get_value("GX Brand", "tbo", "print_format") and frappe.db.exists(
+		"Print Format", TBO_PRINT_FORMAT
+	):
+		frappe.db.set_value("GX Brand", "tbo", "print_format", TBO_PRINT_FORMAT)
+	ensure_invoice_brand_field()
+	for brand in BRANDS:
+		ensure_series(settings(brand).invoice_series)
+
+
+def ensure_invoice_brand_field() -> None:
+	"""Sales Invoice's gx_brand custom field (INVOICE_BRAND_FIELD). Left alone when it is already so."""
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	create_custom_fields({"Sales Invoice": [INVOICE_BRAND_FIELD]})
+
+
+def ensure_series(series: str | None) -> None:
+	"""Make `series` one of Sales Invoice's naming-series options, added after the others, so Core can name
+	invoices with it. The default (GX/.GXFY./.####, setup.gst) and the other options never change, and a
+	series that is already an option changes nothing. Options are only ever added: after a brand's series
+	changes, the old one stays, as do the invoices numbered with it."""
+	from frappe.custom.doctype.property_setter.property_setter import make_property_setter
+
+	series = (series or "").strip()
+	if not series:
+		return
+	options = frappe.get_meta("Sales Invoice").get_field("naming_series").options or ""
+	if series in (option.strip() for option in options.split("\n")):
+		return
+	kept = options.rstrip("\n")  # every option as it is, in its order
+	value = f"{kept}\n{series}" if kept.strip() else series
+	make_property_setter("Sales Invoice", "naming_series", "options", value, "Text")
+	frappe.clear_cache(doctype="Sales Invoice")
