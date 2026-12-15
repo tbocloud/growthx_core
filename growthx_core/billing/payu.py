@@ -5,8 +5,10 @@
 2. PayU sends the customer back through frappe_payu's payment_response. The app checks the payment
    with PayU's verify API, marks the Payment Request paid (a Payment Entry against the invoice) and
    sends the customer to the website's billing page with `?payu_txnid=…` (PayU Settings: "After-payment
-   Link" + "Return Customers Straight to the After-payment Link"). If the customer never comes back,
-   the PayU webhook and the app's 15-minute check do the same.
+   Link" + "Return Customers Straight to the After-payment Link"). A tbo account's payment goes back to the
+   portal's billing page instead (set_return_url on its payment link). If the customer never comes back,
+   the PayU webhook and the app's 15-minute check do the same. The app's receipt is Team Back Office's for an
+   invoice issued under tbo (billing.payu_brand, the payu_confirmation_overrides hook).
 3. `on_payment_entry_submit` (doc_events): the invoice of a GX Checkout is settled, so the customer's
    subscription becomes active, exactly as with admin.record_payment.
 4. `billing.checkout_status`: the billing page asks for the result.
@@ -24,7 +26,7 @@ import frappe
 from frappe.utils import add_to_date, flt, get_datetime, getdate, now_datetime, nowdate
 
 from growthx_core import brands
-from growthx_core.api.v1._core import ApiError, audit
+from growthx_core.api.v1._core import ApiError, audit, web_url
 from growthx_core.billing import payments, tax_invoice
 from growthx_core.partners import commissions
 
@@ -94,6 +96,8 @@ def create_checkout(account, plan):
 			# PayU already has the money for this checkout; a new attempt would let them pay twice.
 			# (A recent Queued attempt is fine: that's the customer retrying on PayU's page.)
 			raise _payment_in_progress()
+		if brands.account_brand(account_name) == "tbo":
+			_return_to_portal(checkout.payment_request)
 		return checkout, start_attempt(checkout.payment_request)
 	except (frappe.ValidationError, frappe.PermissionError) as e:
 		# ERPNext or PayU set-up problems (no price list, no fiscal year, a refused link...): not
@@ -349,11 +353,27 @@ def start_attempt(payment_request: str) -> dict:
 	website server's address. billing.create_checkout has its own per-user limit."""
 	from frappe_payu import gateway as payu_gateway
 
+	return inspect.unwrap(payu_gateway.start_payment)(_link_token(payment_request))
+
+
+def _return_to_portal(payment_request: str):
+	"""A tbo customer comes back from PayU to the portal's billing page, not the After-payment Link (the GrowthX
+	website's): frappe_payu's set_return_url on this Payment Request's payment link, before the attempt starts
+	(each attempt copies the link's data then). It counts while PayU Settings' "Return Customers Straight to the
+	After-payment Link" is ticked. If frappe_payu refuses it (frappe.ValidationError), the checkout fails like
+	any other PayU set-up problem rather than send the customer to GrowthX's page."""
+	from frappe_payu import gateway as payu_gateway
+
+	payu_gateway.set_return_url(_link_token(payment_request), web_url("/customer/billing", "tbo"))
+
+
+def _link_token(payment_request: str) -> str:
+	"""The token of the Payment Request's PayU payment link (frappe_payu's /payu_checkout?token=…)."""
 	url = frappe.db.get_value("Payment Request", payment_request, "payment_url") or ""
 	token = (parse_qs(urlsplit(url).query).get("token") or [None])[0]
 	if not token:
 		raise Unavailable(f"Payment Request {payment_request} has no PayU payment link")
-	return inspect.unwrap(payu_gateway.start_payment)(token)
+	return token
 
 
 # ---------------------------------------------------------------- status

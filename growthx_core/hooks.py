@@ -305,6 +305,10 @@ doc_events = {
 	},
 }
 
+# frappe_payu's payment receipt: Team Back Office's for an invoice issued under tbo
+# (growthx_core.billing.payu_brand).
+payu_confirmation_overrides = ["growthx_core.billing.payu_brand.confirmation_overrides"]
+
 scheduler_events = {
 	"cron": {
 		# Resume provisioning jobs that are waiting on Press, or whose worker died
