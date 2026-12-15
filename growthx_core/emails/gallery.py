@@ -117,6 +117,8 @@ def layout_demo(brand: str) -> Email:
 			"This sample shows every part of the shared email layout, filled with the longest values we expect."
 			" It is not a real email.",
 			"A ticket subject typed by a customer, shown as typed: <b>bold</b> {{ 7*7 }} {% raw %}",
+			'A ticket message with links in it, shown as typed: <a href="/about">About</a>, src=logo.png,'
+			" background:url(/x.png)",
 		),
 		details_heading="Payment details",
 		details=(

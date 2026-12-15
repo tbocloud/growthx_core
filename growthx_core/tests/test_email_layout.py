@@ -30,6 +30,10 @@ TBO_FOOTER = "Team Back Office · https://teambackoffice.com"
 TBO_SENDER = "Team Back Office <noreply@teambackoffice.com>"
 TBO_INBOX = "support@teambackoffice.com"
 HOSTILE = "<b>x</b> {{ 7*7 }} {% raw %}"  # a ticket subject a customer could type
+# A ticket message with links and the like in it. Frappe puts its site address in front of each href=x,
+# src=x and :url(x) (frappe/utils/data.py); the reader must see this exactly as typed.
+LINKS = "<a href=\"/about\">About</a> HREF = '/x' Src =abc see src=logo.png, background:url(/x.png) : URL(y)"
+CORE_HOST = "core.tbogrowthx.com"  # stands in for Core's own address (Frappe's get_url) after Frappe's passes
 MALAYALAM = "ശ്രീ ലക്ഷ്മി"
 ARABIC = "محمد"
 URL = "https://example.test/customer/billing"
@@ -80,6 +84,17 @@ def _lines(html: str) -> list[str]:
 
 def _brands_of(growthx_only: bool) -> tuple[str, ...]:
 	return ("growthx",) if growthx_only else brands.BRANDS
+
+
+def _shown(text: str) -> str:
+	"""Text as the reader sees it: the invisible zero-width space left out, whitespace collapsed."""
+	return " ".join(text.replace(layout.ZWSP, "").split())
+
+
+def _typed(email: Email) -> list[str]:
+	"""The plain-text values of an email (Markup fragments aside): what a customer or staff member may have typed."""
+	values = (email.title, *email.intro, *(value for _, value in email.details), *email.closing)
+	return [value for value in values if isinstance(value, str) and not isinstance(value, Markup)]
 
 
 class LayoutCase(IntegrationTestCase):
@@ -145,6 +160,21 @@ class LayoutCase(IntegrationTestCase):
 		queued = self._queued(before)
 		self.assertEqual(len(queued), 1)
 		return self._mime(queued[0])
+
+	def _after_frappe(self, brand: str, email: Email) -> dict[str, tuple[str, str]]:
+		"""The email after every pass Frappe makes, with Core's own address (CORE_HOST) as Frappe's get_url:
+		{where: (content, what the reader sees)} for the formatted message (get_formatted_html, as the
+		gallery shows it) and the queued HTML and plain-text parts."""
+		with patch("frappe.utils.data.get_url", return_value=f"https://{CORE_HOST}"):
+			formatted = get_formatted_html(
+				email.subject, layout.render(brand, email), raw_html=True, add_css=False
+			)
+			queued_html, queued_text, _ = self._parts(self._send_one(brand, email))
+		return {
+			"formatted": (formatted, html_to_plain_text(formatted)),
+			"queued html": (queued_html, html_to_plain_text(queued_html)),
+			"queued text": (queued_text, queued_text),
+		}
 
 
 class TestEmailLayout(LayoutCase):
@@ -278,6 +308,27 @@ class TestEmailLayout(LayoutCase):
 			sorted(f["filename"] for f in layout.images("growthx")),
 		)
 		self.assertIn("private/files/x.pdf", html_to_plain_text(sent))
+
+		# Frappe then puts its own address in front of every href=x, src=x and :url(x) it finds, quoted or
+		# not: in the HTML (scrub_urls in get_formatted_html) and in the plain-text part (expand_relative_urls).
+		# Customer text holding them reaches the reader as typed, with no address put into it.
+		email = _demo(intro=(LINKS,), details=(("Message", LINKS),))
+		for where, (content, seen) in self._after_frappe("growthx", email).items():
+			with self.subTest(where=where):
+				self.assertNotIn(CORE_HOST, content)
+				self.assertEqual(_shown(seen).count(LINKS), 2)
+
+		# A trusted link keeps its tag (Frappe leaves an http address alone); the text it was formatted
+		# with is guarded like any other.
+		reset = "https://example.test/reset?key=1"
+		email = _demo(intro=(Markup('<a href="{}">{}</a>').format(reset, "see src=abc"),))
+		self.assertIn(f'<a href="{reset}">see src{layout.ZWSP}=abc</a>', layout.render("growthx", email))
+		for where, (content, seen) in self._after_frappe("growthx", email).items():
+			with self.subTest(where=where):
+				self.assertNotIn(CORE_HOST, content)
+				self.assertIn("see src=abc", _shown(seen))
+				if where != "queued text":  # Frappe's plain-text part leaves link addresses out
+					self.assertIn(f'<a href="{reset}">', content)
 
 	def test_optional_parts_left_out(self):
 		html = layout.render(
@@ -486,6 +537,15 @@ class TestEmailLayout(LayoutCase):
 						for content in (email.subject, html, text):
 							self.assertNotIn("growthx", content.lower())
 							self.assertNotIn("tbogrowthx", content.lower())
+					# The same after Frappe's own passes, which come after render: the typed text arrives
+					# as typed, and Frappe puts no address into it.
+					for where, (content, seen) in self._after_frappe(brand, email).items():
+						self.assertNotIn(CORE_HOST, content, where)
+						for value in _typed(email):
+							self.assertIn(_shown(value), _shown(seen), where)
+						if brand == "tbo":
+							self.assertNotIn("growthx", content.lower(), where)
+							self.assertNotIn("tbogrowthx", content.lower(), where)
 
 	def test_gallery_build(self):
 		gallery.load()

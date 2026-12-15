@@ -6,15 +6,22 @@ Account footer), with the three images carried inside it as inline parts referen
 is sent at once or queued.
 
 Every value is HTML-escaped. A `Markup` value is a trusted fragment built with Markup("...{}...").format(value),
-which escapes the value. Then, for every value, Markup included, three things that Frappe would otherwise act on
-are broken up: braces become &#123; and &#125; (Frappe runs a raw_html message through Jinja), ".__" becomes
-"&#46;__" (Frappe refuses such a template), and "embed=" gets a zero-width space (after Premailer has decoded
-the entities, Frappe turns every embed="path" in the message into an inline file read from disk). So customer
-text, such as a ticket subject or a company name, is only ever shown.
+which escapes the value. Then Frappe's own passes over the message are kept away from what a value says
+(_finalize), so customer text, such as a ticket subject or a company name, reaches the reader as typed:
+- Jinja (raw_html renders the message): braces become &#123; and &#125;, in the whole value.
+- Frappe refuses a template containing ".__": it becomes "&#46;__", in the whole value.
+- After Premailer has decoded the entities, Frappe rewrites the message's text with three patterns, all
+  case-sensitive and none caring whether they are inside a tag: embed="path" becomes an inline file read from
+  disk (frappe/email/email_body.py EMBED_PATTERN); href=x and src=x get the Core site's address put in front
+  of x (frappe/utils/data.py URLS_NOT_HTTP_TAG_PATTERN), in the HTML and in the plain-text part; ":url(x)"
+  likewise (URL_NOTATION_PATTERN). A zero-width space after "embed", "href", "src" and "url", in any case,
+  stops all three: it is not whitespace to Python's regex. It goes only into text, never into the tags of a
+  Markup fragment, whose own links must keep working.
 """
 
 import functools
 import os
+import re
 import struct
 from dataclasses import dataclass
 
@@ -109,13 +116,20 @@ class Email:
 	closing: tuple[str | Markup, ...] = ()
 
 
+ZWSP = "\u200b"  # zero-width space: invisible, and not whitespace to Python's regex
+_TAG = re.compile(r"(<[^>]*>)")  # the tags of a Markup fragment (in text, < and > are escaped)
+_FRAPPE_REWRITES = re.compile(r"(embed|href|src)(?=\s*=)|(url)(?=\s*\()", re.IGNORECASE)
+
+
 def _finalize(value) -> Markup:
 	"""Every {{ value }} in layout.html (see the module docstring)."""
 	if value is None:
 		raise ValueError("None in an email; leave the part out instead")
 	text = str(escape(value))
 	text = text.replace("{", "&#123;").replace("}", "&#125;").replace(".__", "&#46;__")
-	return Markup(text.replace("embed=", "embed​="))
+	parts = _TAG.split(text)  # text, tag, text, ...: only the text parts change
+	parts[::2] = [_FRAPPE_REWRITES.sub(lambda found: found.group() + ZWSP, part) for part in parts[::2]]
+	return Markup("".join(parts))
 
 
 _ENV = jinja2.Environment(
