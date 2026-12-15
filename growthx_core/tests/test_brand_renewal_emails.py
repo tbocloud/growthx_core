@@ -4,7 +4,8 @@ CASES covers every kind in renewal_emails._CONTENT at the stages the renewal job
 of its wording: with and without a suspension day, a plan paid before or never paid, online payment on or
 off, and the first-due email's password links. The GrowthX golden checks pin today's exact subject and
 message for a growthx account, and for a Direct-only account while the tbo switch is off. For a tbo account
-every one comes from Team Back Office: its name, sender, reply-to, support inbox and portal links only.
+every one comes from Team Back Office (sender, reply-to, support inbox and portal links only) and names
+TBO Cloud, the product, where GrowthX's names its plan, payment or trial.
 frappe.sendmail is patched: nothing is ever sent."""
 
 import re
@@ -373,37 +374,40 @@ class TestSwitchOffRenewal(RenewalEmailCase):
 
 
 def _tbo(text: str) -> str:
-	"""A GrowthX golden as a tbo account gets it: portal links, the TBO inbox, the brand's name."""
+	"""A GrowthX golden as a tbo account gets it: portal links, the TBO inbox, and the product, TBO Cloud,
+	where GrowthX's names its plan, payment or trial (the trial-archived thanks also reads "using", not
+	"trying")."""
 	return (
 		text.replace(brand_mail.GROWTHX_WEB, brand_mail.PORTAL)
 		.replace(brand_mail.GX_INBOX, brand_mail.TBO_INBOX)
-		.replace("GrowthX", "Team Back Office")
+		.replace("Thank you for trying GrowthX.", "Thank you for using TBO Cloud.")
+		.replace("GrowthX", "TBO Cloud")
 	)
 
 
 # The subjects a tbo account gets, verbatim (five kinds' subjects name no brand and are unchanged).
 TBO_SUBJECTS = {
-	"paid_reminder -7": "Your Team Back Office plan for acme-erp.example.com renews in 7 days",
-	"paid_reminder -1 online": "Your Team Back Office plan for acme-erp.example.com renews in 1 day",
-	"paid_expired 0": "Your Team Back Office plan for acme-erp.example.com has expired",
-	"paid_expired 0 no suspend": "Your Team Back Office plan for acme-erp.example.com has expired",
-	"first_due 0": "Your Team Back Office payment for acme-erp.example.com is due",
-	"first_due 0 late no suspend": "Your Team Back Office payment for acme-erp.example.com is due",
-	"first_due 0 no password online": "Your Team Back Office payment for acme-erp.example.com is due",
-	"first_due 0 recent key": "Your Team Back Office payment for acme-erp.example.com is due",
+	"paid_reminder -7": "Your TBO Cloud plan for acme-erp.example.com renews in 7 days",
+	"paid_reminder -1 online": "Your TBO Cloud plan for acme-erp.example.com renews in 1 day",
+	"paid_expired 0": "Your TBO Cloud plan for acme-erp.example.com has expired",
+	"paid_expired 0 no suspend": "Your TBO Cloud plan for acme-erp.example.com has expired",
+	"first_due 0": "Your TBO Cloud payment for acme-erp.example.com is due",
+	"first_due 0 late no suspend": "Your TBO Cloud payment for acme-erp.example.com is due",
+	"first_due 0 no password online": "Your TBO Cloud payment for acme-erp.example.com is due",
+	"first_due 0 recent key": "Your TBO Cloud payment for acme-erp.example.com is due",
 	"paid_warning 1": "Reminder: pay before 2 Jan 2027 to keep acme-erp.example.com running",
 	"paid_warning 3 never paid": "Reminder: pay before 2 Jan 2027 to keep acme-erp.example.com running",
 	"paid_final 5": "Final notice: acme-erp.example.com will be suspended on 7 Jan 2027",
 	"paid_final 5 never paid online": "Final notice: acme-erp.example.com will be suspended on 7 Jan 2027",
 	"suspended": "Your site acme-erp.example.com is suspended",
 	"suspended never paid": "Your site acme-erp.example.com is suspended",
-	"canceled 0": "Your Team Back Office plan for acme-erp.example.com is cancelled",
-	"canceled 0 no suspend": "Your Team Back Office plan for acme-erp.example.com is cancelled",
-	"trial_reminder -3": "Your Team Back Office trial ends in 3 days",
-	"trial_reminder -1 no suspend": "Your Team Back Office trial ends in 1 day",
-	"trial_reminder -1 ends today": "Your Team Back Office trial has ended",
-	"trial_reminder -1 late": "Your Team Back Office trial has ended",
-	"trial_ended 0": "Your Team Back Office trial has ended and acme-erp.example.com is paused",
+	"canceled 0": "Your TBO Cloud plan for acme-erp.example.com is cancelled",
+	"canceled 0 no suspend": "Your TBO Cloud plan for acme-erp.example.com is cancelled",
+	"trial_reminder -3": "Your TBO Cloud trial ends in 3 days",
+	"trial_reminder -1 no suspend": "Your TBO Cloud trial ends in 1 day",
+	"trial_reminder -1 ends today": "Your TBO Cloud trial has ended",
+	"trial_reminder -1 late": "Your TBO Cloud trial has ended",
+	"trial_ended 0": "Your TBO Cloud trial has ended and acme-erp.example.com is paused",
 	"trial_archive_warning": "Your site acme-erp.example.com will be deleted on 25 Jan 2027",
 	"trial_archived": "Your site acme-erp.example.com has been deleted",
 }
@@ -448,9 +452,10 @@ class TestTboRenewalEmails(RenewalEmailCase):
 			self.assertEqual(brand_mail._key(kwargs["message"]), _tbo(GOLDEN[case][1]), case)
 
 	def test_tbo_renewal_wording(self):
-		"""The sentences that name the brand or its inbox, and the set-password link that works on the portal."""
+		"""The sentences that name the product or the brand's inbox, and the set-password link that works on the
+		portal."""
 		message = self._send("trial_archived", self.account, self.sub, self.tenant)["message"]
-		self.assertIn("<p>Thank you for trying Team Back Office. You are welcome back any time.</p>", message)
+		self.assertIn("<p>Thank you for using TBO Cloud. You are welcome back any time.</p>", message)
 		inbox = f'<a href="mailto:{brand_mail.TBO_INBOX}">{brand_mail.TBO_INBOX}</a>'
 		message = self._send("paid_expired 0", self.account, self.sub, self.tenant)["message"]
 		self.assertIn(f"{renewal_emails.NOT_OPEN_YET} Questions: {inbox}", message)
@@ -464,6 +469,16 @@ class TestTboRenewalEmails(RenewalEmailCase):
 		self.assertEqual(
 			frappe.db.get_value("User", self.account.user, "reset_password_key"), sha256_hash(key)
 		)
+
+	def test_tbo_renewal_product_name_setting(self):
+		"""The product name comes from the tbo brand's setting (GX Brand → Product name)."""
+		frappe.db.set_value("GX Brand", "tbo", "product_name", "TBO Cloud ERP")
+		kwargs = self._send("trial_archived", self.account, self.sub, self.tenant)
+		self.assertIn(
+			"<p>Thank you for using TBO Cloud ERP. You are welcome back any time.</p>", kwargs["message"]
+		)
+		kwargs = self._send("paid_expired 0", self.account, self.sub, self.tenant)
+		self.assertEqual(kwargs["subject"], "Your TBO Cloud ERP plan for acme-erp.example.com has expired")
 
 
 # ---------------------------------------------------------------- R6: a Direct customer's plan errors

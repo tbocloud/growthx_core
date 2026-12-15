@@ -531,9 +531,10 @@ def forgot_password():
 			user,
 			{"reset_password_key": sha256_hash(key), "last_reset_password_key_generated_on": now_datetime()},
 		)
-		# The user's brand, never the request's: a tbo customer's email comes from Team Back Office.
+		# The user's brand, never the request's: a tbo customer's email comes from Team Back Office, and the
+		# password is their Team Back Office portal password (their ERPNext site has its own, separate login).
 		brand = brands.user_brand(user)
-		name = "Team Back Office" if brand == "tbo" else "GrowthX"
+		name = "Team Back Office portal" if brand == "tbo" else "GrowthX"
 		link = web_url(f"/reset-password?key={key}", brand)
 		try:
 			frappe.sendmail(

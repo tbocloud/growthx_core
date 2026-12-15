@@ -9,8 +9,9 @@ invoices need it); otherwise the email says online payment isn't open yet (bank 
 pay online only). Without a `suspend` date (suspend_sites off) no email names a suspension or pause day. The
 wording is a first draft for Sammish to approve.
 
-A tbo account's email (brands.account_brand) comes from Team Back Office: its name, sender, support inbox and
-portal links. A growthx account's is exactly as before.
+A tbo account's email (brands.account_brand) comes from Team Back Office: its sender, support inbox and portal
+links; where GrowthX's names its plan, payment or trial, it names the product, TBO Cloud (_product). A growthx
+account's is exactly as before.
 """
 
 from datetime import date, timedelta
@@ -139,9 +140,10 @@ def _in_days(n: int) -> str:
 	return "1 day" if n == 1 else f"{n} days"
 
 
-def _name(brand: str) -> str:
-	"""The brand's name in an email: GrowthX's as before; another brand's display name (Team Back Office)."""
-	return "GrowthX" if brand == "growthx" else brands.settings(brand).display_name
+def _product(brand: str) -> str:
+	"""What the customer pays for, where an email names their plan, payment or trial: GrowthX's as before;
+	another brand's product name (TBO Cloud), never its company name."""
+	return "GrowthX" if brand == "growthx" else brands.settings(brand).product_name
 
 
 def payable_online(plan) -> bool:
@@ -173,7 +175,7 @@ def _expired_or_due(sub, what: str, due: date) -> str:
 def _paid_reminder(sub, site, what, dates, brand):
 	due, n = dates["due"], (dates["due"] - dates["today"]).days
 	return (
-		f"Your {_name(brand)} plan for {site} renews in {_in_days(n)}",
+		f"Your {_product(brand)} plan for {site} renews in {_in_days(n)}",
 		[
 			f"Your plan for {what} renews on <b>{_day(due)}</b>, in {_in_days(n)}. Renew now to keep your site running."
 		],
@@ -189,7 +191,7 @@ def _paid_expired(sub, site, what, dates, brand):
 		)
 	else:
 		text += " Please renew it to keep your site running."
-	return (f"Your {_name(brand)} plan for {site} has expired", [text])
+	return (f"Your {_product(brand)} plan for {site} has expired", [text])
 
 
 def _first_due(sub, site, what, dates, brand):
@@ -203,7 +205,7 @@ def _first_due(sub, site, what, dates, brand):
 		)
 	else:
 		text += " Please pay to keep your site running."
-	return (f"Your {_name(brand)} payment for {site} is due", [text])
+	return (f"Your {_product(brand)} payment for {site} is due", [text])
 
 
 def _paid_warning(sub, site, what, dates, brand):
@@ -252,17 +254,17 @@ def _canceled(sub, site, what, dates, brand):
 		f'If you change your mind, write to <a href="mailto:{esc(inbox)}">{esc(inbox)}</a> and we will help'
 		" you start again."
 	)
-	return (f"Your {_name(brand)} plan for {site} is cancelled", lines)
+	return (f"Your {_product(brand)} plan for {site} is cancelled", lines)
 
 
 def _trial_reminder(sub, site, what, dates, brand):
 	due = dates["due"]
 	n = (due - dates["today"]).days
 	if n > 0:
-		subject = f"Your {_name(brand)} trial ends in {_in_days(n)}"
+		subject = f"Your {_product(brand)} trial ends in {_in_days(n)}"
 		first = f"Your free trial of {what} ends on <b>{_day(due)}</b>, in {_in_days(n)}."
 	else:
-		subject = f"Your {_name(brand)} trial has ended"
+		subject = f"Your {_product(brand)} trial has ended"
 		first = f"Your free trial of {what} {'ends today' if n == 0 else f'ended on <b>{_day(due)}</b>'}."
 	second = "Choose a plan and pay to keep your site running"
 	if dates.get("suspend"):
@@ -274,7 +276,7 @@ def _trial_reminder(sub, site, what, dates, brand):
 
 def _trial_ended(sub, site, what, dates, brand):
 	return (
-		f"Your {_name(brand)} trial has ended and {site} is paused",
+		f"Your {_product(brand)} trial has ended and {site} is paused",
 		[
 			f"Your free trial of {what} ended on <b>{_day(dates['due'])}</b>, and your site is now paused.",
 			"Your data is safe: pay to continue where you left off.",
@@ -302,7 +304,9 @@ def _trial_archived(sub, site, what, dates, brand):
 			f"Your site {what} was paused when its trial or plan ended on <b>{_day(dates['due'])}</b>"
 			f" without payment, and was deleted on <b>{_day(dates['today'])}</b>, as we wrote before."
 			" Its data can't be recovered.",
-			f"Thank you for trying {_name(brand)}. You are welcome back any time.",
+			# GrowthX's line as before; a tbo customer paid for TBO Cloud, so "using" it, not "trying".
+			f"Thank you for {'trying' if brand == 'growthx' else 'using'} {_product(brand)}."
+			" You are welcome back any time.",
 		],
 	)
 

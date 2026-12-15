@@ -1,8 +1,10 @@
 """Brands: `growthx` (the default) and `tbo` (Team Back Office, the portal for ERPNext Direct customers).
 
 Each brand has one GX Brand record (its names, links, sender and invoice settings); `settings()` reads it
-with each brand's fallbacks filled in. An account's brand is never stored: `account_brand()` works it out
-from the account's sites each time.
+with each brand's fallbacks filled in. A brand has two names: `display_name`, the company (Team Back Office:
+the sender, support, invoices, the portal), and `product_name`, what the customer pays for (TBO Cloud: "Your
+TBO Cloud plan ..."). An account's brand is never stored: `account_brand()` works it out from the account's
+sites each time.
 
 The switch: while the `tbo` record's `enabled` is 0 (the default), every account is `growthx`, so
 everything behaves exactly as before.
@@ -36,6 +38,7 @@ SEEDS = {
 	"tbo": {
 		"enabled": 0,
 		"display_name": "Team Back Office",
+		"product_name": "TBO Cloud",
 		"web_url": "https://portal.teambackoffice.com",
 		"sender_email": "noreply@teambackoffice.com",
 		"support_email": "support@teambackoffice.com",
@@ -51,6 +54,7 @@ SEEDS = {
 
 _TEXT_FIELDS = (
 	"display_name",
+	"product_name",
 	"web_url",
 	"sender_email",
 	"support_email",
@@ -132,6 +136,7 @@ def settings(brand: str) -> frappe._dict:
 	values.enabled = bool(cint(row.get("enabled")))
 	values.display_name = values.display_name or SEEDS[brand]["display_name"]
 	if brand == "growthx":
+		values.product_name = "GrowthX"  # GrowthX's emails as before: the record's field isn't used
 		# support.py imports this module, so its constant is imported here, at call time.
 		from growthx_core.support import SUPPORT_EMAIL
 
@@ -142,6 +147,7 @@ def settings(brand: str) -> frappe._dict:
 		values.support_email = frappe.conf.get("growthx_support_email") or SUPPORT_EMAIL
 		values.print_format = values.print_format or GROWTHX_PRINT_FORMAT
 	else:
+		values.product_name = values.product_name or SEEDS[brand]["product_name"]
 		values.sender = f"{values.display_name} <{values.sender_email}>" if values.sender_email else None
 		values.print_format = values.print_format or TBO_PRINT_FORMAT
 	if values.web_url:

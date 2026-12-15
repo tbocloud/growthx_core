@@ -396,7 +396,11 @@ class TestTboEmails(BrandEmailCase):
 
 	def test_tbo_forgot_password_no_growthx(self):
 		kwargs = self._forgot_password(self.email)
-		self.assertTboCustomerEmail(kwargs, "Reset your Team Back Office password")
+		# their Team Back Office portal password: their ERPNext site has its own, separate login
+		self.assertTboCustomerEmail(kwargs, "Reset your Team Back Office portal password")
+		self.assertIn(
+			"<p>We received a request to reset your Team Back Office portal password.</p>", kwargs["message"]
+		)
 		key = re.search(rf'href="{PORTAL}/reset-password\?key=([0-9a-f]+)"', kwargs["message"]).group(1)
 		self.assertEqual(frappe.db.get_value("User", self.user, "reset_password_key"), sha256_hash(key))
 
@@ -409,9 +413,13 @@ class TestTboEmails(BrandEmailCase):
 
 	def test_tbo_send_payment_link_no_growthx(self):
 		kwargs = self._payment_link(self.user, self.account)
-		self.assertTboCustomerEmail(kwargs, "Your Team Back Office payment link")
+		self.assertTboCustomerEmail(kwargs, "Your TBO Cloud payment link")  # the product
 		self.assertIn(f'href="{PORTAL}/customer/billing"', kwargs["message"])
 		self.assertRegex(kwargs["message"], rf'href="{PORTAL}/reset-password\?key=[0-9a-f]+"')
+		frappe.db.set_value("GX Brand", "tbo", "product_name", "TBO Cloud ERP")  # the brand's setting
+		self.assertEqual(
+			self._payment_link(self.user, self.account)["subject"], "Your TBO Cloud ERP payment link"
+		)
 
 	def test_tbo_email_staff_reply_no_growthx(self):
 		ticket, kwargs = self._staff_reply(self.user, self.account)

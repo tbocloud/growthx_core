@@ -31,6 +31,12 @@
    "in_list_view": 1
   },
   {
+   "fieldname": "product_name",
+   "fieldtype": "Data",
+   "label": "Product name",
+   "description": "The plan the customer pays for, as the brand's emails name it (\"Your TBO Cloud plan for ...\"). The company stays the Display Name. tbo: empty uses TBO Cloud. growthx: not used; GrowthX's emails always say GrowthX."
+  },
+  {
    "fieldname": "section_contact",
    "fieldtype": "Section Break",
    "label": "Website and email"
@@ -110,7 +116,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-15 20:00:00.000000",
+ "modified": "2026-12-15 21:00:00.000000",
  "modified_by": "Administrator",
  "module": "GrowthX Core",
  "name": "GX Brand",
@@ -135,6 +141,7 @@
   "brand",
   "enabled",
   "display_name",
+  "product_name",
   "section_contact",
   "web_url",
   "sender_email",

@@ -128,19 +128,19 @@ def send_email(email: str, subject: str, html: str, brand: str = "growthx") -> b
 _send = send_email  # the earlier name
 
 
-# The words of the two emails below that differ by the account's brand (growthx's are today's).
+# The words of the invite and the plan errors above that differ by the account's brand (growthx's are
+# today's). For tbo they name the company: billed through Team Back Office, its portal. The payment link
+# names the product instead (send_payment_link).
 _WORDS = {
 	"growthx": {
 		"name": "GrowthX",
 		"dashboard": "GrowthX dashboard",
 		"invite": "Pay for your ERPNext site on GrowthX",
-		"payment_link": "Your GrowthX payment link",
 	},
 	"tbo": {
 		"name": "Team Back Office",
 		"dashboard": "Team Back Office portal",
 		"invite": "Pay for your ERPNext site",
-		"payment_link": "Your Team Back Office payment link",
 	},
 }
 
@@ -179,7 +179,10 @@ def send_payment_link(account, site: str, plan, user: str, with_password: bool) 
 			f'<p>You have not set a password yet: <a href="{esc(issue_password_link(user, brand))}">set it'
 			" here</a> (the link works once and expires in 24 hours).</p>"
 		)
-	return send_email(account.contact_email, _WORDS[brand]["payment_link"], html, brand)
+	# The product the customer pays for: "Your GrowthX payment link" as before; for tbo, "Your TBO Cloud
+	# payment link" (the brand's product name).
+	subject = f"Your {brands.settings(brand).product_name} payment link"
+	return send_email(account.contact_email, subject, html, brand)
 
 
 def random_password() -> str:

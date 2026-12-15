@@ -184,6 +184,20 @@ class TestBrands(IntegrationTestCase):
 		with patch.dict(frappe.conf, {"growthx_support_email": "help@example.test"}):
 			self.assertEqual(brands.settings("growthx").support_email, "help@example.test")
 
+	def test_settings_product_name(self):
+		"""What the customer pays for: tbo's record (TBO Cloud when it is empty); always GrowthX for growthx,
+		whose emails a desk edit must not change."""
+		self.assertEqual(brands.settings("tbo").product_name, "TBO Cloud")
+		for empty in ("", "  ", None):
+			frappe.db.set_value("GX Brand", "tbo", "product_name", empty)
+			self.assertEqual(brands.settings("tbo").product_name, "TBO Cloud", repr(empty))
+		frappe.db.set_value("GX Brand", "tbo", "product_name", " TBO Cloud ERP ")
+		self.assertEqual(brands.settings("tbo").product_name, "TBO Cloud ERP")
+
+		self.assertEqual(brands.settings("growthx").product_name, "GrowthX")
+		frappe.db.set_value("GX Brand", "growthx", "product_name", "Edited")
+		self.assertEqual(brands.settings("growthx").product_name, "GrowthX")
+
 	def test_ensure_brands_idempotent_keeps_edits(self):
 		for brand in brands.BRANDS:
 			frappe.delete_doc("GX Brand", brand, ignore_permissions=True, force=True)
@@ -193,16 +207,20 @@ class TestBrands(IntegrationTestCase):
 		self.assertEqual(tbo.web_url, "https://portal.teambackoffice.com")
 		self.assertEqual(tbo.sender_email, "noreply@teambackoffice.com")
 		self.assertEqual(tbo.print_format, "Team Back Office Tax Invoice")  # filled in while empty
+		self.assertEqual(tbo.product_name, "TBO Cloud")
 		growthx = frappe.get_doc("GX Brand", "growthx")
 		self.assertEqual(growthx.enabled, 1)
 		self.assertEqual(growthx.print_format, "GrowthX Tax Invoice")
 		self.assertFalse(growthx.web_url)
+		self.assertFalse(growthx.product_name)
 
 		tbo.display_name = "TBO Edited"
+		tbo.product_name = ""  # an emptied product name stays empty: settings() falls back to TBO Cloud
 		tbo.save(ignore_permissions=True)
 		brands.ensure_brands()
 		brands.ensure_brands()
 		self.assertEqual(frappe.db.get_value("GX Brand", "tbo", "display_name"), "TBO Edited")
+		self.assertFalse(frappe.db.get_value("GX Brand", "tbo", "product_name"))
 		self.assertEqual(frappe.db.count("GX Brand"), 2)
 
 	# ------------------------------------------------------------ what the API returns
