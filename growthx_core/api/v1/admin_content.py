@@ -4,6 +4,7 @@ admin.save_content_post, admin.delete_content_post). Re-exported from admin.py, 
 
 For the `admin` and `content_editor` roles. The checks are GX Website Post's own (the same as in
 desk); this module maps them to the contract's fields. Images must come from admin.upload_content_image.
+A save or delete that changes what a site shows asks it to refresh (website_refresh, guide §5.17).
 """
 
 from zoneinfo import ZoneInfo
@@ -14,6 +15,7 @@ from frappe.utils import get_datetime, get_system_timezone
 from pypika.functions import Coalesce, Concat
 
 from growthx_core import website_content as wc
+from growthx_core import website_refresh
 from growthx_core.api.v1._core import (
 	ApiError,
 	audit,
@@ -112,6 +114,7 @@ def save_content_post():
 		)
 
 	was_new = doc.is_new()
+	shown_before = None if was_new else _shown(doc)  # read before the input replaces it
 	doc.update(values)
 	try:
 		doc.save()
@@ -129,17 +132,37 @@ def save_content_post():
 		doc.name,
 		details=f"{doc.title} ({doc.site}/blog/{doc.slug}, {doc.status})",
 	)
+	_refresh(_shown(doc), shown_before)
 	return _full(doc)
 
 
 @endpoint(methods=("POST",), roles=CONTENT_ROLES)
 def delete_content_post():
 	doc = _get(get_str(body(), "id", required=True))
+	shown = _shown(doc)
 	# Logged first: the audit row's link must point at an existing post when it's written. `force`
 	# skips only the link check (the post's audit rows), not permissions; the rows keep their link.
 	audit("content.post_deleted", POST, doc.name, details=f"{doc.title} ({doc.site}/blog/{doc.slug})")
 	frappe.delete_doc(POST, doc.name, force=True, flags={"audit_logged": True})
+	_refresh(shown)
 	return {"ok": True}
+
+
+def _shown(doc) -> tuple[str, str] | None:
+	"""(site, slug) if the post is live, i.e. on its site's blog; else None."""
+	return (doc.site, doc.slug) if wc.is_live(doc.status, doc.published_at) else None
+
+
+def _refresh(*shown):
+	"""Refresh /blog and the post's page wherever the post is or was live: after the save first, then
+	before it (a live post whose slug or site changed also refreshes its old page)."""
+	paths_by_site = {}
+	for site, slug in filter(None, shown):
+		paths = paths_by_site.setdefault(site, ["/blog"])
+		if f"/blog/{slug}" not in paths:
+			paths.append(f"/blog/{slug}")
+	for site, paths in paths_by_site.items():
+		website_refresh.request_refresh(site, paths)
 
 
 # ---------------------------------------------------------------- input

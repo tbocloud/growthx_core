@@ -82,7 +82,7 @@ tags:
       `page_text_versions`, `restore_page_text_version`, `discard_page_text_draft`), which the product sites read
       with `content.page_texts` (published) and, in preview mode, `content.page_texts_draft` (drafts; only with the
       product server's own key, see `webKey`).
-      Images (`admin.upload_content_image`) are built too. Still **[PROPOSED]**: redirects and revalidate. Public `content.*` calls are for the sites'
+      Images (`admin.upload_content_image`) and the revalidate call are built too. Still **[PROPOSED]**: redirects. Public `content.*` calls are for the sites'
       servers and return live content only (except `content.page_texts_draft`, for previews). `admin.*content*` calls are for /admin → Website content and take the
       `admin` or `content_editor` role. A `content_editor` sees these endpoints and nothing else in /admin: no
       customers, partners, payments, revenue, audit log or messages (`403 forbidden` there).
@@ -95,20 +95,24 @@ tags:
         Editors write posts in Core desk (doctype **GX Website Post**, desk role **GrowthX Content Editor**,
         which can open only that doctype: no customers, partners, payments or revenue). Phase 1 was text-only;
         images arrived with `admin.upload_content_image` (S3 + media.tbogrowthx.com). The link rules, slug/tag formats, statuses and scheduling are as in phase 2.
-        No revalidate call: the sites' 5-minute cache picks changes up. Every site's blog is on, and sites keep
-        their built-in SEO defaults (no `content.site` yet).
+        Phase 1 had no revalidate call (the sites' 5-minute cache picked changes up). Every site's blog is on, and
+        sites keep their built-in SEO defaults (no `content.site` yet).
       - **Phase 2, everything else:** `content.site` (SEO defaults, page SEO, redirects, verification,
         `blogEnabled`, `analyticsId`), every `admin.*content*` endpoint and the /admin → Website content editor,
         the `content_editor` API role, S3 images (`admin.upload_content_image`) and the signed revalidate call.
         Phase 1 posts carry over unchanged; the response shapes don't change.
 
-      **Revalidate (Core → site, phase 2).** After a change, Core calls the affected site in the background:
-      `POST <baseUrl>/api/revalidate` with body `{"site", "paths": ["/blog", "/blog/<slug>", …], "version"}`
-      and headers `X-GrowthX-Timestamp` (Unix seconds) and `X-GrowthX-Signature: sha256=<hex>`, the HMAC-SHA256 of
-      `<timestamp>.<raw body>` with that site's own secret (Core site_config `growthx_revalidate_secrets.<site>`,
-      `GROWTHX_REVALIDATE_SECRET` on the site). The site rejects a bad signature or a timestamp more than 5 minutes
-      off, then revalidates the paths. One try, 5-second timeout. If it fails or the site has no secret, the
-      5-minute cache still picks the change up. A scheduled post going live sends the same call.
+      **Revalidate (Core → site, built).** After a change that shows on a site, Core calls that site from a
+      background job once the change is saved: `POST <baseUrl>/api/revalidate` with body
+      `{"site": "<site>", "paths": [...]}` (1–100 paths) and headers `X-GrowthX-Timestamp` (Unix seconds) and
+      `X-GrowthX-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<raw body>` with that site's own secret
+      (Core site_config `growthx_revalidate_secrets.<site>`, `GROWTHX_REVALIDATE_SECRET` on the site). The site
+      rejects a bad signature or a timestamp more than 5 minutes off, then revalidates the paths. Core sends it
+      after a page SEO save or delete (`[path]`), a site settings change (`["/"]`), a page-text publish (its path,
+      `["/"]` for `_shared`), and a save or delete of a post that was or is live (`["/blog", "/blog/<slug>"]`, plus
+      the old page when a live post's slug or site changes). A scheduled post going live sends `["/blog"]` within a
+      minute. One try, 5-second timeout; a failure is logged and never fails the save. A site with no secret gets
+      no call. Either way the 5-minute cache still picks the change up.
 
 paths:
   # ---------------------------------------------------------------- health
@@ -4515,9 +4519,9 @@ paths:
       summary: "Save a site's SEO defaults"
       description: |
         Send only the fields to change; `null` clears an optional field. Sites themselves (slug, base URL) are
-        set up by Core, not created here. Audit-logged. Text fields can't contain `<` or `>`. `defaultOgImage`
-        must come from `admin.upload_content_image`. `analyticsId` is saved but reaches the sites
-        only when `analyticsActive` is true (Core's `growthx_content_analytics`, off until management decides).
+        set up by Core, not created here. Audit-logged; revalidates `/` on the site. Text fields can't contain `<`
+        or `>`. `defaultOgImage` must come from `admin.upload_content_image`. `analyticsId` is saved but reaches the
+        sites only when `analyticsActive` is true (Core's `growthx_content_analytics`, off until management decides).
       operationId: adminUpdateContentSite
       x-content-phase: 2
       x-phase: 4
@@ -4621,8 +4625,9 @@ paths:
         - `409 slug_taken` if another post on the site has the slug. Changing a published post's slug doesn't add a
           redirect by itself; add one with `admin.save_content_redirect`.
 
-        Audit-logged. Will trigger a revalidate of `/blog` and the post's path once revalidate is built; until
-        then the sites pick changes up within 5 minutes.
+        Audit-logged. If the post was live before the save or is live after it, revalidates `/blog` and the post's
+        path (and its old path when a live post's slug or site changed). A scheduled post revalidates `/blog` when
+        it goes live (checked every minute).
       operationId: adminSaveContentPost
       x-content-phase: 2
       x-phase: 4
@@ -4652,7 +4657,9 @@ paths:
     post:
       tags: [content]
       summary: "Delete a post"
-      description: Permanent. Audit-logged with the title and slug. Uploaded images are kept.
+      description: |
+        Permanent. Audit-logged with the title and slug. Uploaded images are kept. Deleting a live post
+        revalidates `/blog` and its path.
       operationId: adminDeleteContentPost
       x-content-phase: 2
       x-phase: 4
@@ -4707,7 +4714,7 @@ paths:
         Keyed by `site` + `path`: saving an existing path updates that row. `path` starts with `/`, has no query
         or fragment, and isn't under `/blog/` (posts carry their own SEO; `/blog` itself is fine). A trailing `/` is
         dropped (`/pricing/` → `/pricing`). `title`/`description` can't contain `<` or `>`. `ogImage` must come
-        from `admin.upload_content_image`. Audit-logged; will revalidate `path` once revalidate is built.
+        from `admin.upload_content_image`. Audit-logged; revalidates `path` on the site.
       operationId: adminSaveContentPage
       x-content-phase: 2
       x-phase: 4
@@ -4731,6 +4738,7 @@ paths:
     post:
       tags: [content]
       summary: "Delete a page's SEO row (the page falls back to the site defaults)"
+      description: Audit-logged; revalidates the row's `path` on the site.
       operationId: adminDeleteContentPage
       x-content-phase: 2
       x-phase: 4

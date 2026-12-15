@@ -4,11 +4,14 @@ Re-exported from admin.py, so the paths are `growthx_core.api.v1.admin.*`.
 
 For the `admin` and `content_editor` roles. The checks are the doctypes' own (the same as in desk);
 this module maps them to the contract's fields. Images must come from admin.upload_content_image.
+Each change asks the site to refresh (website_refresh, guide §5.17): the page's path, or the home page for
+site settings.
 """
 
 import frappe
 
 from growthx_core import website_content as wc
+from growthx_core import website_refresh
 from growthx_core.api.v1._core import (
 	ApiError,
 	audit,
@@ -87,6 +90,7 @@ def update_content_site():
 
 	_save(doc, SITE_FIELDS)
 	audit("content.site_updated", SITE, doc.name, details=f"SEO settings for {doc.site}")
+	website_refresh.request_refresh(site, ["/"])  # the defaults are on every page
 	return _admin_site(doc, _post_counts(site))
 
 
@@ -136,6 +140,8 @@ def save_content_page():
 	)
 	_save(doc, PAGE_FIELDS)
 	audit("content.page_saved", PAGE, doc.name, details=f"{site} {path}")
+	# Keyed by site + path, so a save never moves a row: only this path changes.
+	website_refresh.request_refresh(doc.site, [doc.path])
 	return _admin_page(doc)
 
 
@@ -148,6 +154,7 @@ def delete_content_page():
 	# Logged first (the row must still exist for the link); `force` skips only the link check.
 	audit("content.page_deleted", PAGE, doc.name, details=f"{doc.site} {doc.path}")
 	frappe.delete_doc(PAGE, doc.name, force=True, flags={"audit_logged": True})
+	website_refresh.request_refresh(doc.site, [doc.path])
 	return {"ok": True}
 
 

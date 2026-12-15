@@ -4,7 +4,8 @@ The site checks a signed POST to <base>/api/revalidate: the body is {"site": …
 X-GrowthX-Signature is "sha256=" + hex HMAC-SHA256 of "<timestamp>.<raw body>" with the site's secret.
 The secret is site_config growthx_revalidate_secrets[<site>]; no secret means no call. A refresh never
 fails the request that caused it: it is queued after commit, tried once, and any failure is logged
-without the secret or the body.
+without the secret or the body. A scheduled post going live has no request: refresh_newly_live_posts
+notices it within a minute.
 """
 
 import functools
@@ -16,6 +17,7 @@ import time
 
 import frappe
 import requests
+from frappe.utils import now_datetime
 
 from growthx_core import website_content as wc
 
@@ -106,3 +108,23 @@ def send_refresh(site: str, paths: list[str]) -> bool:
 		return True
 	frappe.log_error(title="Website refresh failed", message=f"{site}: HTTP {status}")
 	return False
+
+
+def refresh_newly_live_posts() -> None:
+	"""Every minute (hooks.py): refresh /blog on each site with a secret whose live posts changed since the
+	last run, which is how a scheduled post going live reaches the site. The marker is the live posts' count
+	and latest published_at, as in wc.site_version; the first run for a site only stores it."""
+	for site in wc.SITES:
+		if not secret(site):
+			continue
+		live = frappe.db.sql(
+			"""select count(*), max(published_at) from `tabGX Website Post`
+			where site=%s and status in ('published', 'scheduled') and published_at <= %s""",
+			(site, now_datetime()),
+		)[0]
+		marker = repr(tuple(live))
+		key = f"gx:live_posts:{site}"
+		stored = frappe.cache.get_value(key)
+		if stored is not None and stored != marker:
+			request_refresh(site, ["/blog"])
+		frappe.cache.set_value(key, marker)

@@ -696,16 +696,16 @@ The button on a site's login page (growthx_theme) goes to `<website>/login?site=
 **Phase 1 is built; phase 2 is proposed.** The full contract is the `content` tag in `openapi.yaml`. In short:
 
 **Phases.** Phase 1 is `content.posts`, `content.post` and `content.sitemap` only. Editors write posts in
-Core desk (GX Website Post, role GrowthX Content Editor), posts are text-only (image fields are `null`), there
-is no revalidate (rely on the 5-minute cache), and every site keeps its built-in SEO defaults. Everything else
-below is phase 2. Phase 2 keeps the phase 1 response shapes.
+Core desk (GX Website Post, role GrowthX Content Editor), posts are text-only (image fields are `null`), and
+every site keeps its built-in SEO defaults. Everything else below is phase 2. Phase 2 keeps the phase 1
+response shapes.
 
 - **Sites' servers:** `content.site` (phase 2), `content.posts`, `content.post` and `content.sitemap` (`?site=growthx|printagx|willpex|billax|phoebix|stayvex`). These return live content only. Send `X-GrowthX-Web-Key` to skip the per-IP limit (all six sites share one server address). Cache for 5 minutes and keep the last copy if Core is down.
 - **/admin → Website content:** the `admin.*content*` endpoints, for the `admin` and new `content_editor` roles. A `content_editor` gets `403` on every other admin endpoint, so show them only this section.
 - **Images:** `admin.upload_content_image` (multipart). Core checks and re-encodes the image, stores it in S3 behind the media CDN, and returns the URL. Posts store only that URL.
 - **Markdown:** render with raw HTML switched off. Core refuses link/image targets other than `http(s)`, `mailto:` and relative paths.
 - **Redirects:** same-site paths, or `https://` on tbogrowthx.com, printagx.in, willpex.in, billax.in, phoebix.in, stayvex.in (and `www.`). Core rejects loops and chains.
-- **Revalidate:** Core POSTs a signed `/api/revalidate` to the site after each change (details in the `content` tag). Without a secret, changes show within 5 minutes.
+- **Revalidate (built):** after a page SEO save or delete, a site settings change, a page-text publish, or a save or delete of a live post, Core POSTs a signed `/api/revalidate` to that site with body `{site, paths}` (signature in the `content` tag). A scheduled post going live gets the same call within a minute. It is sent from a background job once the change is saved: one try, 5-second timeout, never failing the save. A site with no secret in Core gets no call. The 5-minute cache is the fallback: without a secret, or when a call fails, changes show within 5 minutes.
 - **Analytics:** `analyticsId` stays `null` in `content.site` until management approves tracking.
 
 ### 5.18 Support tickets
