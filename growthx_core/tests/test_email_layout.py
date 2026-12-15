@@ -221,6 +221,23 @@ class TestEmailLayout(LayoutCase):
 			]
 			self.assertEqual(order, sorted(order), brand)
 
+	def test_long_values_wrap(self):
+		"""A value with no break point, such as a site address in a title, wraps on a phone instead of widening
+		the email past the screen: the title, greeting, intro and closing break long words, as the details rows
+		do. Found in the gallery at 360 px (renewal-paid-final and the trial emails)."""
+		site = "sreelakshminarasimhaagroexportsandcoldstorage.tbogrowthx.com"
+		email = _demo(
+			title=f"{site} will be suspended",
+			greeting_name=site,
+			intro=(f"Your plan for {site} has ended.",),
+			closing=(f"Write to us about {site}.",),
+		)
+		html = layout.render("growthx", email)
+		for text in (email.title, f"Hello {site},", *email.intro, *email.closing):
+			tag = re.search(r'<(?:h1|p) style="([^"]*)">' + re.escape(text), html)
+			self.assertIsNotNone(tag, text)
+			self.assertIn("word-break:break-word;", tag.group(1), text)
+
 	def test_items_columns(self):
 		"""Qty and Price appear when any line has another quantity or a price unlike its total."""
 		items = (

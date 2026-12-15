@@ -7,9 +7,12 @@
   Whitespace matters for the plain-text part, which Frappe makes from this HTML (block elements end a line,
   everything else is joined): a details row or a table row is one source line, and the {%- %} tags keep the
   rows of a table on consecutive lines.
+
+  word-break:break-word on the title and text (as on the details rows): a value with no break point, such as a
+  site address, wraps on a phone instead of widening the email past the screen.
 #}
 {% set font = "-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" %}
-{% set text_style = "margin:0 0 16px 0;font-family:" ~ font ~ ";font-size:16px;line-height:24px;color:#07202b;" %}
+{% set text_style = "margin:0 0 16px 0;font-family:" ~ font ~ ";font-size:16px;line-height:24px;color:#07202b;word-break:break-word;" %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -37,7 +40,7 @@
 <table role="presentation" cellpadding="0" cellspacing="0" border="0">
 <tr><td bgcolor="{{ tone.background }}" style="background-color:{{ tone.background }};color:{{ tone.text }};border-radius:999px;padding:6px 14px;font-family:{{ font }};font-size:12px;line-height:16px;font-weight:700;letter-spacing:0.5px;">{{ email.label }}</td></tr>
 </table>
-<h1 style="margin:16px 0 20px 0;font-family:{{ font }};font-size:26px;line-height:32px;font-weight:700;color:#07202b;">{{ email.title }}</h1>
+<h1 style="margin:16px 0 20px 0;font-family:{{ font }};font-size:26px;line-height:32px;font-weight:700;color:#07202b;word-break:break-word;">{{ email.title }}</h1>
 {% if email.greeting_name %}
 <p style="{{ text_style }}">Hello {{ email.greeting_name }},</p>
 {% endif %}
