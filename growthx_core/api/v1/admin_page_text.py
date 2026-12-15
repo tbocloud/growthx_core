@@ -257,8 +257,11 @@ def _save_draft(doc):
 def _save(doc):
 	try:
 		doc.save(ignore_permissions=True)
-	except (frappe.UniqueValidationError, frappe.DuplicateEntryError):
-		raise _conflict()  # another editor's first save of this page got in first
+	except frappe.UniqueValidationError:
+		# The unique site_path: another editor's first save of this page got in first. A DuplicateEntryError
+		# (a name clash; not a ValidationError) is never a race, as the series row is locked while naming: the
+		# counter is behind the records (after a restore, say), so it stays a logged 500.
+		raise _conflict()
 	except frappe.ValidationError as e:
 		field = API_FIELDS.get(doc.flags.problem_field)
 		if not field:

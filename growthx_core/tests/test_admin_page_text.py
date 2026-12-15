@@ -23,6 +23,16 @@ V2 = {"t": "Second"}
 CONFLICT = (409, "edit_conflict")
 SECRET = "preview-test-secret-0123456789abcdef"  # at least 32 characters, as website_refresh.secret needs
 NOW = 1765790000
+# GXT-{#####} counts in tabSeries under "": frappe parses a format autoname's braced part on its own.
+SERIES_KEY = ""
+
+
+def _series() -> int:
+	return frappe.db.sql("SELECT `current` FROM `tabSeries` WHERE `name`=%s", (SERIES_KEY,))[0][0]
+
+
+def _set_series(current: int):
+	frappe.db.sql("UPDATE `tabSeries` SET `current`=%s WHERE `name`=%s", (current, SERIES_KEY))
 
 
 def _call(fn, **data):
@@ -209,6 +219,19 @@ class TestAdminPageText(IntegrationTestCase):
 			self.assertEqual(_error(self._save("/about", V2)), CONFLICT)
 		self.assertEqual(frappe.db.count(pt.PAGE_TEXT, {"site_path": "stayvex:/about"}), 1)
 		self.assertEqual(self._read("/about")["draft"], V1)
+
+	def test_series_behind_is_an_error_not_a_conflict(self):
+		"""A name clash means the counter is behind the records (say after a restore), not a race. As
+		edit_conflict it would refuse every new page's first save for ever, with nothing logged."""
+		self.assertEqual(self._save("/about", V1)[0], 200)
+		current = _series()  # the counter this test winds back
+		self.assertEqual(pt.record_name("stayvex", "/about"), f"GXT-{current:05d}")
+		self.addCleanup(_set_series, current)  # never leave it behind
+		_set_series(current - 1)  # the next name is the one /about already has
+		status, body = self._save("/pricing", V2)
+		self.assertEqual((status, body.get("error", {}).get("code")), (500, "internal_error"), body)
+		self.assertTrue(frappe.db.exists("Error Log", body["error"]["reference"]))
+		self.assertIsNone(pt.record_name("stayvex", "/pricing"))
 
 	# ------------------------------------------------------------ history, restore and discard
 
