@@ -22,13 +22,11 @@ def confirmation_overrides(attempt_name: str, data: dict) -> dict:
 	invoice = _invoice(data)
 	if not invoice or tax_invoice.issued_brand(invoice) != "tbo":
 		return {}
-	look = brands.settings("tbo")
 	return {
-		"sender": look.sender,
-		"reply_to": look.support_email,
+		**brands.mail_kwargs("tbo"),  # sender, and replies to the support inbox
 		"company": "Team Back Office",
 		"footer_html": "Team Back Office · https://teambackoffice.com",  # the TBO Email Account's footer line
-		"email_logo": look.logo_url,
+		"email_logo": brands.settings("tbo").logo_url,
 		"brand_color": "#17667f",
 		"print_format": brands.TBO_PRINT_FORMAT,
 	}

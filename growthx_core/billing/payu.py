@@ -107,9 +107,9 @@ def create_checkout(account, plan):
 
 def _open_checkout(account_name: str, plan, buyer: tuple):
 	"""The pending checkout for this plan if it can still be paid; older pending checkouts for the
-	product (another plan, an old price, an invoice for other billing details or from before GST
-	invoicing) are cancelled. Locks the account first, so two checkouts started at the same time
-	don't make two invoices."""
+	product (another plan, an old price, an invoice for other billing details, from before GST
+	invoicing or issued under another brand) are cancelled. Locks the account first, so two checkouts
+	started at the same time don't make two invoices."""
 	frappe.db.get_value("GX Account", account_name, "name", for_update=True)
 	found = None
 	for row in frappe.get_all(
@@ -118,7 +118,7 @@ def _open_checkout(account_name: str, plan, buyer: tuple):
 		["name", "plan", "sales_invoice", "payment_request"],
 		order_by="creation desc",
 	):
-		if not found and row.plan == plan.name and _still_payable(row, plan, buyer):
+		if not found and row.plan == plan.name and _still_payable(row, plan, buyer, account_name):
 			found = row.name
 		else:
 			_cancel(row)
@@ -140,7 +140,7 @@ def _open_checkout(account_name: str, plan, buyer: tuple):
 	).insert(ignore_permissions=True)
 
 
-def _still_payable(row, plan, buyer: tuple) -> bool:
+def _still_payable(row, plan, buyer: tuple, account_name: str) -> bool:
 	if not row.sales_invoice:
 		return True
 	si = frappe.db.get_value(
@@ -153,6 +153,10 @@ def _still_payable(row, plan, buyer: tuple) -> bool:
 		return False  # the plan's price changed since
 	if tax_invoice.invoice_snapshot(row.sales_invoice) != buyer:
 		return False  # pre-GST, or the billing name, address, state or GSTIN changed since
+	if tax_invoice.issued_brand(row.sales_invoice) != brands.account_brand(account_name):
+		# The account's brand changed since (the tbo switch, or a site added or archived). A new invoice under
+		# today's brand, so the return address (create_checkout), invoice and receipt (payu_brand) agree.
+		return False
 	if row.payment_request:
 		status = frappe.db.get_value("Payment Request", row.payment_request, ["docstatus", "status"])
 		if not status or status[0] != 1 or status[1] not in PAYABLE_PR_STATUSES:

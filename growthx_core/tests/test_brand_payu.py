@@ -127,6 +127,10 @@ class TestBrandPayU(IntegrationTestCase):
 		"""The GX Account doc of a customer trialing the plan, with Kerala billing details and a ready site of
 		`product`."""
 		_, account = make_customer(f"brand-payu-{key}@example.com", f"Brand PayU {key.title()}")
+		self._site(account, product)
+		return frappe.get_doc("GX Account", account)
+
+	def _site(self, account: str, product: str):
 		frappe.get_doc(
 			{
 				"doctype": "GX Tenant",
@@ -137,7 +141,23 @@ class TestBrandPayU(IntegrationTestCase):
 				"status": "ready",
 			}
 		).insert(ignore_permissions=True)
-		return frappe.get_doc("GX Account", account)
+
+	def _checkout(self, account):
+		"""payu.create_checkout for the account and the plan, with frappe_payu mocked: (GX Checkout, gateway
+		mock)."""
+		with fake_payu() as gateway, self._payu_link():
+			checkout, form = payu.create_checkout(account, self.plan)
+		self.assertEqual(form, FORM)
+		return checkout, gateway
+
+	def _brand(self, invoice: str) -> str | None:
+		return frappe.db.get_value("Sales Invoice", invoice, "gx_brand")
+
+	def _assert_replaced(self, old):
+		"""The old checkout was cancelled with its invoice and Payment Request (payu._cancel)."""
+		self.assertEqual(frappe.db.get_value("GX Checkout", old.name, "status"), "cancelled")
+		self.assertEqual(frappe.db.get_value("Sales Invoice", old.sales_invoice, "docstatus"), 2)
+		self.assertEqual(frappe.db.get_value("Payment Request", old.payment_request, "docstatus"), 2)
 
 	def _payu_link(self):
 		"""What frappe_payu does when a Payment Request is made for its gateway: it gives it a PayU payment link
@@ -198,6 +218,57 @@ class TestBrandPayU(IntegrationTestCase):
 			with self.assertRaises(payu.Unavailable):
 				payu.create_checkout(account, self.plan)
 		gateway.start_payment.assert_not_called()
+
+	# ------------------------------------------------------------ a brand change between checkouts
+
+	def test_growthx_checkout_is_reissued_under_tbo(self):
+		"""A checkout left pending from before the switch went on (billing was live before brands): the next
+		checkout doesn't reuse its GrowthX invoice, so the portal return, the invoice and the receipt agree."""
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 0)
+		account = self._account("to-tbo", DIRECT)
+		old, gateway = self._checkout(account)
+		self.assertEqual(self._brand(old.sales_invoice), "growthx")
+		self.assertEqual(gateway.mock_calls, [call.start_payment(TOKEN)])
+
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		new, gateway = self._checkout(account)
+		self.assertNotEqual(new.name, old.name)
+		self._assert_replaced(old)
+		self.assertEqual(self._brand(new.sales_invoice), "tbo")
+		self.assertTrue(new.sales_invoice.startswith("TBO/"), new.sales_invoice)
+		self.assertEqual(
+			gateway.mock_calls, [call.set_return_url(TOKEN, PORTAL_BILLING), call.start_payment(TOKEN)]
+		)
+		self.assertEqual(overrides(attempt_data(new.payment_request)), TBO_RECEIPT)
+
+	def test_tbo_checkout_is_reissued_under_growthx(self):
+		"""The account adds a GrowthX app site, so it is growthx now: no portal return and no Team Back Office
+		receipt on its next checkout."""
+		account = self._account("to-growthx", DIRECT)
+		old, _ = self._checkout(account)
+		self.assertEqual(self._brand(old.sales_invoice), "tbo")
+
+		self._site(account.name, APP)
+		new, gateway = self._checkout(account)
+		self.assertNotEqual(new.name, old.name)
+		self._assert_replaced(old)
+		self.assertEqual(self._brand(new.sales_invoice), "growthx")
+		self.assertTrue(new.sales_invoice.startswith("GX/"), new.sales_invoice)
+		self.assertEqual(gateway.mock_calls, [call.start_payment(TOKEN)])  # the After-payment Link, as before
+		self.assertEqual(overrides(attempt_data(new.payment_request)), {})
+
+	def test_a_checkout_under_the_same_brand_is_reused(self):
+		account = self._account("same-brand", DIRECT)
+		first, _ = self._checkout(account)
+		again, gateway = self._checkout(account)
+		self.assertEqual(
+			(again.name, again.sales_invoice, again.payment_request),
+			(first.name, first.sales_invoice, first.payment_request),
+		)
+		self.assertEqual(frappe.db.get_value("GX Checkout", first.name, "status"), "pending")
+		self.assertEqual(
+			gateway.mock_calls, [call.set_return_url(TOKEN, PORTAL_BILLING), call.start_payment(TOKEN)]
+		)
 
 	# ------------------------------------------------------------ receipt (payu_confirmation_overrides)
 
