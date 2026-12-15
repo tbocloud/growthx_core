@@ -233,11 +233,10 @@ class TestAddDirectSite(DirectCase):
 
 		start = add_days(nowdate(), 20)
 		self._add(site="later.example.com", email="later@example.com", phone="9844444444", billingStart=start)
-		self.assertIn(
-			f"Your first payment of ₹ 1,000.00 + 18% GST is due on {formats.day(start)}. You can pay any time"
-			" before then.",
-			_lines(self.sendmail),
-		)
+		# online payment is off for this plan: the due date only, no "You can pay any time before then."
+		text = _lines(self.sendmail)
+		self.assertIn(f"Your first payment of ₹ 1,000.00 + 18% GST is due on {formats.day(start)}.", text)
+		self.assertNotIn("any time before then", " ".join(text))
 
 		_, body = self._add(
 			site="paid.example.com",
@@ -290,6 +289,14 @@ class TestAddDirectSite(DirectCase):
 			"Set password and pay",
 		):
 			self.assertIn(line, text)
+		# billing starts later: with online payment open the customer may pay before the due date
+		start = add_days(nowdate(), 20)
+		self._add(site="later.example.com", email="later@example.com", phone="9844444444", billingStart=start)
+		self.assertIn(
+			f"Your first payment of ₹ 1,000.00 incl. GST is due on {formats.day(start)}. You can pay any time"
+			" before then.",
+			_lines(self.sendmail),
+		)
 
 	def test_a_plan_without_gst_included_warns_that_online_payment_wont_work(self):
 		status, body = self._add()

@@ -254,7 +254,9 @@ def core_direct_invite(
 		greeting_name=name,
 		intro=(
 			billed,
-			f"Your first payment of {price} is due on {due_date}. You can pay any time before then."
+			# with online payment off there is nothing to pay early with (controller ruling, 15 Dec)
+			f"Your first payment of {price} is due on {due_date}."
+			+ (" You can pay any time before then." if online else "")
 			if starts_later
 			else f"Your first payment of {price} is due today.",
 		),
@@ -419,8 +421,8 @@ def renewal_first_due(
 	online: bool,
 ) -> Email:
 	"""renewal-first-due: day 0 of a never-paid subscription. when_due: "today" or "on 26 Dec 2026". No
-	password: password_link, a new key (S-PW-NEW), or password_recent, a key from the last 24 hours
-	(S-PW-RECENT)."""
+	password: password_link, a new key (S-PW-NEW), or password_recent, a key issued within the link lifetime
+	that still works (S-PW-RECENT)."""
 	product = _product(brand)
 	intro = f"Your first payment for your {product} plan for {site} is due {when_due}. " + (
 		f"Please pay before {suspend_date} to keep your site running. If it's still unpaid then, your site will be"

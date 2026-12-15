@@ -1589,12 +1589,13 @@ class TestRenewalJob(RenewalsCase):
 		self.assertEqual(frappe.db.get_value("User", account.user, "reset_password_key"), stored)
 		self.assertEqual(frappe.utils.sha256_hash(key), stored)  # the invite's link still works
 
-	def test_first_due_never_replaces_a_set_password_link_under_a_day_old(self):
+	def test_first_due_never_replaces_a_set_password_link_that_still_works(self):
 		account, sub, _t = self._direct_customer("past_due")
 		accounts.mark_no_password(account.user)
 		self._made_on(sub, "2026-11-01")
 		frappe.db.set_value("GX Subscription", sub.name, "due_date", "2026-12-01")
-		direct.issue_password_link(account.user)  # e.g. a payment link the admin sent an hour ago
+		# e.g. a payment link the admin just sent (within the link lifetime: TestRecentPasswordWindow)
+		direct.issue_password_link(account.user)
 		stored = frappe.db.get_value("User", account.user, "reset_password_key")
 		self.sendmail.reset_mock()
 		self._run("2026-12-01 10:00:00")

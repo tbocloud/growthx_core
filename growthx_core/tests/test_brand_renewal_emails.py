@@ -15,6 +15,7 @@ sample values."""
 import email as email_lib
 import html as html_lib
 import re
+from datetime import timedelta
 from email import policy
 from typing import NamedTuple
 
@@ -41,7 +42,7 @@ class Case(NamedTuple):
 	archive: str | None = None
 	paid: bool = True  # paid before (current_period_end set); False: the first payment
 	online: bool = False  # GX Billing Settings.online_payments
-	password: str = "set"  # set; none (a new set-password key is sent); recent (a key from the last 24 hours)
+	password: str = "set"  # set; none (a new set-password key is sent); recent (a key issued just now)
 
 
 CASES = {
@@ -669,6 +670,57 @@ class TestTboRenewalEmails(RenewalEmailCase):
 		self.assertEqual(expired["items"][0][0], "Acme Cloud, Monthly plan (1 month)")
 
 
+class TestRecentPasswordWindow(RenewalEmailCase):
+	"""renewal-first-due without a password (copy deck S-PW-RECENT, controller ruling 15 Dec): a stored key is
+	recent, so no new key is issued, only within the link lifetime the email states (F-LINK-LIFE: System
+	Settings reset_password_link_expiry_duration seconds, or 24 hours when that is 0). An older key has
+	expired: a new key is stored and S-PW-NEW carries its link."""
+
+	def test_a_stored_key_is_recent_only_within_the_link_lifetime(self):
+		account, sub, tenant = self._renewal_customer("renewal-window", brand_mail.APP, GX_PLAN)
+		accounts.mark_no_password(account.user)
+		sub.current_period_end = None  # the first payment
+		dates = {
+			"today": getdate("2026-12-26"),
+			"due": getdate("2026-12-26"),
+			"suspend": getdate("2027-01-02"),
+		}
+		for seconds, issued_ago, recent in (
+			(1200, 1100, True),
+			(1200, 1300, False),
+			(0, 23 * 3600, True),  # 0: 24 hours
+			(0, 25 * 3600, False),
+		):
+			with self.subTest(seconds=seconds, issued_ago=issued_ago):
+				self.link_seconds = seconds
+				old = sha256_hash(frappe.generate_hash())
+				frappe.db.set_value(
+					"User",
+					account.user,
+					{
+						"reset_password_key": old,
+						"last_reset_password_key_generated_on": now_datetime()
+						- timedelta(seconds=issued_ago),
+					},
+				)
+				self.assertTrue(renewal_emails.send(sub, tenant, account, "first_due", 0, dates))
+				email = self._email()
+				stored = frappe.db.get_value("User", account.user, "reset_password_key")
+				if recent:
+					self.assertEqual(deck(email)["closing"][0], brand_mail.pw_recent("growthx"))
+					self.assertEqual(stored, old)  # the earlier link still works
+					self.assertNotIn("reset-password?key=", self._sent()["message"])
+				else:
+					lifetime = "20 minutes" if seconds else "24 hours"
+					self.assertEqual(
+						deck(email)["closing"][0],
+						brand_mail.pw_new(f"{brand_mail.WEB['growthx']}/reset-password?key=KEY", lifetime),
+					)
+					key = re.search(r"reset-password\?key=([0-9a-f]+)", str(email.closing[0])).group(1)
+					self.assertNotEqual(stored, old)
+					self.assertEqual(stored, sha256_hash(key))  # the new link is the stored key
+
+
 class TestRenewalEmailsQueued(RenewalEmailCase):
 	"""Through the real frappe.sendmail, from a test outgoing Email Account (rolled back): each kind queues one
 	Email Queue row with the copy deck's subject, the brand's layout (its images inline), the brand's sender and
@@ -989,7 +1041,7 @@ class TestRenewalEmailBuilders(brand_mail.BuilderCase):
 				),
 				brand,
 			)
-			# no password: a new key (S-PW-NEW), or one from the last 24 hours (S-PW-RECENT)
+			# no password: a new key (S-PW-NEW), or one issued within the link lifetime (S-PW-RECENT)
 			link = f"{web}/reset-password?key=KEY"
 			new_key = billing.renewal_first_due(
 				brand, **values, password_link=link, link_lifetime="24 hours", online=True

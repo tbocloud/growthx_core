@@ -61,7 +61,7 @@ def send(sub, tenant, account, kind: str, stage: int | None, dates: dict) -> boo
 	key = None
 	if kind == "first_due" and not accounts.has_password(account.user):
 		if _recent_password_key(account.user):
-			# A new key would kill the link sent less than a day ago (the invite's, say): point to that one.
+			# A new key would kill a link that still works (the invite's, say): point to that one.
 			c.password_recent = True
 		else:
 			key = frappe.generate_hash()
@@ -116,16 +116,18 @@ def online_payment(plan) -> bool:
 
 
 def _recent_password_key(user: str) -> bool:
-	"""True if the user has a set-password key issued less than 24 hours ago (still usable)."""
+	"""True if the user has a set-password key that still works: issued within the link lifetime
+	(formats.link_seconds, copy deck S-PW-RECENT and F-LINK-LIFE)."""
 	row = frappe.db.get_value(
 		"User", user, ["reset_password_key", "last_reset_password_key_generated_on"], as_dict=True
 	)
 	issued = row and row.reset_password_key and row.last_reset_password_key_generated_on
-	return bool(issued) and now_datetime() - get_datetime(issued) < timedelta(hours=24)
+	return bool(issued) and now_datetime() - get_datetime(issued) < timedelta(seconds=formats.link_seconds())
 
 
 def _store_password_key(user: str, key: str):
-	"""The same single-use key growthx_core.direct.issue_password_link stores (hashed; 24 hours)."""
+	"""The same single-use key growthx_core.direct.issue_password_link stores (hashed; it works for
+	formats.link_seconds)."""
 	frappe.db.set_value(
 		"User",
 		user,

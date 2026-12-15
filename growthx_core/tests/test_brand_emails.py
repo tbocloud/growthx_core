@@ -546,10 +546,8 @@ class TestGrowthXEmailsUnchanged(BrandEmailCase):
 		later = frappe.utils.add_days(nowdate(), 20)
 		self._invite(self.user, self.account, status="trialing", due_date=later, trial_ends_at=later)
 		invite = deck(self._email())
-		self.assertEqual(
-			invite["intro"][1],
-			f"Your first payment of {PRICE} is due on {formats.day(later)}. You can pay any time before then.",
-		)
+		# online payment is off (setUp): the due date only (copy deck, controller ruling 15 Dec)
+		self.assertEqual(invite["intro"][1], f"Your first payment of {PRICE} is due on {formats.day(later)}.")
 		self.assertIn(f"Due date: {formats.day(later)}", invite["details"])
 
 		self._invite(self.user, self.account, status="active", due_date=None, current_period_end=later)
@@ -609,6 +607,8 @@ class TestGrowthXEmailsUnchanged(BrandEmailCase):
 		):
 			self.link_seconds = seconds
 			self.assertEqual(formats.link_lifetime(), lifetime, seconds)
+			# the same rule in seconds: the window renewal-first-due treats a stored key as recent in
+			self.assertEqual(formats.link_seconds(), seconds or 24 * 3600, seconds)
 			self._payment_link(self.user, self.account)
 			self.assertIn(
 				f"The link works once and expires in {lifetime}.", deck(self._email())["closing"][0]
@@ -948,21 +948,28 @@ class TestDirectEmailBuilders(BuilderCase):
 
 			# online payment off: no pay button, and no promise of a later email (spec 6.2, settled point 4)
 			off = billing.core_direct_invite(brand, **values, online=False)
+			off_expected = {
+				**expected,
+				"title": "Your ERPNext site is awaiting payment",
+				"button": ("Set password", link, False),
+				"closing": [
+					f"First set {password} with the button below, so you can sign in with {email}. Online payment"
+					f" isn't open yet. If you have any questions, write to {INBOX[brand]}.",
+					after,
+				],
+			}
+			self.assertDeck(off, off_expected, brand)
+			self.assertNotIn("email you", " ".join(lines(off, brand)))
+
+			# billing starts later with online payment off: the due date only, no "You can pay any time before
+			# then." (copy deck, controller ruling 15 Dec)
+			later_off = billing.core_direct_invite(brand, **values, starts_later=True, online=False)
 			self.assertDeck(
-				off,
-				{
-					**expected,
-					"title": "Your ERPNext site is awaiting payment",
-					"button": ("Set password", link, False),
-					"closing": [
-						f"First set {password} with the button below, so you can sign in with {email}. Online payment"
-						f" isn't open yet. If you have any questions, write to {INBOX[brand]}.",
-						after,
-					],
-				},
+				later_off,
+				{**off_expected, "intro": [billed, f"Your first payment of {price} is due on 26 Dec 2026."]},
 				brand,
 			)
-			self.assertNotIn("email you", " ".join(lines(off, brand)))
+			self.assertNotIn("any time before then", " ".join(lines(later_off, brand)))
 
 			# already paid offline: nothing to pay, whether online payment is on or off
 			paid = {
