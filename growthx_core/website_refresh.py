@@ -7,6 +7,7 @@ fails the request that caused it: it is queued after commit, tried once, and any
 without the secret or the body.
 """
 
+import functools
 import hashlib
 import hmac
 import json
@@ -51,19 +52,28 @@ def sign(secret: str, message: str) -> str:
 
 
 def request_refresh(site: str, paths: list[str]) -> None:
-	"""Queue send_refresh for after the commit. Never raises."""
+	"""Queue send_refresh once the transaction commits (dropped on rollback). Never raises."""
 	try:
 		if not secret(site):
 			return
-		frappe.enqueue(
-			"growthx_core.website_refresh.send_refresh",
-			queue="short",
-			enqueue_after_commit=True,
-			site=site,
-			paths=clean_paths(paths),
-		)
+		frappe.db.after_commit.add(functools.partial(_enqueue_refresh, site, clean_paths(paths)))
 	except Exception as e:
 		frappe.log_error(title="Website refresh not queued", message=f"{site}: {type(e).__name__}")
+
+
+def _enqueue_refresh(site: str, paths: list[str]) -> None:
+	"""Runs inside db.commit(), where nothing catches: an exception here would fail a request whose data
+	is already saved. (So not enqueue_after_commit: its deferred Redis write runs here uncaught.) Nothing
+	commits after a request's after-commit step, so the log is a deferred insert."""
+	try:
+		frappe.enqueue("growthx_core.website_refresh.send_refresh", queue="short", site=site, paths=paths)
+	except Exception as e:
+		try:
+			frappe.log_error(
+				title="Website refresh not queued", message=f"{site}: {type(e).__name__}", defer_insert=True
+			)
+		except Exception:
+			pass  # deferred_insert pushes to Redis too and catches only ConnectionError
 
 
 def send_refresh(site: str, paths: list[str]) -> bool:

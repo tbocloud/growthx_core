@@ -18,6 +18,12 @@ def _conf(value):
 
 
 class TestWebsiteRefresh(IntegrationTestCase):
+	def setUp(self):
+		frappe.db.after_commit.reset()
+
+	def tearDown(self):
+		frappe.db.after_commit.reset()
+
 	def test_secret_needs_a_map_entry_of_32_characters(self):
 		with _conf({"stayvex": SECRET, "willpex": "short"}):
 			self.assertEqual(wr.secret("stayvex"), SECRET)
@@ -65,25 +71,48 @@ class TestWebsiteRefresh(IntegrationTestCase):
 		with _conf({}), patch.object(wr.requests, "post") as post, patch.object(wr.frappe, "enqueue") as enq:
 			self.assertFalse(wr.send_refresh("stayvex", ["/"]))
 			wr.request_refresh("stayvex", ["/"])
+			frappe.db.after_commit.run()
 		post.assert_not_called()
 		enq.assert_not_called()
 
 	def test_request_refresh_queues_after_commit(self):
 		with _conf({"stayvex": SECRET}), patch.object(wr.frappe, "enqueue") as enq:
 			wr.request_refresh("stayvex", ["/about", "_shared"])
+			enq.assert_not_called()
+			frappe.db.after_commit.run()
 		enq.assert_called_once_with(
 			"growthx_core.website_refresh.send_refresh",
 			queue="short",
-			enqueue_after_commit=True,
 			site="stayvex",
 			paths=["/about"],
 		)
 
-	def test_request_refresh_never_raises(self):
+	def test_request_refresh_is_dropped_on_rollback(self):
+		with _conf({"stayvex": SECRET}), patch.object(wr.frappe, "enqueue") as enq:
+			wr.request_refresh("stayvex", ["/about"])
+			frappe.db.rollback()
+			frappe.db.after_commit.run()
+		enq.assert_not_called()
+
+	def test_queue_failure_at_commit_is_logged_not_raised(self):
 		with (
 			_conf({"stayvex": SECRET}),
 			patch.object(wr.frappe, "enqueue", side_effect=RuntimeError("redis down")),
 			patch.object(wr.frappe, "log_error") as log,
 		):
 			wr.request_refresh("stayvex", ["/"])
+			frappe.db.after_commit.run()
+		log.assert_called_once()
+		self.assertIs(log.call_args.kwargs.get("defer_insert"), True)
+		self.assertNotIn(SECRET, str(log.call_args))
+
+	def test_a_failing_error_log_at_commit_is_not_raised_either(self):
+		# deferred_insert pushes to Redis and only catches ConnectionError (an OOM refusal is a ResponseError).
+		with (
+			_conf({"stayvex": SECRET}),
+			patch.object(wr.frappe, "enqueue", side_effect=RuntimeError("redis down")),
+			patch.object(wr.frappe, "log_error", side_effect=RuntimeError("redis down")) as log,
+		):
+			wr.request_refresh("stayvex", ["/"])
+			frappe.db.after_commit.run()
 		log.assert_called_once()
