@@ -16,6 +16,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import frappe
+import jinja2
 from frappe.core.utils import html_to_plain_text
 from frappe.email.email_body import EMBED_PATTERN, get_formatted_html
 from frappe.tests import IntegrationTestCase
@@ -241,6 +242,73 @@ class TestEmailLayout(LayoutCase):
 		self.assertNotIn(">Qty<", html)
 		self.assertNotIn(">Price<", html)
 		self.assertNotIn("colspan", html)
+
+	def test_summary_rows(self):
+		"""summary_rows (the payout's Commission and Less TDS): between the item rows and the total row, in
+		order, not bold, escaped like any other value."""
+		email = _demo(
+			items=(
+				Item("Nair Textiles Pvt Ltd (first month)", 1, "₹ 3,000.00", "₹ 3,000.00"),
+				Item("Kochi Spices LLP (recurring)", 1, "₹ 1,500.00", "₹ 1,500.00"),
+			),
+			summary_rows=(("Commission", "₹ 4,500.00"), ("Less TDS (2%)", "₹ 90.00")),
+			total=("Paid to you", "₹ 4,410.00"),
+		)
+		html = layout.render("growthx", email)
+		lines = _lines(html)
+		expected = [
+			"Item Total",
+			"Nair Textiles Pvt Ltd (first month) ₹ 3,000.00",
+			"Kochi Spices LLP (recurring) ₹ 1,500.00",
+			"Commission ₹ 4,500.00",
+			"Less TDS (2%) ₹ 90.00",
+			"Paid to you ₹ 4,410.00",
+		]
+		start = lines.index(expected[0])
+		self.assertEqual(lines[start : start + len(expected)], expected)
+		for label in ("Commission", "Less TDS (2%)"):
+			row = re.search(rf"<tr>(?:(?!</tr>).)*>{re.escape(label)}</td>.*?</tr>", html)
+			self.assertTrue(row, label)
+			self.assertNotIn("font-weight:700", row.group(0), label)
+		total = re.search(r"<tr>(?:(?!</tr>).)*>Paid to you</td>.*?</tr>", html)
+		self.assertIn("font-weight:700", total.group(0))
+
+		# With Qty and Price columns, each summary row spans them, like the total row.
+		items = (*email.items, Item("Extra user", 2, "₹ 250.00", "₹ 500.00"))
+		html = layout.render("growthx", dataclasses.replace(email, items=items))
+		self.assertEqual(html.count('colspan="2"'), 2 * 3)
+		self.assertIn("Less TDS (2%) ₹ 90.00", _lines(html))
+
+		# Escaped, braces included, and never run as a template.
+		html = layout.render("growthx", _demo(summary_rows=((HOSTILE, HOSTILE),)))
+		self.assertIn("&lt;b&gt;x&lt;/b&gt; &#123;&#123; 7*7 &#125;&#125; &#123;% raw %&#125;", html)
+		self.assertNotIn("<b>x</b>", html)
+		self.assertNotIn("{{", html)
+		sent = html_to_plain_text(get_formatted_html("s", html, raw_html=True, add_css=False))
+		self.assertEqual(sent.count(HOSTILE), 2)
+		self.assertNotIn("x</b> 49", sent)
+
+	def test_without_summary_rows_renders_as_before(self):
+		"""An email without summary_rows renders exactly as layout.html without the summary-rows block: every
+		gallery sample, in each brand it has."""
+		with open(frappe.get_app_path("growthx_core", "emails", "layout.html"), encoding="utf-8") as f:
+			source = f.read()
+		without, found = re.subn(
+			r"\{%- for label, amount in email\.summary_rows %\}\n.*?\{%- endfor %\}\n", "", source, flags=re.S
+		)
+		self.assertEqual(found, 1)
+		before = layout._ENV.overlay(loader=jinja2.DictLoader({"layout.html": without}))
+		gallery.load()
+		cases = list(gallery._cases())
+		self.assertTrue(cases)
+		for email_id, brand, builder in cases:
+			email = builder(brand)
+			if email.summary_rows:
+				continue
+			with self.subTest(email=email_id, brand=brand):
+				now = layout.render(brand, email)
+				with patch.object(layout, "_ENV", before):
+					self.assertEqual(layout.render(brand, email), now)
 
 	def test_render_images_embedded(self):
 		for brand in brands.BRANDS:

@@ -2,9 +2,9 @@
 the contact form; /pay_for_site's redirect; the footer patch (System Settings → the default Email Account).
 
 The GrowthX golden checks pin the exact email for a growthx account, and for a Direct-only account while the
-tbo switch is off: today's subject and message, or for the emails in the new layout (the Direct invite and
-payment link) the copy deck's text (docs/superpowers/plans/2026-12-15-email-copy.md), as `deck` writes an
-Email, sent as layout.render of it. For a tbo account, the customer's emails come from Team Back Office
+tbo switch is off: today's subject and message, or for the emails in the new layout (the password reset, the
+Direct invite and payment link) the copy deck's text (docs/superpowers/plans/2026-12-15-email-copy.md), as
+`deck` writes an Email, sent as layout.render of it. For a tbo account, the customer's emails come from Team Back Office
 (sender, reply-to, wording, links on the portal or Team Back Office's own footer links only) and the team's
 alerts go to the TBO inbox; those alerts keep their links to the GrowthX admin, which only staff use
 (spec 6.3). frappe.sendmail is patched: nothing is ever sent.
@@ -24,13 +24,14 @@ from frappe.cache_manager import clear_defaults_cache
 from frappe.core.utils import html_to_plain_text
 from frappe.email.email_body import get_footer
 from frappe.tests import IntegrationTestCase
-from frappe.utils import cint, nowdate, sha256_hash
+from frappe.utils import add_to_date, cint, now_datetime, nowdate, sha256_hash
 from markupsafe import Markup
 
 from growthx_core import accounts, brands, direct
 from growthx_core import support as rules
 from growthx_core.api.v1 import _core, auth, contact
 from growthx_core.billing import pay_for_site, site_sync
+from growthx_core.emails import account as account_emails
 from growthx_core.emails import billing, formats, layout
 from growthx_core.emails.layout import Email
 from growthx_core.setup import install
@@ -195,20 +196,28 @@ def gx_payment_link():
 	}
 
 
-# ---------------------------------------------------------------- today's GrowthX emails
-
-
 def gx_reset(email):
+	"""core-password-reset for the test customer (copy deck), the link working for 24 hours."""
 	return {
-		"recipients": [email],
 		"subject": "Reset your GrowthX password",
-		"message": (
-			"<p>We received a request to reset your GrowthX password.</p>"
-			'<p><a href="https://tbogrowthx.com/reset-password?key=KEY">Choose a new password</a>.'
-			" The link works once and expires in 24 hours.</p>"
-			"<p>If you didn't ask for this, you can ignore this email.</p>"
-		),
+		"label": "PASSWORD RESET",
+		"tone": "info",
+		"title": "Reset your password",
+		"greeting": CONTACT,
+		"intro": ["We received a request to reset your GrowthX password."],
+		"details_heading": "Your account",
+		"details": [f"Email: {email}"],
+		"items": [],
+		"total": None,
+		"button": ("Reset password", "https://tbogrowthx.com/reset-password?key=KEY", False),
+		"closing": [
+			"The link works once and expires in 24 hours. If you didn't ask for this, you can ignore this email:"
+			" your password stays as it is."
+		],
 	}
+
+
+# ---------------------------------------------------------------- today's GrowthX emails
 
 
 def gx_new_ticket(tid, email):
@@ -364,6 +373,18 @@ class BrandEmailCase(IntegrationTestCase):
 		self.assertEqual(response.status_code, 202)
 		return self._sent()
 
+	def _reset_password(self, key: str, new_password: str) -> tuple[int, dict]:
+		frappe.local.form_dict = frappe._dict({"key": key, "newPassword": new_password})
+		frappe.local.request = None
+		frappe.local.request_ip = "127.0.0.1"
+		with (
+			patch.object(_core, "_idempotency_key", return_value=None),
+			patch.object(_core, "_check_rate_limit"),
+			patch.object(frappe.db, "rollback"),  # an error response would roll back this test's data
+		):
+			response = auth.reset_password()
+		return response.status_code, json.loads(response.get_data())
+
 	def _billed(self, account, **fields):
 		"""The account's tenant, billed on PLAN by a new GX Subscription: "due now" (past_due, due today)
 		unless `fields` say otherwise."""
@@ -490,7 +511,40 @@ class TestGrowthXEmailsUnchanged(BrandEmailCase):
 		self.email = self.account.contact_email
 
 	def test_growthx_forgot_password_golden(self):
-		self.assertGolden(self._forgot_password(self.email), gx_reset(self.email))
+		kwargs = self._forgot_password(self.email)
+		self.assertEqual(kwargs["recipients"], [self.email])
+		self.assertIs(kwargs["now"], True)  # at once: the user is waiting for it
+		self.assertLayoutEmail(kwargs, "growthx", gx_reset(self.email))
+		key = re.search(rf'href="{GROWTHX_WEB}/reset-password\?key=([0-9a-f]+)"', kwargs["message"]).group(1)
+		self.assertEqual(frappe.db.get_value("User", self.user, "reset_password_key"), sha256_hash(key))
+
+	def test_reset_link_lifetime_is_the_one_reset_password_checks(self):
+		"""F-LINK-LIFE: the reset email states the lifetime auth.reset_password enforces, from System
+		Settings' reset_password_link_expiry_duration (24 hours when it is 0): a key works until then, and
+		not after."""
+		for seconds, lifetime, works_for in (
+			(0, "24 hours", 86400),
+			(1200, "20 minutes", 1200),
+			(86400, "24 hours", 86400),
+		):
+			self.link_seconds = seconds
+			for age, status in ((works_for - 60, 200), (works_for + 60, 400)):
+				with self.subTest(seconds=seconds, age=age):
+					kwargs = self._forgot_password(self.email)
+					self.assertIn(
+						f"The link works once and expires in {lifetime}.", deck(self._email())["closing"][0]
+					)
+					key = re.search(r"reset-password\?key=([0-9a-f]+)", kwargs["message"]).group(1)
+					frappe.db.set_value(
+						"User",
+						self.user,
+						"last_reset_password_key_generated_on",
+						add_to_date(now_datetime(), seconds=-age),
+					)
+					response, body = self._reset_password(key, f"{PASSWORD}-{seconds}-{age}")
+					self.assertEqual(response, status, body)
+					if status == 400:
+						self.assertEqual(body["error"]["code"], "invalid_reset_key")
 
 	def test_growthx_send_invite_golden(self):
 		kwargs = self._invite(self.user, self.account)
@@ -650,7 +704,7 @@ class TestSwitchOff(BrandEmailCase):
 		user, account = self._customer("direct-off", DIRECT)
 		email = account.contact_email
 		self._switch(0)
-		self.assertGolden(self._forgot_password(email), gx_reset(email))
+		self.assertLayoutEmail(self._forgot_password(email), "growthx", gx_reset(email))
 		self.assertLayoutEmail(self._invite(user, account), "growthx", gx_invite(email))
 		self.assertLayoutEmail(self._payment_link(user, account), "growthx", gx_payment_link())
 		ticket, kwargs = self._new_ticket(user, account)
@@ -700,9 +754,20 @@ class TestTboEmails(BrandEmailCase):
 		kwargs = self._forgot_password(self.email)
 		# their Team Back Office portal password: their ERPNext site has its own, separate login
 		self.assertTboCustomerEmail(kwargs, "Reset your Team Back Office portal password")
-		self.assertIn(
-			"<p>We received a request to reset your Team Back Office portal password.</p>", kwargs["message"]
+		reset = deck(self._email())
+		self.assertEqual(
+			reset["intro"], ["We received a request to reset your Team Back Office portal password."]
 		)
+		self.assertEqual(
+			reset["closing"],
+			[
+				"The link works once and expires in 24 hours. This password is only for the Team Back Office"
+				" portal: your ERPNext site has its own sign-in. If you didn't ask for this, you can ignore this"
+				" email: your password stays as it is."
+			],
+		)
+		self.assertEqual(reset["button"], ("Reset password", f"{PORTAL}/reset-password?key=KEY", False))
+		self.assertLayoutEmail(kwargs, "tbo", reset)
 		key = re.search(rf'href="{PORTAL}/reset-password\?key=([0-9a-f]+)"', kwargs["message"]).group(1)
 		self.assertEqual(frappe.db.get_value("User", self.user, "reset_password_key"), sha256_hash(key))
 
@@ -1108,6 +1173,49 @@ class TestDirectEmailBuilders(BuilderCase):
 		self.assertIn(f"Hello {WORST_NAME},", lines(worst, "growthx"))
 		no_name = billing.core_payment_link("growthx", name=None, **SAMPLE["growthx"], online=True)
 		self.assertIsNone(no_name.greeting_name)  # no greeting line
+
+	def test_core_password_reset(self):
+		"""core-password-reset in both brands (copy deck), with the deck's sample values, both lifetimes."""
+		for brand in brands.BRANDS:
+			for lifetime in ("24 hours", "20 minutes"):
+				link = f"{WEB[brand]}/reset-password?key=KEY"
+				email = account_emails.core_password_reset(
+					brand, name=NAME, email="priya@nairtextiles.in", reset_link=link, link_lifetime=lifetime
+				)
+				password = "Team Back Office portal password" if brand == "tbo" else "GrowthX password"
+				only = (
+					" This password is only for the Team Back Office portal: your ERPNext site has its own sign-in."
+					if brand == "tbo"
+					else ""
+				)
+				self.assertDeck(
+					email,
+					{
+						"subject": f"Reset your {password}",
+						"label": "PASSWORD RESET",
+						"tone": "info",
+						"title": "Reset your password",
+						"greeting": NAME,
+						"intro": [f"We received a request to reset your {password}."],
+						"details_heading": "Your account",
+						"details": ["Email: priya@nairtextiles.in"],
+						"items": [],
+						"total": None,
+						"button": ("Reset password", link, False),
+						"closing": [
+							f"The link works once and expires in {lifetime}.{only} If you didn't ask for this, you can"
+							" ignore this email: your password stays as it is."
+						],
+					},
+					(brand, lifetime),
+				)
+		# a desk edit of the tbo Display Name shows in the next email (Review Focus 5)
+		frappe.db.set_value("GX Brand", "tbo", "display_name", "TBO Group")
+		email = account_emails.core_password_reset(
+			"tbo", name=None, email="a@example.com", reset_link=f"{PORTAL}/x", link_lifetime="24 hours"
+		)
+		self.assertEqual(email.subject, "Reset your TBO Group portal password")
+		self.assertIsNone(email.greeting_name)
 
 	def test_billing_and_period_labels(self):
 		"""{billing} and {period} (copy deck 1.3), from GX Plan billing_interval; n days (F-DATE)."""

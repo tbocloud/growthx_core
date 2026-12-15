@@ -1,6 +1,7 @@
 {#
   The one email layout (spec 5), rendered by layout.render: header logo, banner, status label, title, greeting,
-  intro, details box, items table, closing, one button, footer. Tables and inline styles only, at most 600 px
+  intro, details box, items table (its rows, any summary rows such as a payout's Commission and Less TDS, not
+  bold, then the total), closing, one button, footer. Tables and inline styles only, at most 600 px
   wide and fluid below. Every {{ value }} is escaped and its braces encoded (layout._finalize).
 
   Whitespace matters for the plain-text part, which Frappe makes from this HTML (block elements end a line,
@@ -70,6 +71,9 @@
 <tr><th align="left" style="padding:8px 8px 8px 0;border-bottom:2px solid #17667f;font-family:{{ font }};font-size:14px;line-height:20px;font-weight:700;color:#07202b;text-align:left;">Item</th>{% if qty_price %}<th align="right" style="padding:8px;border-bottom:2px solid #17667f;font-family:{{ font }};font-size:14px;line-height:20px;font-weight:700;color:#07202b;text-align:right;white-space:nowrap;">Qty</th><th align="right" style="padding:8px;border-bottom:2px solid #17667f;font-family:{{ font }};font-size:14px;line-height:20px;font-weight:700;color:#07202b;text-align:right;">Price</th>{% endif %}<th align="right" style="padding:8px 0 8px 8px;border-bottom:2px solid #17667f;font-family:{{ font }};font-size:14px;line-height:20px;font-weight:700;color:#07202b;text-align:right;">Total</th></tr>
 {%- for item in email.items %}
 <tr><td style="padding:10px 8px 10px 0;border-bottom:1px solid #e4f1f5;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;">{{ item.name }}</td>{% if qty_price %}<td align="right" style="padding:10px 8px;border-bottom:1px solid #e4f1f5;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;text-align:right;">{{ item.qty }}</td><td align="right" style="padding:10px 8px;border-bottom:1px solid #e4f1f5;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;text-align:right;">{{ item.price }}</td>{% endif %}<td align="right" style="padding:10px 0 10px 8px;border-bottom:1px solid #e4f1f5;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;text-align:right;">{{ item.total }}</td></tr>
+{%- endfor %}
+{%- for label, amount in email.summary_rows %}
+<tr><td {% if qty_price %}colspan="2" {% endif %}style="padding:{% if loop.first %}12px{% else %}6px{% endif %} 8px {% if loop.last %}12px{% else %}0{% endif %} 0;{% if loop.first %}border-top:2px solid #17667f;{% endif %}font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;">{{ label }}</td><td {% if qty_price %}colspan="2" {% endif %}align="right" style="padding:{% if loop.first %}12px{% else %}6px{% endif %} 0 {% if loop.last %}12px{% else %}0{% endif %} 8px;{% if loop.first %}border-top:2px solid #17667f;{% endif %}font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;text-align:right;">{{ amount }}</td></tr>
 {%- endfor %}
 {%- if email.total %}
 <tr><td {% if qty_price %}colspan="2" {% endif %}style="padding:12px 8px 0 0;border-top:2px solid #17667f;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#07202b;">{{ email.total[0] }}</td><td {% if qty_price %}colspan="2" {% endif %}align="right" style="padding:12px 0 0 8px;border-top:2px solid #17667f;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#07202b;text-align:right;">{{ email.total[1] }}</td></tr>

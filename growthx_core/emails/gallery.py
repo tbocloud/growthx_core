@@ -22,7 +22,10 @@ from growthx_core.emails import layout
 from growthx_core.emails.layout import Button, Email, Item
 
 SAMPLES: dict[str, tuple[Callable[[str], Email], bool]] = {}  # id -> (builder for a brand, growthx_only)
-MODULES: list[str] = ["growthx_core.emails.billing"]  # builder modules that register samples
+MODULES: list[str] = [  # builder modules that register samples
+	"growthx_core.emails.billing",
+	"growthx_core.emails.account",
+]
 
 
 def sample(email_id: str, *, growthx_only: bool = False):

@@ -450,77 +450,54 @@ def _test_sites() -> bool:
 	return bool(cint((frappe.conf.get("growthx_press") or {}).get("test_sites")))
 
 
-def _ready_email(tenant, login_email: str, google: bool) -> str:
-	"""Welcome email when the site is ready: how to get in, never a password."""
-	from growthx_core.api.v1._core import web_url
+def _ready_email(
+	tenant, *, brand: str, name: str | None, login_email: str, provider: str | None, has_password: bool
+):
+	"""core-site-ready for `tenant`: how to get in, never a password. provider: the first provider the user
+	signs in with (accounts.social_providers), None for none; has_password: accounts.has_password."""
+	from growthx_core.emails import account as account_emails
 
-	esc = frappe.utils.escape_html
-	login_url, forgot_url = web_url("/login"), web_url("/forgot-password")
-	if not theme_required(tenant.product):
-		return _ready_email_for_a_site_without_the_theme(tenant, login_email, login_url)
-	if google:
-		how = (
-			"<b>Continue with Google</b>, using this Google account. You can also set a password: "
-			f'<a href="{esc(forgot_url)}">Forgot password</a> sends you a link.'
-		)
-	else:
-		how = (
-			"your <b>email and the password</b> you chose at sign-up. "
-			f'Forgot it? <a href="{esc(forgot_url)}">Reset your password</a>.'
-		)
-	lines = [
-		f"<p>Welcome to GrowthX! Your site <b>{esc(tenant.display_name or tenant.name)}</b> is ready.</p>"
-	]
-	if tenant.site_url:
-		lines.append(f'<p>Site address: <a href="{esc(tenant.site_url)}">{esc(tenant.site_url)}</a></p>')
-	lines += [
-		f"<p>Your login email: <b>{esc(login_email)}</b></p>",
-		f"<p>How you sign in: {how}</p>",
-		"<p><b>To open your site:</b></p><ol>"
-		f'<li>Sign in at <a href="{esc(login_url)}">{esc(login_url)}</a>.</li>'
-		"<li>Click <b>Open app</b>: it signs you in to your site.</li></ol>",
-		# Customer sites can't send email yet, so no "Login with Email Link" (launch checklist item 19:
-		# point to "Sign in with GrowthX" on the site once it exists).
-		"<p>There's no separate password for your site: always open it from GrowthX.</p>",
-	]
-	return "".join(lines)
-
-
-def _ready_email_for_a_site_without_the_theme(tenant, login_email: str, login_url: str) -> str:
-	"""A site without growthx_theme has no single sign-on, so the customer signs in on the site
-	itself with "Login with Email Link" (provisioning gives such a site outgoing email)."""
-	esc = frappe.utils.escape_html
-	site_url = (tenant.site_url or "").rstrip("/")
-	site_login_url = f"{site_url}/login"
-	lines = [
-		f"<p>Welcome to GrowthX! Your site <b>{esc(tenant.display_name or tenant.name)}</b> is ready.</p>",
-		f'<p>Site address: <a href="{esc(site_url)}">{esc(site_url)}</a></p>',
-		f"<p>Your login email: <b>{esc(login_email)}</b></p>",
-		'<p>How you sign in: <b>"Login with Email Link"</b> on your site. There is no password to '
-		"remember: we email you a link that signs you in.</p>",
-		"<p><b>To open your site:</b></p><ol>"
-		f'<li>Go to <a href="{esc(site_login_url)}">{esc(site_login_url)}</a>.</li>'
-		f"<li>Enter <b>{esc(login_email)}</b> and click <b>Login with Email Link</b>.</li>"
-		"<li>Open the link we email you.</li></ol>",
-		f'<p>Your subscription and invoices are at <a href="{esc(login_url)}">{esc(login_url)}</a>.</p>',
-	]
-	return "".join(lines)
+	return account_emails.core_site_ready(
+		brand,
+		name=name,
+		# the bare address, else the display name (copy deck F-SITE)
+		site=(tenant.site_url or tenant.display_name or tenant.name)
+		.removeprefix("https://")
+		.removeprefix("http://"),
+		site_url=tenant.site_url or None,
+		login_email=login_email,
+		provider=provider,
+		has_password=has_password,
+		# without growthx_theme there is no Open my app sign-in: "Login with Email Link" on the site itself
+		# (provisioning gives such a site outgoing email)
+		theme=theme_required(tenant.product),
+	)
 
 
 def _send_ready_email(tenant):
-	from growthx_core import accounts
+	"""Queue core-site-ready to the account's contact email, in the account's brand (growthx for every account
+	with a provisioned site), with replies to the brand's support inbox."""
+	from growthx_core import accounts, brands
+	from growthx_core.emails import formats, layout
 
-	account = frappe.db.get_value("GX Account", tenant.account, ["contact_email", "user"], as_dict=True)
+	account = frappe.db.get_value(
+		"GX Account", tenant.account, ["contact_email", "user", "account_name"], as_dict=True
+	)
 	if not account or not account.contact_email:
 		return
-	login_email = frappe.db.get_value("User", account.user, "email") if account.user else None
+	user = account.user
 	try:
-		frappe.sendmail(
-			recipients=[account.contact_email],
-			subject="Welcome to GrowthX: your site is ready",
-			message=_ready_email(
-				tenant, login_email or account.contact_email, accounts.signs_in_with_google(account.user)
-			),
+		login_email = (frappe.db.get_value("User", user, "email") if user else None) or account.contact_email
+		providers = accounts.social_providers(user) if user else []
+		brand = brands.account_brand(tenant.account)
+		message = _ready_email(
+			tenant,
+			brand=brand,
+			name=formats.greeting_name(user, account.account_name),
+			login_email=login_email,
+			provider=providers[0] if providers else None,
+			has_password=bool(user) and accounts.has_password(user),
 		)
+		layout.send(brand, message, [account.contact_email])
 	except Exception:
 		frappe.log_error(title=f"GrowthX: could not send site-ready email for {tenant.name}")

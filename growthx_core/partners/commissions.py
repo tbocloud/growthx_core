@@ -393,7 +393,9 @@ def mark_paid(name: str, reference: str, paid_on: date, method: str, paid_by: st
 
 
 def notify_payout_paid(payout) -> None:
-	"""Tell the partner: always in the app, and by email when they opted in to commission updates."""
+	"""Tell the partner: always in the app, and by email (partner-payout-sent) when they opted in to commission
+	updates."""
+	from growthx_core.emails import layout
 	from growthx_core.partners.notifications import notify
 
 	profile = frappe.db.get_value(
@@ -420,21 +422,53 @@ def notify_payout_paid(payout) -> None:
 	email = frappe.db.get_value("User", profile.user, "email")
 	if not email:
 		return
-	esc = frappe.utils.escape_html
 	try:
-		frappe.sendmail(
-			recipients=[email],
-			subject=f"Your GrowthX payout for {payout.period} has been sent",
-			message=(
-				f"<p>Hi {esc(profile.partner_name)},</p>"
-				f"<p>We've paid <b>{esc(net)}</b> to you for {esc(payout.period)}"
-				f" (commission {esc(fmt_money(payout.gross, currency='INR'))}"
-				f" less TDS {esc(fmt_money(payout.tds, currency='INR'))}).</p>"
-				f"<p>Reference: {esc(payout.reference)}, paid on {esc(getdate(payout.paid_on).isoformat())}.</p>"
-			),
-		)
+		# queued, always GrowthX (partners are), with replies to its support inbox
+		layout.send("growthx", _payout_email(payout, profile.partner_name), [email])
 	except Exception:
 		frappe.log_error(title=f"GrowthX: could not send payout email for {payout.name}")
+
+
+def _payout_email(payout, partner_name: str | None):
+	"""partner-payout-sent for a paid payout: one item per commission it paid (the referred account's name and
+	the kind, in payment order), then its gross, TDS and net."""
+	from growthx_core.emails import account as account_emails
+	from growthx_core.emails import formats
+
+	rows = frappe.get_all(
+		"GX Commission",
+		{"payout": payout.name, "status": "paid"},
+		["account", "commission_type", "amount"],
+		order_by="paid_on asc, creation asc",
+	)
+	names = dict(
+		frappe.get_all(
+			"GX Account",
+			{"name": ("in", [r.account for r in rows] or [""])},
+			["name", "account_name"],
+			as_list=True,
+		)
+	)
+	return account_emails.partner_payout_sent(
+		"growthx",
+		name=(partner_name or "").strip() or None,
+		payout_period=account_emails.payout_period_label(payout.period),
+		paid_on=formats.day(payout.paid_on),
+		payout_method=account_emails.payout_method_label(payout.method),
+		reference=payout.reference,
+		commissions=tuple(
+			(
+				names.get(r.account) or r.account,
+				account_emails.commission_kind_label(r.commission_type),
+				fmt_money(r.amount, currency="INR"),
+			)
+			for r in rows
+		),
+		gross=fmt_money(payout.gross, currency="INR"),
+		tds_rate=account_emails.tds_rate_label(payout.tds_rate),
+		tds=fmt_money(payout.tds, currency="INR"),
+		net=fmt_money(payout.net, currency="INR"),
+	)
 
 
 # ---------------------------------------------------------------- partner totals

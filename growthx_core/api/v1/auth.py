@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 import frappe
 from frappe.core.doctype.user.user import test_password_strength
-from frappe.utils import cint, now_datetime, sha256_hash
+from frappe.utils import now_datetime, sha256_hash
 from frappe.utils.password import check_password, update_password
 
 from growthx_core import (
@@ -37,13 +37,14 @@ from growthx_core.api.v1._core import (
 	validation_error,
 	web_url,
 )
+from growthx_core.emails import account as account_emails
+from growthx_core.emails import formats, layout
 from growthx_core.provisioning import countries, custom_domains, runner
 from growthx_core.provisioning import site_login as site_login_tokens
 
 GROWTHX_ROLES = {"GrowthX Customer", "GrowthX Partner", "GrowthX Admin"}
 CONTENT_EDITOR_ROLE = "GrowthX Content Editor"
 MIN_PASSWORD_LENGTH = 8
-RESET_KEY_TTL = timedelta(hours=24)
 
 
 def _client(data) -> str:
@@ -534,20 +535,18 @@ def forgot_password():
 		# The user's brand, never the request's: a tbo customer's email comes from Team Back Office, and the
 		# password is their Team Back Office portal password (their ERPNext site has its own, separate login).
 		brand = brands.user_brand(user)
-		name = "Team Back Office portal" if brand == "tbo" else "GrowthX"
-		link = web_url(f"/reset-password?key={key}", brand)
 		try:
-			frappe.sendmail(
-				recipients=[email],
-				subject=f"Reset your {name} password",
-				now=True,  # at once, not via the queue: the user is waiting for it
-				message=(
-					f"<p>We received a request to reset your {name} password.</p>"
-					f'<p><a href="{link}">Choose a new password</a>. The link works once and expires in 24 hours.</p>'
-					"<p>If you didn't ask for this, you can ignore this email.</p>"
+			message = account_emails.core_password_reset(
+				brand,
+				name=formats.greeting_name(
+					user, frappe.db.get_value("GX Account", {"user": user}, "account_name")
 				),
-				**brands.mail_kwargs(brand),
+				email=email,
+				reset_link=web_url(f"/reset-password?key={key}", brand),
+				link_lifetime=formats.link_lifetime(),  # what reset_password enforces
 			)
+			# at once, not via the queue: the user is waiting for it. Replies go to the brand's support inbox.
+			layout.send(brand, message, [email], now=True)
 		except Exception:
 			# e.g. no outgoing email account. The client still gets 202: failing here would reveal
 			# that the account exists. Admins see the failure in the Error Log.
@@ -568,10 +567,9 @@ def reset_password():
 		["name", "last_reset_password_key_generated_on"],
 		as_dict=True,
 	)
-	expiry = (
-		timedelta(seconds=cint(frappe.get_system_settings("reset_password_link_expiry_duration")))
-		or RESET_KEY_TTL
-	)
+	# System Settings' reset_password_link_expiry_duration, or 24 hours when it is 0: the lifetime the reset
+	# email states (formats.link_lifetime)
+	expiry = timedelta(seconds=formats.link_seconds())
 	if (
 		not row
 		or not row.last_reset_password_key_generated_on

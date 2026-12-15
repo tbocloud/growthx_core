@@ -5,10 +5,12 @@ import re
 from unittest.mock import patch
 
 import frappe
+from frappe.core.utils import html_to_plain_text
 from frappe.tests import IntegrationTestCase
 
-from growthx_core import accounts, signup_codes
+from growthx_core import accounts, brands, signup_codes
 from growthx_core.api.v1 import _core, auth
+from growthx_core.emails import account, layout
 
 EMAIL = "gx-code-test@example.com"
 
@@ -28,8 +30,12 @@ class TestSignupEmailCode(IntegrationTestCase):
 		signup_codes.use(EMAIL)
 		self.sendmail = patch.object(frappe, "sendmail")
 		self.mail = self.sendmail.start()
+		# What layout.send was given (brand, Email): the sender's Email, sent through the real layout.send.
+		self.layout_patch = patch.object(layout, "send", wraps=layout.send)
+		self.layout_send = self.layout_patch.start()
 
 	def tearDown(self):
+		self.layout_patch.stop()
 		self.sendmail.stop()
 		signup_codes.use(EMAIL)
 		frappe.set_user("Administrator")
@@ -39,7 +45,7 @@ class TestSignupEmailCode(IntegrationTestCase):
 		status, body, headers = _call(auth.send_signup_code, {"email": email, "client": "web"})
 		code = None
 		if status == 202:
-			code = re.search(r"<b>(\d{6})</b>", self.mail.call_args.kwargs["message"]).group(1)
+			code = re.search(r">(\d{6})</p>", self.mail.call_args.kwargs["message"]).group(1)
 		return status, body, headers, code
 
 	def _signup(self, code, email=EMAIL):
@@ -66,6 +72,53 @@ class TestSignupEmailCode(IntegrationTestCase):
 		self.assertEqual(body["user"]["email"], EMAIL)
 		# Used up with the account.
 		self.assertIsNone(signup_codes._get(EMAIL))
+
+	def test_the_email_is_the_copy_decks(self):
+		"""core-signup-code, in the GrowthX layout, at once, with replies to the support inbox."""
+		status, body, _, code = self._send()
+		self.assertEqual(status, 202, body)
+		brand, email, recipients = self.layout_send.call_args.args
+		self.assertEqual((brand, recipients), ("growthx", [EMAIL]))
+		self.assertEqual(email, account.core_signup_code("growthx", code=code))
+		kwargs = self.mail.call_args.kwargs
+		self.assertEqual(kwargs["recipients"], [EMAIL])
+		self.assertEqual(kwargs["subject"], "Your GrowthX verification code")
+		self.assertEqual(kwargs["message"], layout.render("growthx", email))
+		self.assertEqual((kwargs["raw_html"], kwargs["add_css"]), (True, False))
+		self.assertEqual(kwargs["inline_images"], layout.images("growthx"))
+		self.assertEqual(kwargs["reply_to"], brands.settings("growthx").support_email)
+		self.assertIsNone(kwargs.get("sender"))  # the default outgoing Email Account, as before
+		self.assertIs(kwargs["now"], True)  # the user is waiting for it
+
+	def test_core_signup_code_builder(self):
+		email = account.core_signup_code("growthx", code="482913")
+		self.assertEqual(
+			(email.subject, email.label, email.tone, email.title, email.greeting_name),
+			("Your GrowthX verification code", "VERIFICATION CODE", "info", "Your verification code", None),
+		)
+		# "Hello," with no name: Core has only the email address
+		self.assertEqual(
+			email.intro,
+			("Hello,", "Enter this code on the GrowthX sign-up page to confirm your email address."),
+		)
+		self.assertEqual((email.details_heading, email.details, email.code), ("Your code", (), "482913"))
+		self.assertEqual((email.items, email.total, email.button), ((), None, None))
+		self.assertEqual(
+			email.closing,
+			("The code expires in 10 minutes. If you didn't ask for it, you can ignore this email.",),
+		)
+		text = html_to_plain_text(layout.render("growthx", email))
+		lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+		start = lines.index("Hello,")  # in the greeting's place, then the intro and the code, shown large
+		self.assertEqual(
+			lines[start : start + 4],
+			[
+				"Hello,",
+				"Enter this code on the GrowthX sign-up page to confirm your email address.",
+				"Your code",
+				"482913",
+			],
+		)
 
 	def test_code_is_required_and_six_digits(self):
 		self._send()

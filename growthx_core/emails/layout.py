@@ -114,6 +114,8 @@ class Email:
 	total: tuple[str, str] | None = None  # ("Total due", "₹ 1,499.00 incl. GST")
 	button: Button | None = None
 	closing: tuple[str | Markup, ...] = ()
+	# rows between the items and the total, e.g. (("Commission", "₹ 4,500.00"), ("Less TDS (2%)", "₹ 90.00"))
+	summary_rows: tuple[tuple[str, str], ...] = ()
 
 
 ZWSP = "\u200b"  # zero-width space: invisible, and not whitespace to Python's regex

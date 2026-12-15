@@ -6,8 +6,10 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 
-from growthx_core import accounts
+from growthx_core import accounts, brands
 from growthx_core.api.v1 import _core, admin
+from growthx_core.emails import account as account_emails
+from growthx_core.emails import layout
 
 PRODUCT = "test-admin-partners"
 PLAN = "test-admin-partners-month"
@@ -53,8 +55,11 @@ class TestAdminPartners(IntegrationTestCase):
 		self.trial = self._customer("trial", self.active, paying=False)
 		self.mail = patch("frappe.sendmail")
 		self.sendmail = self.mail.start()
+		self.layout_patch = patch.object(layout, "send", wraps=layout.send)
+		self.layout_send = self.layout_patch.start()
 
 	def tearDown(self):
+		self.layout_patch.stop()
 		self.mail.stop()
 		frappe.set_user("Administrator")
 		frappe.db.rollback()
@@ -161,6 +166,66 @@ class TestAdminPartners(IntegrationTestCase):
 		)
 		self.assertEqual(
 			[(h["action"], h["details"]) for h in body["history"]], [("approve", "pending_approval → active")]
+		)
+
+	def test_the_approval_email_is_the_copy_decks(self):
+		"""partner-approved, always in the GrowthX layout, with replies to the support inbox."""
+		self.enterContext(patch.dict(frappe.local.conf, {"growthx_web_url": "https://tbogrowthx.com"}))
+		status, _ = _call(admin.update_partner_status, {"id": self.pending, "action": "approve"}, "POST")
+		self.assertEqual(status, 200)
+		brand, email, recipients = self.layout_send.call_args.args
+		self.assertEqual((brand, recipients), ("growthx", ["gx-admin-partner-pending@example.com"]))
+		code = frappe.db.get_value("GX Partner Profile", self.pending, "referral_code")
+		self.assertEqual(
+			email,
+			account_emails.partner_approved(
+				"growthx",
+				name="Zed Pending Partner",
+				referral_code=code,
+				email="gx-admin-partner-pending@example.com",
+			),
+		)
+		self.assertEqual(email.button.url, "https://tbogrowthx.com/partner")
+		kwargs = self.sendmail.call_args.kwargs
+		self.assertEqual(kwargs["message"], layout.render("growthx", email))
+		self.assertEqual(kwargs["reply_to"], brands.settings("growthx").support_email)
+		self.assertIsNone(kwargs.get("sender"))
+		self.assertIs(kwargs["now"], False)  # queued, as before
+		# only on approval, not on suspend or reactivate
+		self.sendmail.reset_mock()
+		_call(admin.update_partner_status, {"id": self.pending, "action": "suspend", "reason": "x"}, "POST")
+		_call(admin.update_partner_status, {"id": self.pending, "action": "reactivate"}, "POST")
+		self.sendmail.assert_not_called()
+
+	def test_partner_approved_builder(self):
+		self.enterContext(patch.dict(frappe.local.conf, {"growthx_web_url": "https://tbogrowthx.com"}))
+		email = account_emails.partner_approved(
+			"growthx", name="Meera Pillai", referral_code="MEERA25", email="meera@pillaiconsulting.in"
+		)
+		self.assertEqual(
+			(email.subject, email.label, email.tone, email.title, email.greeting_name),
+			(
+				"Your GrowthX partner account is approved",
+				"APPROVED",
+				"success",
+				"Your partner account is approved",
+				"Meera Pillai",
+			),
+		)
+		self.assertEqual(email.intro, ("Your GrowthX partner account is approved.",))
+		self.assertEqual(email.details_heading, "Your partner account")
+		self.assertEqual(
+			email.details, (("Referral code", "MEERA25"), ("Sign-in email", "meera@pillaiconsulting.in"))
+		)
+		self.assertEqual((email.items, email.total, email.code), ((), None, None))
+		self.assertEqual(
+			email.button, layout.Button("Open partner dashboard", "https://tbogrowthx.com/partner")
+		)
+		self.assertEqual(
+			email.closing,
+			(
+				"Sign in to your partner dashboard to find your referral link and see the customers you refer.",
+			),
 		)
 
 	def test_suspend_needs_a_reason_and_stops_the_referral_code(self):

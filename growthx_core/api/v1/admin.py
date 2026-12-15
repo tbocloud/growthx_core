@@ -46,6 +46,8 @@ from growthx_core.billing.doctype.gx_subscription.gx_subscription import sync_ac
 from growthx_core.billing.locks import lock_account
 from growthx_core.billing.payments import set_customer_status as _set_customer_status
 from growthx_core.billing.renewal_schedule import format_sent, parse_sent
+from growthx_core.emails import account as account_emails
+from growthx_core.emails import formats, layout
 from growthx_core.partners import commissions as commission_ops
 from growthx_core.provisioning import press, runner
 from growthx_core.setup.defaults import default_link
@@ -1238,24 +1240,18 @@ def update_partner_status():
 
 
 def _email_partner_approved(doc):
-	from growthx_core.api.v1._core import web_url
-
+	"""partner-approved, queued, always GrowthX (partners are), with replies to its support inbox."""
 	email = frappe.db.get_value("User", doc.user, "email") if doc.user else None
 	if not email:
 		return
-	esc = frappe.utils.escape_html
-	login_url = web_url("/login")
 	try:
-		frappe.sendmail(
-			recipients=[email],
-			subject="Your GrowthX partner account is approved",
-			message=(
-				f"<p>Hi {esc(doc.partner_name)},</p>"
-				"<p>Your GrowthX partner account is approved.</p>"
-				f"<p>Your referral code: <b>{esc(doc.referral_code)}</b></p>"
-				f'<p><a href="{esc(login_url)}">Sign in</a> to see your referral link and the customers you refer.</p>'
-			),
+		message = account_emails.partner_approved(
+			"growthx",
+			name=(doc.partner_name or "").strip() or None,
+			referral_code=doc.referral_code,
+			email=email,
 		)
+		layout.send("growthx", message, [email])
 	except Exception:
 		# The approval stands; admins see the failure in the Error Log.
 		frappe.log_error(title=f"GrowthX: could not send partner-approved email for {doc.name}")
@@ -1784,26 +1780,25 @@ def _set_staff_role(doc, key: str | None):
 
 
 def _send_staff_invite(user: str, name: str, role: str) -> bool:
+	"""staff-invite for a new user with no password: a single-use set-password link (it works for
+	formats.link_seconds, as auth.reset_password checks), at once, always GrowthX, replies to its support
+	inbox. role: admin or content_editor."""
 	key = frappe.generate_hash()
 	frappe.db.set_value(
 		"User",
 		user,
 		{"reset_password_key": sha256_hash(key), "last_reset_password_key_generated_on": now_datetime()},
 	)
-	esc = frappe.utils.escape_html
-	link = web_url(f"/reset-password?key={key}")
 	try:
-		frappe.sendmail(
-			recipients=[user],
-			subject="You're invited to the GrowthX team",
-			now=True,
-			message=(
-				f"<p>Hi {esc(name)},</p>"
-				f"<p>You've been added to GrowthX as {esc(role)}.</p>"
-				f'<p><a href="{esc(link)}">Set your password</a>. The link works once and expires in 24 hours. '
-				'If it has expired, use "Forgot password" on the sign-in page.</p>'
-			),
+		message = account_emails.staff_invite(
+			"growthx",
+			name=formats.greeting_name(user, name),
+			role=account_emails.role_label(role),
+			email=frappe.db.get_value("User", user, "email") or user,
+			password_link=web_url(f"/reset-password?key={key}"),
+			link_lifetime=formats.link_lifetime(),
 		)
+		layout.send("growthx", message, [user], now=True)
 	except Exception:
 		frappe.log_error(title=f"GrowthX: could not send staff invite to {user}")
 		return False
@@ -1857,7 +1852,7 @@ def add_staff():
 		doc.insert(ignore_permissions=True)
 		user = doc.name
 		accounts.mark_no_password(user)
-		invited = _send_staff_invite(user, name, STAFF_ROLES[role])
+		invited = _send_staff_invite(user, name, role)
 	audit("staff.add", "User", user, f"{role}" + (", invited" if invited else ""))
 	return 201, {**_staff_member(user), "invited": invited}
 
