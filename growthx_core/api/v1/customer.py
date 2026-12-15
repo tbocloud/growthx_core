@@ -266,6 +266,7 @@ def _deletion_ticket(account, reason: str, error_title: str) -> str:
 			body=DELETION_TICKET_MESSAGE,
 			category="billing",
 			priority="high",
+			account_closure=True,  # the team's alert says why Core opened it
 		)
 		note = f"The customer asked to close the account. Refused: {reason}"
 	support.internal_note(ticket, f"{note}\n\nError Log: {error_title}", "Administrator")

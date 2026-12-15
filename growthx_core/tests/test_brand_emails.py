@@ -2,15 +2,14 @@
 the contact form; /pay_for_site's redirect; the footer patch (System Settings → the default Email Account).
 
 The GrowthX golden checks pin the exact email for a growthx account, and for a Direct-only account while the
-tbo switch is off: today's subject and message, or for the emails in the new layout (the password reset, the
-Direct invite and payment link) the copy deck's text (docs/superpowers/plans/2026-12-15-email-copy.md), as
-`deck` writes an Email, sent as layout.render of it. For a tbo account, the customer's emails come from Team Back Office
-(sender, reply-to, wording, links on the portal or Team Back Office's own footer links only) and the team's
-alerts go to the TBO inbox; those alerts keep their links to the GrowthX admin, which only staff use
+tbo switch is off: the copy deck's text (docs/superpowers/plans/2026-12-15-email-copy.md), as `deck` writes an
+Email, sent as layout.render of it. For a tbo account, the customer's emails come from Team Back Office
+(sender, wording, links on the portal or Team Back Office's own footer links only) and the team's alerts go to
+the TBO inbox in the GrowthX frame; those alerts keep their links to the GrowthX admin, which only staff use
 (spec 6.3). frappe.sendmail is patched: nothing is ever sent.
 
-The billing email builders (emails/billing.py) are checked against the copy deck for both brands with the
-deck's sample values, every variant included."""
+The billing and support email builders (emails/billing.py, emails/support.py) are checked against the copy
+deck with the deck's sample values, every variant included."""
 
 import html
 import io
@@ -30,9 +29,11 @@ from markupsafe import Markup
 from growthx_core import accounts, brands, direct
 from growthx_core import support as rules
 from growthx_core.api.v1 import _core, auth, contact
+from growthx_core.api.v1 import customer as customer_api
 from growthx_core.billing import pay_for_site, site_sync
 from growthx_core.emails import account as account_emails
 from growthx_core.emails import billing, formats, layout
+from growthx_core.emails import support as support_emails
 from growthx_core.emails.layout import Email
 from growthx_core.setup import install
 
@@ -71,6 +72,11 @@ PAY_ON_PLAN = (
 	"Open your billing page with the button below, sign in, choose a plan and pay securely on PayU by card, UPI"
 	" or net banking."
 )
+REPLY_PORTAL = (  # S-REPLY-PORTAL
+	"To reply, open the ticket with the button below and sign in. Replies to this email are not added to your"
+	" ticket."
+)
+TEAM_REPLY = "Reply from the admin portal, so your reply is saved on the ticket and emailed to the customer."
 
 
 def pay_off(brand: str) -> str:
@@ -217,65 +223,98 @@ def gx_reset(email):
 	}
 
 
-# ---------------------------------------------------------------- today's GrowthX emails
+# ---------------------------------------------------------------- the copy deck's support emails
+# The test ticket: "Invoice wrong", billing, normal, opened by CONTACT of COMPANY with the message "Hello\nteam".
 
 
 def gx_new_ticket(tid, email):
+	"""support-new-ticket for the test ticket (always the GrowthX wording and frame)."""
 	return {
-		"recipients": [GX_INBOX],
-		"reply_to": email,
 		"subject": f"New ticket [{tid}] Invoice wrong",
-		"message": (
-			f"<p><b>Customer:</b> Acme Traders ({email})<br>"
-			"<b>Category:</b> billing &middot; <b>Priority:</b> normal</p>"
-			"<p>Hello<br>team</p>"
-			f'<p><a href="https://tbogrowthx.com/admin/support/{tid}">Open {tid} in the admin portal</a>'
-			" to reply.</p>"
-		),
+		"label": "NEW TICKET",
+		"tone": "info",
+		"title": "Invoice wrong",
+		"greeting": None,
+		"intro": [f"{COMPANY} opened a new support ticket."],
+		"details_heading": "Ticket",
+		"details": [
+			f"Ticket: {tid}",
+			"Subject: Invoice wrong",
+			f"Customer: {COMPANY} ({email})",
+			"Category: Billing",
+			"Priority: Normal",
+			"Message: Hello<br>team",
+		],
+		"items": [],
+		"total": None,
+		"button": ("Open in admin", f"{GROWTHX_WEB}/admin/support/{tid}", False),
+		"closing": [TEAM_REPLY],
 	}
 
 
-def gx_staff_reply(tid, email):
+def staff_reply(tid, brand):
+	"""support-staff-reply to the test customer, STAFF (Priya) having replied "We fixed it.", in the brand."""
 	return {
-		"recipients": [email],
-		"reply_to": GX_INBOX,
 		"subject": f"Re: [{tid}] Invoice wrong",
-		"message": (
-			f"<p>Priya from GrowthX support replied to your ticket {tid}:</p>"
-			"<p>We fixed it.</p>"
-			f'<p><a href="https://tbogrowthx.com/customer/support/{tid}">View the conversation and reply</a>'
-			" (sign in required).</p>"
-		),
+		"label": "NEW REPLY",
+		"tone": "info",
+		"title": "We replied to your ticket",
+		"greeting": CONTACT,
+		"intro": [
+			f"Priya from {'Team Back Office' if brand == 'tbo' else 'GrowthX'} support replied to your ticket {tid}."
+		],
+		"details_heading": "Your ticket",
+		"details": [f"Ticket: {tid}", "Subject: Invoice wrong", "Reply: We fixed it."],
+		"items": [],
+		"total": None,
+		"button": ("Open ticket", f"{WEB[brand]}/customer/support/{tid}", False),
+		"closing": [REPLY_PORTAL],
 	}
 
 
-def gx_customer_reply(tid, email):
+def gx_customer_reply(tid):
+	"""support-customer-reply: the test customer replied "Thanks\nagain" (always the GrowthX wording and frame)."""
 	return {
-		"recipients": [GX_INBOX],
-		"reply_to": email,
 		"subject": f"Customer reply [{tid}] Invoice wrong",
-		"message": (
-			f"<p>Asha Nair replied to {tid}:</p>"
-			"<p>Thanks<br>again</p>"
-			f'<p><a href="https://tbogrowthx.com/admin/support/{tid}">Open the ticket</a> in the admin portal'
-			" to reply.</p>"
-		),
+		"label": "CUSTOMER REPLY",
+		"tone": "info",
+		"title": "Invoice wrong",
+		"greeting": None,
+		"intro": [f"{CONTACT} replied to ticket {tid}."],
+		"details_heading": "Ticket",
+		"details": [f"Ticket: {tid}", "Subject: Invoice wrong", "Message: Thanks<br>again"],
+		"items": [],
+		"total": None,
+		"button": ("Open in admin", f"{GROWTHX_WEB}/admin/support/{tid}", False),
+		"closing": [TEAM_REPLY],
 	}
 
 
 def gx_contact(name, account):
+	"""contact-request: the customer Support form, sent by a signed-in customer (`account`)."""
 	return {
-		"recipients": [GX_INBOX],
-		"reply_to": VISITOR,
 		"subject": "Support request from Asha Rao (Sun Co)",
-		"message": (
-			f"<p><b>Name:</b> Asha Rao<br><b>Email:</b> {VISITOR}<br><b>Company:</b> Sun Co"
-			f"<br><b>Customer:</b> {account}</p>"
-			"<p>Line one<br>Line two</p>"
-			"<p>Reply to this email to answer the sender.</p>"
-			f'<p><a href="{frappe.utils.get_url()}/desk/gx-contact-request/{name}">Open {name} in Core</a>'
-			" (needs a Core login).</p>"
-		),
+		"label": "SUPPORT REQUEST",
+		"tone": "info",
+		"title": "Message from Asha Rao",
+		"greeting": None,
+		"intro": ["Asha Rao sent a message through the customer Support form."],
+		"details_heading": "Message",
+		"details": [
+			f"Request: {name}",
+			"Name: Asha Rao",
+			f"Email: {VISITOR}",
+			"Company: Sun Co",
+			f"Customer account: {account}",
+			"Message: Line one<br>Line two",
+		],
+		"items": [],
+		"total": None,
+		"button": ("Open in Core", f"{frappe.utils.get_url()}/desk/gx-contact-request/{name}", False),
+		"closing": [
+			f"Reply to this email to answer Asha Rao: your reply goes to {VISITOR}.",
+			"Opening the request in Core needs a Core login.",
+		],
 	}
 
 
@@ -470,24 +509,23 @@ class BrandEmailCase(IntegrationTestCase):
 		self.assertEqual(response.status_code, 202)
 		return self._sent()
 
+	def _account_closure_ticket(self, user, account):
+		"""(ticket, the new-ticket alert) of the ticket Core opens when it can't close the account."""
+		self.sendmail.reset_mock()
+		ticket = customer_api._deletion_ticket(
+			frappe.get_doc("GX Account", account.name),
+			"PayU has authorized a payment",
+			f"GrowthX: account {account.name} can't be closed without support",
+		)
+		return frappe.get_doc("GX Support Ticket", ticket), self._sent()
+
 	# ------------------------------------------------------------ assertions
 
-	def assertGolden(self, kwargs: dict, expected: dict):
-		"""Exactly today's email: the same subject, message and addresses, and no sender (the default
-		outgoing Email Account)."""
-		for field, value in expected.items():
-			actual = kwargs.get(field)
-			if field == "message":
-				actual = _key(actual)
-			self.assertEqual(actual, value, field)
-		self.assertIsNone(kwargs.get("sender"))
-		if "reply_to" not in expected:
-			self.assertIsNone(kwargs.get("reply_to"))
-
-	def assertLayoutEmail(self, kwargs: dict, brand: str, expected: dict):
+	def assertLayoutEmail(self, kwargs: dict, brand: str, expected: dict, *, reply_to=layout.SUPPORT):
 		"""The copy deck's email (`expected`, as `deck` writes it), sent in the brand's layout: frappe.sendmail
-		got layout.render of it as the whole message, with the brand's images, sender and Reply-To its support
-		inbox."""
+		got layout.render of it as the whole message, with the brand's images and sender. reply_to, as for
+		layout.send: SUPPORT (the default) is the brand's support inbox; None, frappe.sendmail got none (Frappe
+		then uses the From address); else that address."""
 		sent_brand, email, recipients = self.layout_send.call_args.args[:3]
 		self.assertEqual(sent_brand, brand)
 		self.assertEqual(deck(email), expected)
@@ -496,14 +534,22 @@ class BrandEmailCase(IntegrationTestCase):
 		self.assertEqual(kwargs["message"], layout.render(brand, email))
 		self.assertEqual((kwargs["raw_html"], kwargs["add_css"]), (True, False))
 		self.assertEqual(kwargs["inline_images"], layout.images(brand))
-		self.assertEqual(kwargs["reply_to"], INBOX[brand])
+		if reply_to is None:
+			self.assertNotIn("reply_to", kwargs)
+		else:
+			self.assertEqual(kwargs["reply_to"], INBOX[brand] if reply_to is layout.SUPPORT else reply_to)
 		if brand == "growthx":
 			self.assertIsNone(kwargs.get("sender"))  # the default outgoing Email Account, as before
 
+	def assertTeamAlert(self, kwargs: dict, expected: dict, inbox: str, reply_to: str):
+		"""A team alert: the copy deck's GrowthX email in the GrowthX frame whatever the account's brand (spec
+		6.4), to `inbox`, from the default outgoing Email Account as today, and replies to `reply_to` as today."""
+		self.assertEqual(kwargs["recipients"], [inbox])
+		self.assertLayoutEmail(kwargs, "growthx", expected, reply_to=reply_to)
+
 
 class TestGrowthXEmailsUnchanged(BrandEmailCase):
-	"""A growthx account (a GrowthX app site) with the tbo switch on: every email is exactly today's, or for
-	the Direct invite and payment link exactly the copy deck's."""
+	"""A growthx account (a GrowthX app site) with the tbo switch on: every email is exactly the copy deck's."""
 
 	def setUp(self):
 		super().setUp()
@@ -682,23 +728,67 @@ class TestGrowthXEmailsUnchanged(BrandEmailCase):
 
 	def test_growthx_email_new_ticket_golden(self):
 		ticket, kwargs = self._new_ticket(self.user, self.account)
-		self.assertGolden(kwargs, gx_new_ticket(ticket.name, self.email))
+		self.assertTeamAlert(kwargs, gx_new_ticket(ticket.name, self.email), GX_INBOX, self.email)
+		self.assertEqual(kwargs["reference_name"], ticket.name)
+
+	def test_growthx_email_account_closure_ticket_golden(self):
+		"""The ticket Core opens when it can't close an account: the deck's team-facing text, no Message row
+		(the message is the customer-facing text)."""
+		ticket, kwargs = self._account_closure_ticket(self.user, self.account)
+		self.assertEqual(ticket.subject, customer_api.DELETION_TICKET_SUBJECT)
+		expected = gx_new_ticket(ticket.name, self.email)
+		expected.update(
+			subject=f"New ticket [{ticket.name}] Close my account",
+			title="Close my account",
+			intro=[
+				f"{COMPANY} asked to close their account, and Core couldn't do it automatically because a payment"
+				" or invoice needs attention. Core opened this ticket for the team. The reason is in the ticket's"
+				" internal note and in the Error Log.",
+				"The customer was told that our team will contact them.",
+			],
+			details=[
+				f"Ticket: {ticket.name}",
+				"Subject: Close my account",
+				f"Customer: {COMPANY} ({self.email})",
+				"Category: Billing",
+				"Priority: High",
+			],
+		)
+		self.assertTeamAlert(kwargs, expected, GX_INBOX, self.email)
+		self.assertNotIn(customer_api.DELETION_TICKET_MESSAGE, html_to_plain_text(kwargs["message"]))
+
+		# A customer's own ticket with the same subject and message is an ordinary one.
+		rules.create_ticket(
+			account=self.account.name,
+			user=self.user,
+			subject=customer_api.DELETION_TICKET_SUBJECT,
+			body=customer_api.DELETION_TICKET_MESSAGE,
+			category="billing",
+			priority="high",
+		)
+		self.assertEqual(deck(self._email())["intro"], [f"{COMPANY} opened a new support ticket."])
 
 	def test_growthx_email_staff_reply_golden(self):
+		"""The customer's email asks for replies in the portal and passes no reply_to: Frappe then gives the
+		From address, never the support inbox (replies by email never reach the ticket)."""
 		ticket, kwargs = self._staff_reply(self.user, self.account)
-		self.assertGolden(kwargs, gx_staff_reply(ticket.name, self.email))
+		self.assertEqual(kwargs["recipients"], [self.email])
+		self.assertLayoutEmail(kwargs, "growthx", staff_reply(ticket.name, "growthx"), reply_to=None)
+		self.assertEqual(kwargs["reference_name"], ticket.name)
 
 	def test_growthx_email_customer_reply_golden(self):
 		ticket, kwargs = self._customer_reply(self.user, self.account)
-		self.assertGolden(kwargs, gx_customer_reply(ticket.name, self.email))
+		self.assertTeamAlert(kwargs, gx_customer_reply(ticket.name), GX_INBOX, self.email)
 
 	def test_growthx_email_support_golden(self):
 		kwargs = self._contact(self.user)
-		self.assertGolden(kwargs, gx_contact(kwargs["reference_name"], self.account.name))
+		expected = gx_contact(kwargs["reference_name"], self.account.name)
+		self.assertTeamAlert(kwargs, expected, GX_INBOX, VISITOR)
+		self.assertEqual(kwargs["reference_doctype"], "GX Contact Request")
 
 
 class TestSwitchOff(BrandEmailCase):
-	"""Review Focus 5: with the switch off, a Direct-only account gets exactly today's GrowthX emails."""
+	"""Review Focus 5: with the switch off, a Direct-only account gets exactly the GrowthX emails."""
 
 	def test_switch_off_direct_account_gets_growthx_emails(self):
 		user, account = self._customer("direct-off", DIRECT)
@@ -708,13 +798,13 @@ class TestSwitchOff(BrandEmailCase):
 		self.assertLayoutEmail(self._invite(user, account), "growthx", gx_invite(email))
 		self.assertLayoutEmail(self._payment_link(user, account), "growthx", gx_payment_link())
 		ticket, kwargs = self._new_ticket(user, account)
-		self.assertGolden(kwargs, gx_new_ticket(ticket.name, email))
+		self.assertTeamAlert(kwargs, gx_new_ticket(ticket.name, email), GX_INBOX, email)
 		ticket, kwargs = self._staff_reply(user, account)
-		self.assertGolden(kwargs, gx_staff_reply(ticket.name, email))
+		self.assertLayoutEmail(kwargs, "growthx", staff_reply(ticket.name, "growthx"), reply_to=None)
 		ticket, kwargs = self._customer_reply(user, account)
-		self.assertGolden(kwargs, gx_customer_reply(ticket.name, email))
+		self.assertTeamAlert(kwargs, gx_customer_reply(ticket.name), GX_INBOX, email)
 		kwargs = self._contact(user)
-		self.assertGolden(kwargs, gx_contact(kwargs["reference_name"], account.name))
+		self.assertTeamAlert(kwargs, gx_contact(kwargs["reference_name"], account.name), GX_INBOX, VISITOR)
 
 
 class TestTboEmails(BrandEmailCase):
@@ -726,9 +816,10 @@ class TestTboEmails(BrandEmailCase):
 		self.email = self.account.contact_email
 		self.assertEqual(brands.account_brand(self.account.name), "tbo")
 
-	def assertTboCustomerEmail(self, kwargs: dict, subject: str):
+	def assertTboCustomerEmail(self, kwargs: dict, subject: str, *, reply_to: str | None = TBO_INBOX):
 		"""The leak rule for an email to a tbo customer: no GrowthX anywhere, sent by Team Back Office with
-		replies to its inbox, and every link on the portal, or one of the layout's Team Back Office footer
+		replies to its inbox (reply_to=None: the staff reply, which passes none, so Frappe uses the Team Back
+		Office From address), and every link on the portal, or one of the layout's Team Back Office footer
 		links (company, privacy policy, Contact us)."""
 		self.assertEqual(kwargs["recipients"], [self.email])
 		self.assertEqual(kwargs["subject"], subject)
@@ -737,7 +828,10 @@ class TestTboEmails(BrandEmailCase):
 			self.assertNotIn("growthx", text, field)
 			self.assertNotIn("tbogrowthx", text, field)
 		self.assertEqual(kwargs["sender"], TBO_SENDER)
-		self.assertEqual(kwargs["reply_to"], TBO_INBOX)
+		if reply_to is None:
+			self.assertNotIn("reply_to", kwargs)
+		else:
+			self.assertEqual(kwargs["reply_to"], reply_to)
 		hrefs = re.findall(r'href="([^"]*)"', kwargs["message"])
 		self.assertTrue(hrefs)
 		for href in hrefs:
@@ -817,27 +911,43 @@ class TestTboEmails(BrandEmailCase):
 
 	def test_tbo_email_staff_reply_no_growthx(self):
 		ticket, kwargs = self._staff_reply(self.user, self.account)
-		self.assertTboCustomerEmail(kwargs, f"Re: [{ticket.name}] Invoice wrong")
+		self.assertTboCustomerEmail(kwargs, f"Re: [{ticket.name}] Invoice wrong", reply_to=None)
 		self.assertIn(
-			f"Priya from Team Back Office support replied to your ticket {ticket.name}:", kwargs["message"]
+			f"Priya from Team Back Office support replied to your ticket {ticket.name}.", kwargs["message"]
 		)
 		self.assertIn(f'href="{PORTAL}/customer/support/{ticket.name}"', kwargs["message"])
+		self.assertLayoutEmail(kwargs, "tbo", staff_reply(ticket.name, "tbo"), reply_to=None)
+		frappe.db.set_value("GX Brand", "tbo", "display_name", "TBO Group")  # the brand's setting
+		ticket, _ = self._staff_reply(self.user, self.account)
+		self.assertEqual(
+			deck(self._email())["intro"],
+			[f"Priya from TBO Group support replied to your ticket {ticket.name}."],
+		)
 
 	def test_tbo_email_new_ticket_to_tbo_inbox(self):
 		ticket, kwargs = self._new_ticket(self.user, self.account)
 		self.assertTboTeamAlert(kwargs, f"{GROWTHX_WEB}/admin/support/{ticket.name}")
+		self.assertTeamAlert(kwargs, gx_new_ticket(ticket.name, self.email), TBO_INBOX, self.email)
+
+	def test_tbo_email_account_closure_ticket_to_tbo_inbox(self):
+		ticket, kwargs = self._account_closure_ticket(self.user, self.account)
+		self.assertTboTeamAlert(kwargs, f"{GROWTHX_WEB}/admin/support/{ticket.name}")
+		self.assertEqual(self.layout_send.call_args.args[0], "growthx")
 		self.assertEqual(kwargs["reply_to"], self.email)
+		self.assertIn("asked to close their account", deck(self._email())["intro"][0])
 
 	def test_tbo_email_customer_reply_to_tbo_inbox(self):
 		ticket, kwargs = self._customer_reply(self.user, self.account)
 		self.assertTboTeamAlert(kwargs, f"{GROWTHX_WEB}/admin/support/{ticket.name}")
-		self.assertEqual(kwargs["reply_to"], self.email)
+		self.assertTeamAlert(kwargs, gx_customer_reply(ticket.name), TBO_INBOX, self.email)
 
 	def test_tbo_contact_request_to_tbo_inbox(self):
 		kwargs = self._contact(self.user)
 		self.assertEqual(kwargs["recipients"], [TBO_INBOX])
 		self.assertIsNone(kwargs.get("sender"))
 		self.assertEqual(kwargs["reply_to"], VISITOR)
+		expected = gx_contact(kwargs["reference_name"], self.account.name)
+		self.assertTeamAlert(kwargs, expected, TBO_INBOX, VISITOR)
 
 	def test_sender_and_inbox_by_brand(self):
 		self.assertEqual(brands.sender("tbo"), TBO_SENDER)
@@ -1235,6 +1345,234 @@ class TestDirectEmailBuilders(BuilderCase):
 			],
 		)
 		self.assertEqual([billing.in_days(n) for n in (1, 3, 7)], ["1 day", "3 days", "7 days"])
+
+
+TICKET = "TKT-00042"
+TICKET_SUBJECT = "Invoice shows the wrong GST number"
+
+
+class TestSupportEmailBuilders(BuilderCase):
+	"""emails/support.py against the copy deck, with its sample values. The team alerts are always the GrowthX
+	wording; the staff reply is in the customer's brand."""
+
+	def test_support_new_ticket(self):
+		email = support_emails.support_new_ticket(
+			"growthx",
+			ticket_id=TICKET,
+			ticket_subject=TICKET_SUBJECT,
+			account_name="Nair Textiles Pvt Ltd",
+			customer_email="priya@nairtextiles.in",
+			category="Billing",
+			priority="Normal",
+			message_text="Hello team,\nOur invoice shows the wrong GST number.\nPlease correct it.",
+		)
+		expected = {
+			"subject": f"New ticket [{TICKET}] {TICKET_SUBJECT}",
+			"label": "NEW TICKET",
+			"tone": "info",
+			"title": TICKET_SUBJECT,
+			"greeting": None,
+			"intro": ["Nair Textiles Pvt Ltd opened a new support ticket."],
+			"details_heading": "Ticket",
+			"details": [
+				f"Ticket: {TICKET}",
+				f"Subject: {TICKET_SUBJECT}",
+				"Customer: Nair Textiles Pvt Ltd (priya@nairtextiles.in)",
+				"Category: Billing",
+				"Priority: Normal",
+				"Message: Hello team,<br>Our invoice shows the wrong GST number.<br>Please correct it.",
+			],
+			"items": [],
+			"total": None,
+			"button": ("Open in admin", f"{GROWTHX_WEB}/admin/support/{TICKET}", False),
+			"closing": [TEAM_REPLY],
+		}
+		self.assertDeck(email, expected)
+
+		# The ticket Core opens when it can't close an account (copy deck variant): no Message row.
+		email = support_emails.support_new_ticket(
+			"growthx",
+			ticket_id=TICKET,
+			ticket_subject="Close my account",
+			account_name="Nair Textiles Pvt Ltd",
+			customer_email="priya@nairtextiles.in",
+			category="Billing",
+			priority="High",
+			message_text=customer_api.DELETION_TICKET_MESSAGE,
+			account_closure=True,
+		)
+		expected.update(
+			subject=f"New ticket [{TICKET}] Close my account",
+			title="Close my account",
+			intro=[
+				"Nair Textiles Pvt Ltd asked to close their account, and Core couldn't do it automatically because a"
+				" payment or invoice needs attention. Core opened this ticket for the team. The reason is in the"
+				" ticket's internal note and in the Error Log.",
+				"The customer was told that our team will contact them.",
+			],
+			details=[
+				f"Ticket: {TICKET}",
+				"Subject: Close my account",
+				"Customer: Nair Textiles Pvt Ltd (priya@nairtextiles.in)",
+				"Category: Billing",
+				"Priority: High",
+			],
+		)
+		self.assertDeck(email, expected)
+
+		# No customer address: the account alone, never "None" or empty brackets.
+		email = support_emails.support_new_ticket(
+			"growthx",
+			ticket_id=TICKET,
+			ticket_subject=TICKET_SUBJECT,
+			account_name="Nair Textiles Pvt Ltd",
+			customer_email=None,
+			category="Billing",
+			priority="Normal",
+			message_text="x",
+		)
+		self.assertIn("Customer: Nair Textiles Pvt Ltd", deck(email)["details"])
+
+	def test_support_staff_reply(self):
+		"""In the customer's brand; the message keeps its line breaks, escaped."""
+		for brand, company in (("growthx", "GrowthX"), ("tbo", "Team Back Office")):
+			email = support_emails.support_staff_reply(
+				brand,
+				name=NAME,
+				staff_name="Rahul Varma",
+				ticket_id=TICKET,
+				ticket_subject=TICKET_SUBJECT,
+				message_text="We've corrected it.\n\nThe new invoice is on your <invoices> page.",
+			)
+			self.assertDeck(
+				email,
+				{
+					"subject": f"Re: [{TICKET}] {TICKET_SUBJECT}",
+					"label": "NEW REPLY",
+					"tone": "info",
+					"title": "We replied to your ticket",
+					"greeting": NAME,
+					"intro": [f"Rahul Varma from {company} support replied to your ticket {TICKET}."],
+					"details_heading": "Your ticket",
+					"details": [
+						f"Ticket: {TICKET}",
+						f"Subject: {TICKET_SUBJECT}",
+						"Reply: We&#39;ve corrected it.<br><br>The new invoice is on your &lt;invoices&gt; page.",
+					],
+					"items": [],
+					"total": None,
+					"button": ("Open ticket", f"{WEB[brand]}/customer/support/{TICKET}", False),
+					"closing": [REPLY_PORTAL],
+				},
+				brand,
+			)
+		email = support_emails.support_staff_reply(
+			"tbo", name=None, staff_name="Rahul Varma", ticket_id=TICKET, ticket_subject="x", message_text="y"
+		)
+		self.assertIsNone(email.greeting_name)
+
+	def test_support_customer_reply(self):
+		email = support_emails.support_customer_reply(
+			"growthx",
+			customer_name=NAME,
+			ticket_id=TICKET,
+			ticket_subject=TICKET_SUBJECT,
+			message_text="Thanks, the corrected invoice looks right.",
+		)
+		self.assertDeck(
+			email,
+			{
+				"subject": f"Customer reply [{TICKET}] {TICKET_SUBJECT}",
+				"label": "CUSTOMER REPLY",
+				"tone": "info",
+				"title": TICKET_SUBJECT,
+				"greeting": None,
+				"intro": [f"{NAME} replied to ticket {TICKET}."],
+				"details_heading": "Ticket",
+				"details": [
+					f"Ticket: {TICKET}",
+					f"Subject: {TICKET_SUBJECT}",
+					"Message: Thanks, the corrected invoice looks right.",
+				],
+				"items": [],
+				"total": None,
+				"button": ("Open in admin", f"{GROWTHX_WEB}/admin/support/{TICKET}", False),
+				"closing": [TEAM_REPLY],
+			},
+		)
+
+	def test_contact_request(self):
+		"""The website's Contact form; the customer Support form; the Company and Customer account rows and the
+		subject's company only when there is one."""
+		core_url = f"{frappe.utils.get_url()}/desk/gx-contact-request/GXC-00017"
+		email = support_emails.contact_request(
+			"growthx",
+			request_id="GXC-00017",
+			sender_name="Arvind Shah",
+			sender_email="arvind@shahfoods.in",
+			sender_company="Shah Foods",
+			account_id=None,
+			message_text="We run three restaurants in Kochi.\nCould someone call us?",
+			source="contact",
+		)
+		expected = {
+			"subject": "Contact request from Arvind Shah (Shah Foods)",
+			"label": "CONTACT REQUEST",
+			"tone": "info",
+			"title": "Message from Arvind Shah",
+			"greeting": None,
+			"intro": ["Arvind Shah sent a message through the website's Contact form."],
+			"details_heading": "Message",
+			"details": [
+				"Request: GXC-00017",
+				"Name: Arvind Shah",
+				"Email: arvind@shahfoods.in",
+				"Company: Shah Foods",
+				"Message: We run three restaurants in Kochi.<br>Could someone call us?",
+			],
+			"items": [],
+			"total": None,
+			"button": ("Open in Core", core_url, False),
+			"closing": [
+				"Reply to this email to answer Arvind Shah: your reply goes to arvind@shahfoods.in.",
+				"Opening the request in Core needs a Core login.",
+			],
+		}
+		self.assertDeck(email, expected)
+
+		email = support_emails.contact_request(
+			"growthx",
+			request_id="GXC-00017",
+			sender_name="Arvind Shah",
+			sender_email="arvind@shahfoods.in",
+			sender_company=None,
+			account_id="GXA-00012",
+			message_text="We run three restaurants in Kochi.\nCould someone call us?",
+			source="support",
+		)
+		expected.update(
+			subject="Support request from Arvind Shah",
+			label="SUPPORT REQUEST",
+			intro=["Arvind Shah sent a message through the customer Support form."],
+			details=[
+				"Request: GXC-00017",
+				"Name: Arvind Shah",
+				"Email: arvind@shahfoods.in",
+				"Customer account: GXA-00012",
+				"Message: We run three restaurants in Kochi.<br>Could someone call us?",
+			],
+		)
+		self.assertDeck(email, expected)
+
+	def test_labels(self):
+		"""{category} and {priority} (copy deck 1.5)."""
+		self.assertEqual(
+			[support_emails.category_label(c) for c in rules.CATEGORIES],
+			["Billing", "Technical", "Site", "Other"],
+		)
+		self.assertEqual(
+			[support_emails.priority_label(p) for p in rules.PRIORITIES], ["Low", "Normal", "High", "Urgent"]
+		)
 
 
 def _text(html: str) -> str:

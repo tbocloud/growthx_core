@@ -26,6 +26,7 @@ MODULES: list[str] = [  # builder modules that register samples
 	"growthx_core.emails.billing",
 	"growthx_core.emails.account",
 	"growthx_core.emails.appointments",
+	"growthx_core.emails.support",
 ]
 
 

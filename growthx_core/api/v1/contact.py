@@ -1,5 +1,4 @@
 import frappe
-from frappe.utils import escape_html, get_url_to_form
 
 from growthx_core import brands, support
 from growthx_core.api.v1._core import (
@@ -12,6 +11,8 @@ from growthx_core.api.v1._core import (
 	get_str,
 	ok,
 )
+from growthx_core.emails import layout
+from growthx_core.emails import support as support_emails
 
 SOURCES = ("contact", "support")
 
@@ -53,25 +54,23 @@ def _one_line(value):
 
 
 def _email_support(doc):
+	"""contact-request: the team's alert, in the GrowthX frame (copy deck), replies to the sender."""
 	try:
-		esc = escape_html
-		text = esc(doc.message).replace("\n", "<br>")
-		frappe.sendmail(
-			recipients=[support.support_inbox(brands.account_brand(doc.customer))],
-			reply_to=doc.email,
-			subject=f"{'Support' if doc.source == 'support' else 'Contact'} request from {_one_line(doc.full_name)}"
-			+ (f" ({_one_line(doc.company)})" if _one_line(doc.company) else ""),
-			message=(
-				f"<p><b>Name:</b> {esc(doc.full_name)}<br>"
-				f"<b>Email:</b> {esc(doc.email)}<br>"
-				f"<b>Company:</b> {esc(doc.company or '-')}"
-				+ (f"<br><b>Customer:</b> {esc(doc.customer)}" if doc.customer else "")
-				+ "</p>"
-				f"<p>{text}</p>"
-				"<p>Reply to this email to answer the sender.</p>"
-				f'<p><a href="{get_url_to_form(doc.doctype, doc.name)}">Open {esc(doc.name)} in Core</a> '
-				"(needs a Core login).</p>"
+		company = _one_line(doc.company)
+		layout.send(
+			"growthx",
+			support_emails.contact_request(
+				"growthx",
+				request_id=doc.name,
+				sender_name=_one_line(doc.full_name),
+				sender_email=doc.email,
+				sender_company=company or None,
+				account_id=doc.customer,
+				message_text=doc.message,
+				source=doc.source,
 			),
+			[support.support_inbox(brands.account_brand(doc.customer))],
+			reply_to=doc.email,
 			reference_doctype=doc.doctype,
 			reference_name=doc.name,
 		)
