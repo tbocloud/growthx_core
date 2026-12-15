@@ -305,7 +305,7 @@ doc_events = {
 	},
 }
 
-# frappe_payu's payment receipt: Team Back Office's for an invoice issued under tbo
+# frappe_payu's payment receipt: Core's email layout, in the brand the paid invoice was issued under
 # (growthx_core.billing.payu_brand).
 payu_confirmation_overrides = ["growthx_core.billing.payu_brand.confirmation_overrides"]
 

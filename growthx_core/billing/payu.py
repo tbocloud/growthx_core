@@ -7,8 +7,8 @@
    sends the customer to the website's billing page with `?payu_txnid=…` (PayU Settings: "After-payment
    Link" + "Return Customers Straight to the After-payment Link"). A tbo account's payment goes back to the
    portal's billing page instead (set_return_url on its payment link). If the customer never comes back,
-   the PayU webhook and the app's 15-minute check do the same. The app's receipt is Team Back Office's for an
-   invoice issued under tbo (billing.payu_brand, the payu_confirmation_overrides hook).
+   the PayU webhook and the app's 15-minute check do the same. The app's receipt is Core's email, in the
+   brand the invoice was issued under (billing.payu_brand, the payu_confirmation_overrides hook).
 3. `on_payment_entry_submit` (doc_events): the invoice of a GX Checkout is settled, so the customer's
    subscription becomes active, exactly as with admin.record_payment.
 4. `billing.checkout_status`: the billing page asks for the result.

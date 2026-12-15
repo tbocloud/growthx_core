@@ -1,6 +1,8 @@
 """Core's billing emails, in the copy deck's words (docs/superpowers/plans/2026-12-15-email-copy.md): the Direct
-invite, the payment link and the renewal emails. One builder per catalogue id returns the layout.Email; the
-senders (direct.py, billing/renewal_emails.py) gather the values and send it.
+invite, the payment link, the renewal emails and the PayU receipt. One builder per catalogue id returns the
+layout.Email; the senders (direct.py, billing/renewal_emails.py) gather the values and send it. The receipt is
+sent by frappe_payu: billing/payu_brand.py gathers its values and hands the rendered email to frappe_payu
+through the payu_confirmation_overrides hook.
 
 A builder takes the email's own values, already written as the deck writes them: the customer's name, the
 site, the plan, the price (payments.plan_price), the invoice line, dates (formats.day), a set-password link.
@@ -59,6 +61,11 @@ def _product(brand: str) -> str:
 def _pay_off(brand: str) -> str:
 	"""S-PAY-OFF"""
 	return f"Online payment isn't open yet. If you have any questions, write to {brands.settings(brand).support_email}."
+
+
+def _help(brand: str) -> str:
+	"""S-HELP"""
+	return f"If anything here looks wrong, write to {brands.settings(brand).support_email}."
 
 
 def _link(text: str, url: str) -> Markup:
@@ -758,6 +765,52 @@ def renewal_trial_archived(brand: str, *, name: str | None, site: str, due_date:
 	)
 
 
+# ---------------------------------------------------------------- PayU
+
+
+def payu_payment_receipt(
+	brand: str,
+	*,
+	name: str | None,
+	amount: str,
+	paid_at: str,
+	invoice_name: str | None,
+	attached: bool,
+	payment_method: str | None = None,
+	payu_reference: str | None = None,
+	items: tuple[Item, ...] = (),
+) -> Email:
+	"""payu-payment-receipt: a completed PayU payment. amount: as frappe_payu writes it (fmt_money); paid_at:
+	"2 Dec 2026, 3:40 pm IST"; attached: frappe_payu attaches the invoice (PayU Settings). payment_method and
+	payu_reference: only when PayU reports them. items: the paid invoice's lines, each with the GST wording of
+	{price} for that invoice."""
+	intro = [f"We've received your payment of {amount}."]
+	if invoice_name and attached:
+		intro.append(f"Your invoice {invoice_name} is attached, marked as paid.")
+	return Email(
+		subject=f"Payment received: {amount}" + (f" ({invoice_name})" if invoice_name else ""),
+		label="PAID",
+		tone="success",
+		title="Thank you for your payment",
+		greeting_name=name,
+		intro=tuple(intro),
+		details_heading="Payment details",
+		details=(
+			("Amount", amount),
+			("Date", paid_at),
+			("Invoice", invoice_name),
+			("Payment method", payment_method),
+			("PayU reference", payu_reference),
+			("Status", "Paid"),
+		),
+		items=tuple(items),
+		total=("Total paid", amount),
+		# where the invoice PDF is downloaded (copy deck, settled point 5), not the billing page
+		button=Button("Download invoice", web_url("/customer/invoices", brand)),
+		closing=(_help(brand),),
+	)
+
+
 # ---------------------------------------------------------------- gallery samples (the copy deck's values)
 
 _NAME = "Priya Nair"
@@ -959,4 +1012,29 @@ def _renewal_trial_archived(brand: str) -> Email:
 	values = _realistic(brand)
 	return renewal_trial_archived(
 		brand, name=values["name"], site=values["site"], due_date="18 Dec 2026", today="18 Jan 2027"
+	)
+
+
+@sample("payu-payment-receipt")
+def _payu_payment_receipt(brand: str) -> Email:
+	if brand == "growthx":
+		amount, invoice, method, line = "₹ 1,499.00", "GX/26-27/0012", "UPI", "Billax, Starter plan"
+	else:
+		amount, invoice, method, line = (
+			"₹ 2,950.00",
+			"TBO/26-27/0003",
+			"Net banking",
+			f"{_product(brand)}, Standard plan",
+		)
+	price = f"{amount} incl. GST"
+	return payu_payment_receipt(
+		brand,
+		name=_NAME,
+		amount=amount,
+		paid_at="2 Dec 2026, 3:40 pm IST",
+		invoice_name=invoice,
+		attached=True,
+		payment_method=method,
+		payu_reference="403993715521911341",  # a sample PayU payment id (mihpayid); the deck gives none
+		items=(Item(item_label(line, "month"), 1, price, price),),
 	)
