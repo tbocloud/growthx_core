@@ -3,7 +3,7 @@ from datetime import timedelta
 import frappe
 from frappe.utils import now_datetime
 
-from growthx_core import accounts, support, tokens
+from growthx_core import accounts, brands, support, tokens
 from growthx_core.api.v1 import _serializers as s
 from growthx_core.api.v1 import auth
 from growthx_core.api.v1._core import (
@@ -56,6 +56,11 @@ DELETION_TICKET_SUBJECT = "Close my account"
 DELETION_TICKET_MESSAGE = (
 	"We couldn't close your account automatically because a payment or invoice needs our attention."
 	" Our team will contact you."
+)
+# delete_account's reason for a Team Back Office account (the team reads it in the ticket's internal note)
+TBO_CLOSE_REASON = (
+	"A Team Back Office account is closed by the team: the portal has no self-service closing, and the "
+	"imported ERPNext site keeps running after the plan ends."
 )
 
 
@@ -160,7 +165,9 @@ def delete_account():
 	  open per account; support@ is emailed; the reason in an internal note), with an Error Log and an audit
 	  line on the account; nothing of the deletion is kept.
 	- Each clash (payment_in_progress) is logged too (a deferred Error Log), so one that keeps coming back
-	  shows."""
+	  shows.
+	- A Team Back Office account: 409 needs_support, always. The portal has no self-service closing; closed
+	  here, billing would end while the imported ERPNext site keeps running."""
 	account = current_account(["name", "contact_email", "user"])
 	confirm = get_str(body(), "confirm", required=True, max_length=140)
 	if confirm.strip().lower() != (account.contact_email or "").lower():
@@ -171,6 +178,8 @@ def delete_account():
 		# Before any write: a payment being applied, or the renewal job, finishes first, and what is read
 		# after the lock is current.
 		lock_account(account.name)
+		if brands.account_brand(account.name) == "tbo":
+			raise _deletion_needs_support(account, TBO_CLOSE_REASON)
 		open_checkouts = frappe.get_all(
 			"GX Checkout",
 			{"account": account.name, "status": "pending"},
