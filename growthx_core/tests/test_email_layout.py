@@ -1,0 +1,582 @@
+"""The shared email layout (emails/layout.py): its parts in order, escaping of every value, the three images
+carried inline (sent now or queued), Reply-To, the date and name formats (emails/formats.py), and the preview
+gallery (emails/gallery.py), whose registry check covers every email builder that registers a sample.
+
+Sends go through the real frappe.sendmail into Email Queue (rolled back), from a test outgoing Email Account,
+so the queued MIME message is what is checked. Nothing is ever sent."""
+
+import dataclasses
+import email as email_lib
+import os
+import re
+import tempfile
+from datetime import date, datetime
+from email import policy
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import frappe
+from frappe.core.utils import html_to_plain_text
+from frappe.email.email_body import EMBED_PATTERN, get_formatted_html
+from frappe.tests import IntegrationTestCase
+from markupsafe import Markup
+
+from growthx_core import brands
+from growthx_core.emails import formats, gallery, layout
+from growthx_core.emails.layout import Button, Email, Item
+
+GX_FOOTER = "TBO GrowthX · https://tbogrowthx.com"
+TBO_FOOTER = "Team Back Office · https://teambackoffice.com"
+TBO_SENDER = "Team Back Office <noreply@teambackoffice.com>"
+TBO_INBOX = "support@teambackoffice.com"
+HOSTILE = "<b>x</b> {{ 7*7 }} {% raw %}"  # a ticket subject a customer could type
+MALAYALAM = "ശ്രീ ലക്ഷ്മി"
+ARABIC = "محمد"
+URL = "https://example.test/customer/billing"
+ACCOUNT_FOOTER = "Email Account footer for the layout test"
+EIGHT_DIGIT_HEX = re.compile(r"#[0-9a-fA-F]{8}\b")
+IMG = re.compile(r"<img\b[^>]*>")
+IMAGE_NAMES = {
+	"gx-email-banner.jpg",
+	"gx-email-logo-growthx.png",
+	"gx-email-logo-growthx-white.png",
+	"gx-email-logo-tbo.png",
+	"gx-email-logo-tbo-white.png",
+}
+# Global Constraints: tone -> ((label text, label background), details tint, details bar)
+TONE_COLOURS = {
+	"success": (("#1f8f5f", "#e3f4ec"), "#e4f1f5", "#17667f"),
+	"info": (("#1e7792", "#e4f1f5"), "#e4f1f5", "#17667f"),
+	"attention": (("#f89a23", "#fff3e2"), "#fff3e2", "#f89a23"),
+	"danger": (("#ffffff", "#d64527"), "#fff3e2", "#f89a23"),
+	"neutral": (("#3f4a4f", "#eceff0"), "#e4f1f5", "#17667f"),
+}
+
+
+def _demo(**changes) -> Email:
+	"""An email with every part filled."""
+	email = Email(
+		subject="Your payment for asha-traders.example.com",
+		label="PENDING PAYMENT",
+		tone="info",
+		title="Your plan is ready for payment",
+		greeting_name="Asha",
+		intro=("Here are the payment details for your plan.",),
+		details_heading="Payment details",
+		details=(("Site", "asha-traders.example.com"), ("Plan", "Starter, billed monthly")),
+		code="482913",
+		items=(Item("Billax, Starter plan (1 month)", 1, "₹ 1,499.00", "₹ 1,499.00"),),
+		total=("Total due", "₹ 1,499.00 incl. GST"),
+		button=Button("Pay now", URL),
+		closing=("Write to us with any questions.",),
+	)
+	return dataclasses.replace(email, **changes)
+
+
+def _lines(html: str) -> list[str]:
+	"""The plain-text part Frappe makes from the HTML, one entry per line, inner whitespace collapsed."""
+	return [" ".join(line.split()) for line in html_to_plain_text(html).splitlines()]
+
+
+def _brands_of(growthx_only: bool) -> tuple[str, ...]:
+	return ("growthx",) if growthx_only else brands.BRANDS
+
+
+class LayoutCase(IntegrationTestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		brands.ensure_brands()
+		# The only outgoing account is this test's (rolled back), whatever the site has.
+		frappe.db.set_value("Email Account", {"default_outgoing": 1}, "default_outgoing", 0)
+		frappe.get_doc(
+			{
+				"doctype": "Email Account",
+				"email_account_name": "Layout Test",
+				"email_id": "noreply@layout-test.example.com",
+				"enable_outgoing": 1,
+				"default_outgoing": 1,
+				"smtp_server": "smtp.layout-test.example.com",
+				"awaiting_password": 1,
+				"footer": ACCOUNT_FOOTER,
+			}
+		).insert(ignore_permissions=True)
+		self._forget_email_accounts()
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+		self._forget_email_accounts()
+
+	def _forget_email_accounts(self):
+		"""Frappe caches the outgoing account per request; the rollback doesn't reset it."""
+		if hasattr(frappe.local, "outgoing_email_account"):
+			del frappe.local.outgoing_email_account
+
+	def _queue_names(self) -> set[str]:
+		return set(frappe.get_all("Email Queue", pluck="name"))
+
+	def _queued(self, before: set[str]) -> list[str]:
+		"""Email Queue rows made since `before`."""
+		return sorted(self._queue_names() - before)
+
+	def _mime(self, queue_name: str):
+		return email_lib.message_from_string(
+			frappe.db.get_value("Email Queue", queue_name, "message"), policy=policy.default
+		)
+
+	def _parts(self, message) -> tuple[str, str, list]:
+		"""(html, plain text, inline image parts) of a queued message."""
+		html = text = None
+		images = []
+		for part in message.walk():
+			kind = part.get_content_type()
+			if kind == "text/html":
+				html = part.get_content()
+			elif kind == "text/plain":
+				text = part.get_content()
+			elif part["Content-ID"]:
+				images.append(part)
+		return html, text, images
+
+	def _send_one(self, brand: str, email: Email, **kwargs):
+		"""layout.send to a@example.com, queued; the MIME message of the one Email Queue row it made."""
+		before = self._queue_names()
+		layout.send(brand, email, ["a@example.com"], **kwargs)
+		queued = self._queued(before)
+		self.assertEqual(len(queued), 1)
+		return self._mime(queued[0])
+
+
+class TestEmailLayout(LayoutCase):
+	# ------------------------------------------------------------ render
+
+	def test_render_has_layout_parts(self):
+		for brand, footer, other in (("growthx", GX_FOOTER, TBO_FOOTER), ("tbo", TBO_FOOTER, GX_FOOTER)):
+			html = layout.render(brand, _demo())
+			lines = _lines(html)
+			self.assertRegex(html, r"<table\b[^>]*max-width:600px", brand)
+			for text in (
+				"PENDING PAYMENT",
+				"Your plan is ready for payment",
+				"Hello Asha,",
+				"Here are the payment details for your plan.",
+				"Payment details",
+				"482913",
+				"Site: asha-traders.example.com",
+				"Plan: Starter, billed monthly",
+				"Item Total",  # one line at quantity 1: no Qty or Price column (spec 11)
+				"Billax, Starter plan (1 month) ₹ 1,499.00",
+				"Total due ₹ 1,499.00 incl. GST",
+				"Write to us with any questions.",
+				"Pay now",
+				URL,  # the button's link, written out (the plain text drops link addresses)
+				footer,
+			):
+				self.assertIn(text, lines, f"{brand}: {text}")
+			self.assertIn(f'href="{URL}"', html, brand)
+			self.assertNotIn(other, html, brand)
+			self.assertNotIn("unsubscribe", html.lower(), brand)
+			# The order of the layout (spec 5).
+			order = [
+				html.index("PENDING PAYMENT"),
+				html.index("Your plan is ready for payment"),
+				html.index("Hello Asha,"),
+				html.index("Here are the payment details"),
+				html.index("Payment details"),
+				html.index("Billax, Starter plan"),
+				html.index("Write to us with any questions."),
+				html.index(">Pay now<"),
+				html.index(footer),
+			]
+			self.assertEqual(order, sorted(order), brand)
+
+	def test_items_columns(self):
+		"""Qty and Price appear when any line has another quantity or a price unlike its total."""
+		items = (
+			Item("Billax, Starter plan (1 month)", 1, "₹ 1,499.00", "₹ 1,499.00"),
+			Item("Extra user", 2, "₹ 250.00", "₹ 500.00"),
+		)
+		html = layout.render("growthx", _demo(items=items, total=("Total due", "₹ 1,999.00")))
+		lines = _lines(html)
+		for text in (
+			"Item Qty Price Total",
+			"Billax, Starter plan (1 month) 1 ₹ 1,499.00 ₹ 1,499.00",
+			"Extra user 2 ₹ 250.00 ₹ 500.00",
+			"Total due ₹ 1,999.00",
+		):
+			self.assertIn(text, lines)
+		self.assertEqual(html.count('colspan="2"'), 2)  # the total row spans the four columns
+
+		html = layout.render("growthx", _demo())
+		self.assertNotIn(">Qty<", html)
+		self.assertNotIn(">Price<", html)
+		self.assertNotIn("colspan", html)
+
+	def test_render_images_embedded(self):
+		for brand in brands.BRANDS:
+			html = layout.render(brand, _demo())
+			tags = IMG.findall(html)
+			self.assertEqual(len(tags), 3, brand)
+			embeds = []
+			for tag in tags:
+				found = re.search(r'\bembed="(gx-email-[a-z-]+\.(?:png|jpg))"', tag)
+				self.assertTrue(found, tag)
+				self.assertNotIn("src=", tag)
+				embeds.append(found.group(1))
+			self.assertNotRegex(html, r"src=[\"']?http")
+			display_name = brands.settings(brand).display_name
+			for tag in tags:
+				if "logo" in tag:
+					self.assertIn(f'alt="{display_name}"', tag)
+				else:  # the banner: decorative, teal behind it for when images are off
+					self.assertIn('alt=""', tag)
+					self.assertIn("#1e7792", tag)
+
+			files = layout.images(brand)
+			self.assertEqual(len(files), 3, brand)
+			self.assertEqual(sorted(f["filename"] for f in files), sorted(embeds), brand)
+			for f in files:
+				self.assertIsInstance(f["filecontent"], bytes)
+			self.assertLessEqual(sum(len(f["filecontent"]) for f in files), 150_000, brand)
+
+	def test_render_escapes_and_neutralises_templates(self):
+		html = layout.render(
+			"growthx", _demo(title=HOSTILE, intro=(HOSTILE,), details=(("Subject", HOSTILE),))
+		)
+		self.assertIn("&lt;b&gt;x&lt;/b&gt;", html)
+		self.assertIn("&#123;&#123; 7*7 &#125;&#125;", html)
+		self.assertIn("&#123;% raw %&#125;", html)
+		self.assertNotIn("<b>x</b>", html)
+		self.assertNotIn("{{", html)
+		self.assertNotIn("{%", html)
+		self.assertNotIn("{#", html)
+
+		# Frappe runs a raw_html message through Jinja: the text comes out literally, three times.
+		sent = html_to_plain_text(get_formatted_html("s", html, raw_html=True, add_css=False))
+		self.assertEqual(sent.count(HOSTILE), 3)
+
+		# A trusted fragment keeps its markup; what it was formatted with is escaped, braces included.
+		html = layout.render("growthx", _demo(intro=(Markup("<b>{}</b>").format("<i>"),)))
+		self.assertIn("<b>&lt;i&gt;</b>", html)
+		html = layout.render("growthx", _demo(intro=(Markup("<b>{}</b>").format("{{ 7*7 }}"),)))
+		self.assertIn("<b>&#123;&#123; 7*7 &#125;&#125;</b>", html)
+
+		# Frappe refuses to render a template containing ".__" ("Illegal template"): customer text with it
+		# must not stop the email.
+		html = layout.render("growthx", _demo(details=(("Subject", "see settings.__class__"),)))
+		self.assertNotIn(".__", html)
+		sent = html_to_plain_text(get_formatted_html("s", html, raw_html=True, add_css=False))
+		self.assertIn("see settings.__class__", sent)
+
+		# Premailer decodes &#34; back to a quote, and Frappe then turns every embed="path" in the formatted
+		# message into a file read from disk: customer text must never form one.
+		typed = "embed=\"private/files/x.pdf\" embed='files/y.png'"
+		html = layout.render("growthx", _demo(intro=(typed,), details=(("Subject", typed),)))
+		sent = get_formatted_html("s", html, raw_html=True, add_css=False)
+		self.assertEqual(
+			sorted(EMBED_PATTERN.findall(sent)),
+			sorted(f["filename"] for f in layout.images("growthx")),
+		)
+		self.assertIn("private/files/x.pdf", html_to_plain_text(sent))
+
+	def test_optional_parts_left_out(self):
+		html = layout.render(
+			"growthx",
+			_demo(
+				greeting_name=None,
+				details=(("Site", "asha-traders.example.com"), ("Due date", None)),
+				items=(),
+				total=None,
+				button=None,
+			),
+		)
+		self.assertNotIn("Hello", html)
+		self.assertNotIn("Due date", html)
+		self.assertIn("asha-traders.example.com", html)
+		self.assertNotIn("<th", html)
+		self.assertNotIn("Total due", html)
+		self.assertNotIn("Pay now", html)
+		self.assertNotIn(URL, html)
+		for text in (html, html_to_plain_text(html)):
+			self.assertNotIn("None", text)
+
+		# Nothing at all but the required parts.
+		bare = Email(subject="s", label="SITE DELETED", tone="neutral", title="Your site has been deleted")
+		html = layout.render("growthx", bare)
+		self.assertNotIn("border-left:4px", html)  # no details box
+		for text in (html, html_to_plain_text(html)):
+			self.assertNotIn("None", text)
+
+		# Privacy policy: tbo hides it when its record has none; growthx falls back to {web_url}/privacy.
+		frappe.db.set_value("GX Brand", "tbo", "privacy_url", "")
+		html = layout.render("tbo", _demo())
+		self.assertNotIn("Privacy policy", html)
+		self.assertIn("Contact us", html)
+		frappe.db.set_value("GX Brand", "tbo", "privacy_url", "https://teambackoffice.com/privacy-policy")
+		self.assertIn('href="https://teambackoffice.com/privacy-policy"', layout.render("tbo", _demo()))
+
+		frappe.db.set_value("GX Brand", "growthx", "privacy_url", "")
+		web_url = brands.settings("growthx").web_url
+		html = layout.render("growthx", _demo())
+		self.assertIn(f'href="{web_url}/privacy"', html)
+		self.assertIn("Privacy policy", html)
+		for text in (html, html_to_plain_text(html)):
+			self.assertNotIn("None", text)
+
+	def test_footer_links(self):
+		for brand, company, inbox in (
+			("growthx", "https://tbogrowthx.com", brands.settings("growthx").support_email),
+			("tbo", "https://teambackoffice.com", TBO_INBOX),
+		):
+			html = layout.render(brand, _demo())
+			self.assertIn(f'href="{company}"', html, brand)
+			self.assertIn(f'href="mailto:{inbox}"', html, brand)
+			web_url = brands.settings(brand).web_url
+			self.assertRegex(html, rf'<a\b[^>]*href="{re.escape(web_url)}"[^>]*>\s*<img\b[^>]*logo', brand)
+
+	def test_tones(self):
+		for tone in layout.TONES:
+			(text, background), tint, bar = TONE_COLOURS[tone]
+			html = layout.render("growthx", _demo(tone=tone))
+			label = re.search(r'<td\b[^>]*style="([^"]*)"[^>]*>PENDING PAYMENT</td>', html)
+			self.assertTrue(label, tone)
+			self.assertRegex(label.group(1), rf"(?<![-\w])color:{text}", tone)
+			self.assertIn(f"background-color:{background}", label.group(1), tone)
+			box = re.search(r'<table\b[^>]*style="([^"]*border-left:4px[^"]*)"', html)
+			self.assertTrue(box, tone)
+			self.assertIn(f"background-color:{tint}", box.group(1), tone)
+			self.assertIn(f"border-left:4px solid {bar}", box.group(1), tone)
+			if tone == "danger":
+				self.assertIn("border:1px solid #f89a23", box.group(1))
+			else:
+				self.assertNotIn("border:1px solid #f89a23", box.group(1), tone)
+		with self.assertRaises(ValueError):
+			layout.render("growthx", _demo(tone="warning"))
+
+	def test_button_colours(self):
+		def button_colour(html: str) -> str:
+			found = re.search(r"background-color:(#[0-9a-f]{6});[^>]*>\s*<a\b[^>]*>Pay now</a>", html)
+			self.assertTrue(found)
+			return found.group(1)
+
+		html = layout.render("growthx", _demo(tone="success", button=Button("Pay now", URL, pay=True)))
+		self.assertEqual(button_colour(html), "#f89a23")
+		html = layout.render("growthx", _demo(tone="success", button=Button("Pay now", URL)))
+		self.assertEqual(button_colour(html), "#17667f")
+		self.assertNotIn("#f89a23", html)
+
+	def test_no_eight_digit_hex(self):
+		for brand in brands.BRANDS:
+			for tone in layout.TONES:
+				html = layout.render(brand, _demo(tone=tone, button=Button("Pay now", URL, pay=True)))
+				self.assertIsNone(EIGHT_DIGIT_HEX.search(html), (brand, tone))
+
+	def test_non_ascii(self):
+		email = _demo(
+			subject=f"Payment for {MALAYALAM} {ARABIC}",
+			greeting_name=MALAYALAM,
+			details=(("Company", ARABIC),),
+		)
+		html = layout.render("tbo", email)
+		for text in (html, html_to_plain_text(html)):
+			self.assertIn(f"Hello {MALAYALAM},", text)
+			self.assertIn(ARABIC, text)
+
+		message = self._send_one("tbo", email)
+		self.assertEqual(str(message["Subject"]), f"Payment for {MALAYALAM} {ARABIC}")
+		queued_html, queued_text, _ = self._parts(message)
+		for text in (queued_html, queued_text):
+			self.assertIn(f"Hello {MALAYALAM},", text)
+			self.assertIn(ARABIC, text)
+
+	# ------------------------------------------------------------ send
+
+	def test_send_queued_carries_inline_images(self):
+		message = self._send_one("tbo", _demo(), now=False)
+		html, text, images = self._parts(message)
+		self.assertEqual(len(images), 3)
+		for part in images:
+			self.assertEqual(part.get_content_maintype(), "image")
+			self.assertIn(f"cid:{part['Content-ID'].strip('<>')}", html)
+		self.assertEqual(
+			sorted(part.get_filename() for part in images),
+			sorted(f["filename"] for f in layout.images("tbo")),
+		)
+		self.assertNotIn("embed=", html)
+		self.assertEqual(str(message["From"]), brands.sender("tbo"))
+		self.assertEqual(str(message["From"]), TBO_SENDER)
+		self.assertEqual(str(message["Reply-To"]), TBO_INBOX)
+		# Our layout only: no Frappe frame or footer, no Email Account footer.
+		for frappe_text in (ACCOUNT_FOOTER, "email-footer-container", "default-mail-footer"):
+			self.assertNotIn(frappe_text, html)
+			self.assertNotIn(frappe_text, text)
+		self.assertIn(TBO_FOOTER, html)
+		self.assertIn("https://example.test/customer/billing", text)
+		for content in (str(message["Subject"]), html, text):
+			self.assertNotRegex(content.lower(), "growthx")
+
+	def test_send_reply_to_variants(self):
+		gx_inbox = brands.settings("growthx").support_email
+		message = self._send_one("growthx", _demo())
+		self.assertEqual(str(message["Reply-To"]), gx_inbox)
+
+		# reply_to=None: Core sets none (frappe.sendmail gets no reply_to). Frappe then gives the From
+		# address, as for any email sent without one; never the support inbox.
+		with patch.object(frappe, "sendmail", wraps=frappe.sendmail) as sendmail:
+			message = self._send_one("growthx", _demo(), reply_to=None)
+		self.assertNotIn("reply_to", sendmail.call_args.kwargs)
+		self.assertNotEqual(str(message["Reply-To"]), gx_inbox)
+		self.assertEqual(str(message["Reply-To"]), message["From"].addresses[0].addr_spec)
+
+		message = self._send_one("growthx", _demo(), reply_to="x@example.com")
+		self.assertEqual(str(message["Reply-To"]), "x@example.com")
+
+	def test_send_arguments(self):
+		"""What layout.send passes to frappe.sendmail."""
+		attachments = [{"fname": "a.txt", "fcontent": b"hello"}]
+		with patch.object(frappe, "sendmail") as sendmail:
+			layout.send(
+				"tbo",
+				_demo(),
+				["a@example.com"],
+				cc=["c@example.com"],
+				attachments=attachments,
+				now=True,
+				reference_doctype="GX Account",
+				reference_name="GXA-1",
+			)
+		kwargs = sendmail.call_args.kwargs
+		self.assertEqual(kwargs["recipients"], ["a@example.com"])
+		self.assertEqual(kwargs["subject"], _demo().subject)
+		self.assertEqual(kwargs["message"], layout.render("tbo", _demo()))
+		self.assertIs(kwargs["raw_html"], True)
+		self.assertIs(kwargs["add_css"], False)
+		self.assertEqual(kwargs["inline_images"], layout.images("tbo"))
+		self.assertEqual(kwargs["sender"], TBO_SENDER)
+		self.assertEqual(kwargs["reply_to"], TBO_INBOX)
+		self.assertEqual(kwargs["cc"], ["c@example.com"])
+		self.assertEqual(kwargs["attachments"], attachments)
+		self.assertIs(kwargs["now"], True)
+		self.assertEqual((kwargs["reference_doctype"], kwargs["reference_name"]), ("GX Account", "GXA-1"))
+
+		with patch.object(frappe, "sendmail") as sendmail:
+			layout.send("growthx", _demo(), ["a@example.com"])
+		kwargs = sendmail.call_args.kwargs
+		self.assertNotIn("sender", kwargs)  # the default outgoing Email Account, as today
+		self.assertIs(kwargs["now"], False)
+
+	# ------------------------------------------------------------ gallery
+
+	def test_every_sample_renders(self):
+		gallery.load()
+		self.assertTrue(gallery.SAMPLES)
+		for email_id, (builder, growthx_only) in gallery.SAMPLES.items():
+			for brand in _brands_of(growthx_only):
+				with self.subTest(email=email_id, brand=brand):
+					email = builder(brand)
+					self.assertIsInstance(email, Email)
+					html = layout.render(brand, email)
+					text = html_to_plain_text(html)
+					for content in (html, text):
+						self.assertNotIn("None", content)
+					self.assertIsNone(EIGHT_DIGIT_HEX.search(html))
+					for tag in IMG.findall(html):
+						self.assertRegex(tag, r'\balt="[^"]*"')
+					if brand == "tbo":
+						for content in (email.subject, html, text):
+							self.assertNotIn("growthx", content.lower())
+							self.assertNotIn("tbogrowthx", content.lower())
+
+	def test_gallery_build(self):
+		gallery.load()
+		with tempfile.TemporaryDirectory() as out:
+			index = gallery.build(out)
+			self.assertEqual(index, os.path.join(out, "index.html"))
+			pages = {
+				f"{email_id}.{brand}.html": (builder, brand)
+				for email_id, (builder, growthx_only) in gallery.SAMPLES.items()
+				for brand in _brands_of(growthx_only)
+			}
+			self.assertEqual(set(os.listdir(out)), {"index.html", *pages, *IMAGE_NAMES})
+			with open(index, encoding="utf-8") as f:
+				listing = f.read()
+			for name, (builder, brand) in pages.items():
+				self.assertIn(f'href="{name}"', listing)
+				with open(os.path.join(out, name), encoding="utf-8") as f:
+					page = f.read()
+				email = builder(brand)
+				sent = get_formatted_html(
+					email.subject, layout.render(brand, email), raw_html=True, add_css=False
+				)
+				self.assertEqual(page, sent.replace('embed="', 'src="'), name)
+				self.assertNotIn("embed=", page)
+				self.assertRegex(page, r'src="gx-email-')
+			for name in IMAGE_NAMES:
+				with open(os.path.join(out, name), "rb") as f:
+					on_disk = f.read()
+				path = frappe.get_app_path("growthx_core", "public", "images", "email", name)
+				with open(path, "rb") as f:
+					self.assertEqual(on_disk, f.read(), name)
+
+	def test_send_demo(self):
+		gallery.load()
+		expected = sum(len(_brands_of(growthx_only)) for _, growthx_only in gallery.SAMPLES.values())
+		before = self._queue_names()
+		self.assertEqual(gallery.send_demo("demo@example.com"), expected)
+		queued = self._queued(before)
+		self.assertEqual(len(queued), expected)
+		for name in queued:
+			recipients = frappe.get_all(
+				"Email Queue Recipient", {"parent": name}, pluck="recipient", order_by="idx"
+			)
+			self.assertEqual(recipients, ["demo@example.com"])
+			message = self._mime(name)
+			self.assertTrue(str(message["Subject"]).startswith("[Demo] "), message["Subject"])
+			self.assertNotIn(str(message["Reply-To"]), (TBO_INBOX, brands.settings("growthx").support_email))
+
+
+class TestFormats(IntegrationTestCase):
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def test_day(self):
+		self.assertEqual(formats.day(date(2026, 12, 6)), "6 Dec 2026")
+		self.assertEqual(formats.day(datetime(2026, 12, 26, 23, 59)), "26 Dec 2026")
+		self.assertEqual(formats.day("2027-01-02"), "2 Jan 2027")
+
+	def test_time_label(self):
+		kolkata, dubai = ZoneInfo("Asia/Kolkata"), ZoneInfo("Asia/Dubai")
+		self.assertEqual(formats.time_label(datetime(2026, 12, 6, 15, 30, tzinfo=kolkata)), "3:30 pm IST")
+		self.assertEqual(formats.time_label(datetime(2026, 12, 6, 9, 5, tzinfo=kolkata)), "9:05 am IST")
+		self.assertEqual(formats.time_label(datetime(2026, 12, 6, 12, 0, tzinfo=kolkata)), "12:00 pm IST")
+		self.assertEqual(formats.time_label(datetime(2026, 12, 6, 0, 15, tzinfo=kolkata)), "12:15 am IST")
+		self.assertEqual(formats.time_label(datetime(2026, 12, 6, 10, 0, tzinfo=dubai)), "10:00 am GMT+4")
+		self.assertEqual(
+			formats.time_label(datetime(2026, 12, 6, 14, 0, tzinfo=ZoneInfo("UTC"))), "2:00 pm UTC"
+		)
+		self.assertEqual(
+			formats.time_label(datetime(2026, 12, 6, 14, 0, tzinfo=ZoneInfo("Europe/London"))), "2:00 pm GMT"
+		)
+		with self.assertRaises(ValueError):
+			formats.time_label(datetime(2026, 12, 6, 14, 0))  # no time zone
+
+	def test_greeting_name(self):
+		email = "layout-greeting@example.com"
+		frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": email,
+				"first_name": "Asha",
+				"last_name": "Menon",
+				"send_welcome_email": 0,
+			}
+		).insert(ignore_permissions=True)
+		self.assertEqual(formats.greeting_name(email, "Asha Traders"), "Asha Menon")
+		frappe.db.set_value("User", email, "full_name", email)  # a name that is the address itself
+		self.assertEqual(formats.greeting_name(email, "Asha Traders"), "Asha Traders")
+		frappe.db.set_value("User", email, "full_name", "")
+		self.assertEqual(formats.greeting_name(email, "Asha Traders"), "Asha Traders")
+		self.assertEqual(formats.greeting_name("nobody-here@example.com", "Asha Traders"), "Asha Traders")
+		self.assertEqual(formats.greeting_name(None, "Asha Traders"), "Asha Traders")
+		self.assertIsNone(formats.greeting_name(None, None))
+		self.assertIsNone(formats.greeting_name(email, None))

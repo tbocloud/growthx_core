@@ -104,6 +104,18 @@
    "label": "Privacy Policy URL"
   },
   {
+   "fieldname": "company_url",
+   "fieldtype": "Data",
+   "label": "Company website",
+   "description": "The company link in the footer of the brand's emails. tbo: empty uses https://teambackoffice.com. growthx: not used; always https://tbogrowthx.com."
+  },
+  {
+   "fieldname": "email_footer",
+   "fieldtype": "Data",
+   "label": "Email footer line",
+   "description": "The small last line of the brand's emails. tbo: empty uses Team Back Office · https://teambackoffice.com. growthx: not used; always TBO GrowthX · https://tbogrowthx.com."
+  },
+  {
    "fieldname": "terms_url",
    "fieldtype": "Data",
    "label": "Terms URL"
@@ -116,7 +128,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-15 21:00:00.000000",
+ "modified": "2026-12-15 22:00:00.000000",
  "modified_by": "Administrator",
  "module": "GrowthX Core",
  "name": "GX Brand",
@@ -154,6 +166,8 @@
   "print_format",
   "section_policies",
   "privacy_url",
+  "company_url",
+  "email_footer",
   "terms_url",
   "refund_url"
  ]

@@ -198,6 +198,50 @@ class TestBrands(IntegrationTestCase):
 		frappe.db.set_value("GX Brand", "growthx", "product_name", "Edited")
 		self.assertEqual(brands.settings("growthx").product_name, "GrowthX")
 
+	def test_settings_company_url_and_footer(self):
+		"""The email footer's company link and line: tbo's record (its seed when empty); always GrowthX's own
+		for growthx, whose footer line a desk edit must not change (portal R1)."""
+		for field in ("company_url", "email_footer"):
+			frappe.db.set_value("GX Brand", "tbo", field, None)
+		tbo = brands.settings("tbo")
+		self.assertEqual(tbo.company_url, "https://teambackoffice.com")
+		self.assertEqual(tbo.email_footer, "Team Back Office · https://teambackoffice.com")
+
+		frappe.db.set_value(
+			"GX Brand",
+			"tbo",
+			{
+				"company_url": " https://www.example-tbo.test ",
+				"email_footer": "TBO Edited · https://www.example-tbo.test",
+			},
+		)
+		tbo = brands.settings("tbo")
+		self.assertEqual(tbo.company_url, "https://www.example-tbo.test")
+		self.assertEqual(tbo.email_footer, "TBO Edited · https://www.example-tbo.test")
+		for empty in ("", "  ", None):
+			frappe.db.set_value("GX Brand", "tbo", {"company_url": empty, "email_footer": empty})
+			tbo = brands.settings("tbo")
+			self.assertEqual(tbo.company_url, "https://teambackoffice.com", repr(empty))
+			self.assertEqual(tbo.email_footer, "Team Back Office · https://teambackoffice.com", repr(empty))
+
+		growthx = brands.settings("growthx")
+		self.assertEqual(growthx.company_url, "https://tbogrowthx.com")
+		self.assertEqual(growthx.email_footer, "TBO GrowthX · https://tbogrowthx.com")
+		frappe.db.set_value(
+			"GX Brand", "growthx", {"company_url": "https://edited.test", "email_footer": "Edited"}
+		)
+		growthx = brands.settings("growthx")
+		self.assertEqual(growthx.company_url, "https://tbogrowthx.com")
+		self.assertEqual(growthx.email_footer, "TBO GrowthX · https://tbogrowthx.com")
+
+		# A new tbo record is seeded with both.
+		frappe.delete_doc("GX Brand", "tbo", ignore_permissions=True, force=True)
+		brands.ensure_brands()
+		self.assertEqual(
+			frappe.db.get_value("GX Brand", "tbo", ["company_url", "email_footer"]),
+			("https://teambackoffice.com", "Team Back Office · https://teambackoffice.com"),
+		)
+
 	def test_ensure_brands_idempotent_keeps_edits(self):
 		for brand in brands.BRANDS:
 			frappe.delete_doc("GX Brand", brand, ignore_permissions=True, force=True)

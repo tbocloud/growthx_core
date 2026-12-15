@@ -46,6 +46,8 @@ SEEDS = {
 		"primary_color": "#17667f",
 		"invoice_series": "TBO/.GXFY./.####",
 		"privacy_url": "https://teambackoffice.com/privacy-policy",
+		"company_url": "https://teambackoffice.com",
+		"email_footer": "Team Back Office · https://teambackoffice.com",
 		# Placeholders until the pages exist on teambackoffice.com.
 		"terms_url": "https://teambackoffice.com/terms",
 		"refund_url": "https://teambackoffice.com/refund-policy",
@@ -63,6 +65,8 @@ _TEXT_FIELDS = (
 	"invoice_series",
 	"print_format",
 	"privacy_url",
+	"company_url",
+	"email_footer",
 	"terms_url",
 	"refund_url",
 )
@@ -146,10 +150,16 @@ def settings(brand: str) -> frappe._dict:
 		# used). That function never calls settings(), and this never calls it.
 		values.support_email = frappe.conf.get("growthx_support_email") or SUPPORT_EMAIL
 		values.print_format = values.print_format or GROWTHX_PRINT_FORMAT
+		# The email footer's company link and line, as GrowthX's emails have always ended (portal R1); the
+		# record's fields aren't used.
+		values.company_url = "https://tbogrowthx.com"
+		values.email_footer = "TBO GrowthX · https://tbogrowthx.com"
 	else:
 		values.product_name = values.product_name or SEEDS[brand]["product_name"]
 		values.sender = f"{values.display_name} <{values.sender_email}>" if values.sender_email else None
 		values.print_format = values.print_format or TBO_PRINT_FORMAT
+		values.company_url = values.company_url or SEEDS[brand]["company_url"]
+		values.email_footer = values.email_footer or SEEDS[brand]["email_footer"]
 	if values.web_url:
 		values.web_url = values.web_url.rstrip("/")
 	return values
