@@ -476,7 +476,9 @@ def _ready_email(
 
 def _send_ready_email(tenant):
 	"""Queue core-site-ready to the account's contact email, in the account's brand (growthx for every account
-	with a provisioned site), with replies to the brand's support inbox."""
+	with a provisioned site), with replies to the brand's support inbox. The email is GrowthX's only (copy
+	deck: tbo "not sent") and its text always says GrowthX, so an account of another brand gets none (logged,
+	naming the tenant)."""
 	from growthx_core import accounts, brands
 	from growthx_core.emails import formats, layout
 
@@ -490,6 +492,12 @@ def _send_ready_email(tenant):
 		login_email = (frappe.db.get_value("User", user, "email") if user else None) or account.contact_email
 		providers = accounts.social_providers(user) if user else []
 		brand = brands.account_brand(tenant.account)
+		if brand != "growthx":
+			frappe.log_error(
+				title=f"GrowthX: site-ready email not sent for {tenant.name}: its account is {brand}",
+				message="core-site-ready is sent to GrowthX accounts only (its text says GrowthX).",
+			)
+			return
 		message = _ready_email(
 			tenant,
 			brand=brand,

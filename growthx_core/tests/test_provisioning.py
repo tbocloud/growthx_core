@@ -353,6 +353,40 @@ class TestSiteReadyEmail(IntegrationTestCase):
 		runner._send_ready_email(tenant)
 		self.sendmail.assert_not_called()
 
+	def test_not_sent_to_a_team_back_office_account(self):
+		"""core-site-ready is GrowthX's only (copy deck: tbo "not sent"), and its text always says GrowthX. An
+		account whose brand isn't growthx (here every site of it is Direct, with the tbo switch on) gets no
+		email; the Error Log names the tenant. With the switch off the account is growthx and gets it."""
+		direct = "erpnext-direct-site-ready"
+		frappe.get_doc(
+			{"doctype": "GX Product", "slug": direct, "product_name": direct, "availability": "hidden"}
+		).insert()
+		tenant = frappe.get_doc(
+			{
+				"doctype": "GX Tenant",
+				"account": self.account,
+				"product": direct,
+				"origin": "imported",
+				"display_name": "Nair Textiles ERP",
+				"subdomain": "site-ready-" + frappe.generate_hash(length=8),
+				"site_url": SITE_URL,
+				"status": "ready",
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		self.assertEqual(brands.account_brand(self.account), "tbo")
+		title = f"GrowthX: site-ready email not sent for {tenant.name}: its account is tbo"
+		logged = frappe.db.count("Error Log", {"method": title})
+		runner._send_ready_email(tenant)
+		self.layout_send.assert_not_called()
+		self.sendmail.assert_not_called()
+		self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 1)
+
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 0)
+		runner._send_ready_email(tenant)
+		self.assertEqual(self.layout_send.call_args.args[0], "growthx")
+		self.sendmail.assert_called_once()
+
 	def test_a_failure_is_logged_not_raised(self):
 		self.sendmail.side_effect = frappe.OutgoingEmailError("no account")
 		tenant = frappe._dict(
