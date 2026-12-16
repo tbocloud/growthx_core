@@ -5178,7 +5178,7 @@ paths:
                   url:
                     type: string
                     format: uri
-                    example: "https://stayvex.in/api/preview?path=%2Fpricing&exp=1765790600&sig=3f6c…"
+                    example: "https://stayvex.in/api/preview?path=%2Fpricing&exp=1765790600&sig=3f6c2b9e"
                   expiresAt:
                     type: string
                     format: date-time
