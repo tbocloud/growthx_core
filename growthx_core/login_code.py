@@ -191,3 +191,13 @@ def _claim(ticket: str) -> bool:
 def _forget(ticket: str):
 	frappe.cache.delete_value(_key(ticket))
 	frappe.cache.delete(_attempts_key(ticket))
+
+
+@frappe.whitelist()
+def reset_otp_secret(user: str):
+	"""Desk's "Reset OTP Secret" (`frappe.twofactor.reset_otp_secret`, sent here by hooks.py), for a
+	System Manager only. Frappe lets anyone reset their own secret, and a password-reset link signs
+	in without two-factor, so the mailbox alone could remove an editor's authenticator: a lost phone
+	is DevOps's to fix (spec §6.6)."""
+	frappe.only_for("System Manager")
+	return twofactor.reset_otp_secret(user)

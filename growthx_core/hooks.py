@@ -279,6 +279,12 @@ fixtures = [
 # Bearer tokens issued by `auth.login` / `auth.signup` (see growthx_core/tokens.py)
 auth_hooks = ["growthx_core.tokens.authenticate_request"]
 
+# Desk's "Reset OTP Secret" is for System Managers only: Frappe lets a user reset their own, and a
+# password-reset link signs in without two-factor (growthx_core.login_code.reset_otp_secret).
+override_whitelisted_methods = {
+	"frappe.twofactor.reset_otp_secret": "growthx_core.login_code.reset_otp_secret",
+}
+
 # Every /api/method/growthx_core.api.v1.* response uses the contract's JSON and error shape,
 # including errors that Frappe raises before our code runs (e.g. an expired token).
 after_request = ["growthx_core.api.v1._core.after_request"]

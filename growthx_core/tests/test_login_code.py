@@ -446,3 +446,74 @@ class TestLoginCode(IntegrationTestCase):
 			self.assertEqual(frappe.db.count("GX Auth Token", {"user": user, "status": "Revoked"}), 2)
 		self.assertEqual(frappe.db.count("GX Auth Token", {"user": admin_editor, "status": "Active"}), 2)
 		self.assertNotIn("@", out.getvalue())  # the count only, never who
+
+
+class TestResetOtpSecret(IntegrationTestCase):
+	"""Desk's "Reset OTP Secret" is DevOps's (System Manager) alone (spec §6.6: lost phone). Frappe lets
+	anyone reset their own, and a password-reset link signs in without two-factor, so the mailbox alone
+	would remove an editor's authenticator."""
+
+	METHOD = "frappe.twofactor.reset_otp_secret"
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		# Frappe's "OTP Secret Reset" email goes through the job queue: keep it off the shared queue.
+		enqueue = patch.object(frappe.twofactor, "enqueue")
+		self.enqueue = enqueue.start()
+		self.addCleanup(enqueue.stop)
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.local.request = None
+		frappe.db.rollback()
+
+	def _enrolled_user(self, *roles):
+		frappe.set_user("Administrator")
+		email = f"gx-reset-{uuid.uuid4().hex[:8]}@example.com"
+		frappe.get_doc(
+			{"doctype": "User", "email": email, "first_name": "Sree", "send_welcome_email": 0}
+		).insert(ignore_permissions=True).add_roles(*roles)
+		self.addCleanup(remove_users, [email])  # the secret is committed when it's made
+		frappe.twofactor.get_otpsecret_for_(email)
+		frappe.twofactor.set_default(email + "_otplogin", 1)
+		return email
+
+	def _has_second_factor(self, email) -> tuple[bool, bool]:
+		"""Whether the secret and the enrolment flag are there (never their values)."""
+		return tuple(bool(frappe.twofactor.get_default(email + s)) for s in ("_otpsecret", "_otplogin"))
+
+	def _request(self, as_user, target):
+		"""A POST to Frappe's method path, signed in as `as_user`."""
+		from werkzeug.test import EnvironBuilder
+		from werkzeug.wrappers import Request
+
+		frappe.set_user(as_user)
+		frappe.local.request = Request(
+			EnvironBuilder(method="POST", path=f"/api/method/{self.METHOD}").get_environ()
+		)
+		frappe.local.form_dict = frappe._dict(user=target)
+
+	def test_an_editor_cannot_reset_their_own(self):
+		from frappe.api.v2 import handle_rpc_call
+		from frappe.handler import execute_cmd
+
+		editor = self._enrolled_user(EDITOR_ROLE)
+		for call in (execute_cmd, handle_rpc_call):  # /api/method/… and /api/v2/method/…
+			self._request(editor, editor)
+			with self.assertRaises(frappe.PermissionError, msg=call.__module__):
+				call(self.METHOD)
+			frappe.set_user("Administrator")
+			self.assertEqual(self._has_second_factor(editor), (True, True), call.__module__)
+		self.enqueue.assert_not_called()
+
+	def test_a_system_manager_resets_another_users(self):
+		from frappe.handler import execute_cmd
+
+		editor = self._enrolled_user(EDITOR_ROLE)
+		manager = self._enrolled_user("System Manager")
+		self._request(manager, editor)
+		execute_cmd(self.METHOD)  # desk's button calls this method
+		frappe.set_user("Administrator")
+		self.assertEqual(self._has_second_factor(editor), (False, False))
+		self.enqueue.assert_called_once()  # Frappe's "OTP Secret Reset" email to the editor
+		self.assertEqual(self.enqueue.call_args.kwargs["recipients"], editor)
