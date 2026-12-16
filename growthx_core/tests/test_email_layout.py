@@ -664,12 +664,17 @@ class TestEmailLayout(LayoutCase):
 					self.assertEqual(on_disk, f.read(), name)
 
 	def test_send_demo(self):
+		"""No filter: every sample, in each brand it has. It returns what it queued, (email id, brand) each."""
 		gallery.load()
-		expected = sum(len(_brands_of(growthx_only)) for _, growthx_only in gallery.SAMPLES.values())
+		expected = [
+			(email_id, brand)
+			for email_id, (_, growthx_only) in sorted(gallery.SAMPLES.items())
+			for brand in _brands_of(growthx_only)
+		]
 		before = self._queue_names()
 		self.assertEqual(gallery.send_demo("demo@example.com"), expected)
 		queued = self._queued(before)
-		self.assertEqual(len(queued), expected)
+		self.assertEqual(len(queued), len(expected))
 		for name in queued:
 			recipients = frappe.get_all(
 				"Email Queue Recipient", {"parent": name}, pluck="recipient", order_by="idx"
@@ -678,6 +683,62 @@ class TestEmailLayout(LayoutCase):
 			message = self._mime(name)
 			self.assertTrue(str(message["Subject"]).startswith("[Demo] "), message["Subject"])
 			self.assertNotIn(str(message["Reply-To"]), (TBO_INBOX, brands.settings("growthx").support_email))
+
+	def test_send_demo_filters(self):
+		"""brand ("growthx" or "tbo") and ids (email ids) pick the samples sent, for a smaller demo (Resend's
+		daily limit is shared with production). A wrong brand or an unknown id sends nothing."""
+		gallery.load()
+		every = [
+			(email_id, brand)
+			for email_id, (_, growthx_only) in sorted(gallery.SAMPLES.items())
+			for brand in _brands_of(growthx_only)
+		]
+		cases = {
+			"growthx only": ({"brand": "growthx"}, [case for case in every if case[1] == "growthx"]),
+			"tbo only": ({"brand": "tbo"}, [case for case in every if case[1] == "tbo"]),
+			"some emails": (
+				{"ids": ["support-new-ticket", "core-direct-invite"]},
+				[
+					("core-direct-invite", "growthx"),
+					("core-direct-invite", "tbo"),
+					("support-new-ticket", "growthx"),
+				],
+			),
+			"some emails in one brand": (
+				{"ids": ("core-direct-invite", "support-new-ticket"), "brand": "tbo"},
+				[("core-direct-invite", "tbo")],
+			),
+			"one email id as text": (
+				{"ids": "core-password-reset"},
+				[("core-password-reset", "growthx"), ("core-password-reset", "tbo")],
+			),
+			"a GrowthX-only email in tbo": ({"ids": ["support-new-ticket"], "brand": "tbo"}, []),
+			"no filter": ({}, every),
+		}
+		self.assertTrue(cases["tbo only"][1])
+		self.assertLess(len(cases["tbo only"][1]), len(cases["growthx only"][1]))
+		for label, (filters, expected) in cases.items():
+			with self.subTest(label), patch.object(layout, "send") as send:
+				self.assertEqual(gallery.send_demo("demo@example.com", **filters), expected)
+				self.assertEqual(
+					[(call.args[0], call.args[2], call.kwargs) for call in send.call_args_list],
+					[(brand, ["demo@example.com"], {"reply_to": None}) for _, brand in expected],
+				)
+				for call, (email_id, brand) in zip(send.call_args_list, expected, strict=True):
+					builder, _ = gallery.SAMPLES[email_id]
+					self.assertEqual(call.args[1].subject, f"[Demo] {builder(brand).subject}")
+
+		# A filter really queues only what it picked.
+		before = self._queue_names()
+		sent = gallery.send_demo("demo@example.com", ids=["core-direct-invite"], brand="tbo")
+		self.assertEqual(sent, [("core-direct-invite", "tbo")])
+		self.assertEqual(len(self._queued(before)), 1)
+
+		for filters in ({"brand": "gx"}, {"brand": ""}, {"ids": ["core-direct-invite", "no-such-email"]}):
+			with self.subTest(filters), patch.object(layout, "send") as send:
+				with self.assertRaises(ValueError):
+					gallery.send_demo("demo@example.com", **filters)
+				send.assert_not_called()
 
 
 class TestFormats(IntegrationTestCase):

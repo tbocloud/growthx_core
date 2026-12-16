@@ -7,6 +7,9 @@ shown in GrowthX only. Add the module to MODULES.
 
     bench --site <site> execute growthx_core.emails.gallery.build --kwargs "{'out': '/path/to/gallery'}"
     bench --site <test site> execute growthx_core.emails.gallery.send_demo --kwargs "{'to': 'inbox@example.com'}"
+
+send_demo can send fewer: only one brand's emails, only some email ids, or both, e.g.
+    --kwargs "{'to': 'inbox@example.com', 'brand': 'growthx', 'ids': ['core-direct-invite', 'core-payment-link']}"
 """
 
 import html
@@ -89,16 +92,30 @@ def build(out: str) -> str:
 	return index
 
 
-def send_demo(to: str) -> int:
-	"""Queue every sample, in each brand it has, to the one address `to`, with "[Demo] " before the subject and
-	reply_to=None. For a test inbox, from a test site only. Returns the number of emails queued."""
+def send_demo(to: str, brand: str | None = None, ids=None) -> list[tuple[str, str]]:
+	"""Queue the samples, in each brand they have, to the one address `to`, with "[Demo] " before the subject and
+	reply_to=None. For a test inbox, from a test site only. With no filter, every sample. `brand` ("growthx" or
+	"tbo") sends only that brand's emails; `ids` (email ids, or one id) only those emails. A wrong brand or an
+	unknown id sends nothing (ValueError). Returns what was queued: (email id, brand) for each email."""
 	load()
-	count = 0
-	for _, brand, builder in _cases():
-		email = builder(brand)
-		layout.send(brand, replace(email, subject=f"[Demo] {email.subject}"), [to], reply_to=None)
-		count += 1
-	return count
+	if brand is not None and brand not in brands.BRANDS:
+		raise ValueError(f"brand must be one of {', '.join(brands.BRANDS)}, not {brand!r}")
+	if ids is not None:
+		ids = {ids} if isinstance(ids, str) else set(ids)
+		unknown = sorted(ids - set(SAMPLES))
+		if unknown:
+			raise ValueError(f"no gallery sample for {', '.join(unknown)}")
+	picked = [
+		(email_id, case_brand, builder)
+		for email_id, case_brand, builder in _cases()
+		if (brand is None or case_brand == brand) and (ids is None or email_id in ids)
+	]
+	sent = []
+	for email_id, case_brand, builder in picked:
+		email = builder(case_brand)
+		layout.send(case_brand, replace(email, subject=f"[Demo] {email.subject}"), [to], reply_to=None)
+		sent.append((email_id, case_brand))
+	return sent
 
 
 @sample("layout-demo")
