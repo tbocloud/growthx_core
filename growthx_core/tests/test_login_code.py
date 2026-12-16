@@ -1,0 +1,261 @@
+"""Content editors (the /content portal) sign in with a password and then a code from their
+authenticator app: the same secret as desk two-factor. Everyone else signs in as before.
+
+`frappe.twofactor.get_otpsecret_for_` commits when it creates a secret, so a signed-in test user
+outlives the test's rollback: `remove_users` deletes it afterwards (Frappe refuses new users after
+60 in an hour). The test site has no outgoing email account, so `frappe.sendmail` is patched and
+the setup email is checked through its arguments."""
+
+import hashlib
+import io
+import json
+import time
+import uuid
+from contextlib import redirect_stdout
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+import frappe
+import frappe.twofactor
+import pyotp
+from frappe.tests import IntegrationTestCase
+from frappe.utils.password import update_password
+
+from growthx_core import tokens
+from growthx_core.api.v1 import auth
+
+EDITOR_ROLE = "GrowthX Content Editor"
+PASSWORD = "Long-Enough-Pass-91"
+WRONG_CODE_MESSAGE = "That code isn't right. Check your authenticator app and try again."
+EXPIRED_MESSAGE = "Your sign-in timed out. Please log in again."
+
+
+def _call(fn, **data):
+	frappe.local.form_dict = frappe._dict(data)
+	frappe.local.request = None
+	response = fn()
+	return response.status_code, json.loads(response.get_data())
+
+
+def _shown(body: dict):
+	"""What a failing assertion may print: the error, or only the keys (never tokens or tickets)."""
+	return body.get("error") or sorted(body)
+
+
+def _code(user: str) -> str:
+	return pyotp.TOTP(frappe.twofactor.get_otpsecret_for_(user)).now()
+
+
+def _wrong_code(user: str) -> str:
+	"""A well-formed code that isn't valid now, 30 s ago or 30 s ahead."""
+	totp = pyotp.TOTP(frappe.twofactor.get_otpsecret_for_(user))
+	now = time.time()
+	valid = {totp.at(now + drift) for drift in (-30, 0, 30)}
+	return next(c for c in (f"{d}" * 6 for d in range(10)) if c not in valid)
+
+
+def _ticket_key(ticket: str) -> str:
+	return "gx_login_code:" + hashlib.sha256(ticket.encode()).hexdigest()
+
+
+def sign_in(email: str, password: str = PASSWORD) -> tuple[int, dict]:
+	"""Sign in as the portal does: the password, then the authenticator code when Core asks for one."""
+	frappe.set_user("Guest")
+	with patch.object(frappe, "sendmail"):  # the setup email; test sites have no email account
+		status, body = _call(auth.login, email=email, password=password)
+	if status != 202:
+		return status, body
+	return _call(auth.login_code, ticket=body["ticket"], code=_code(email))
+
+
+def remove_users(emails: list[str]):
+	"""Delete test users, and their two-factor secrets, that a sign-in committed."""
+	for email in emails:
+		frappe.delete_doc("User", email, force=True, ignore_permissions=True, delete_permanently=True)
+		for suffix in ("_otpsecret", "_otplogin"):
+			frappe.twofactor.clear_default(email + suffix)
+	frappe.db.commit()
+
+
+class TestLoginCode(IntegrationTestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		frappe.local.gx_token = None
+		self.email = self._user(EDITOR_ROLE)
+		sendmail = patch.object(frappe, "sendmail")
+		self.sendmail = sendmail.start()
+		self.addCleanup(sendmail.stop)
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.local.gx_token = None
+		frappe.local.request = None
+		frappe.db.rollback()
+
+	def _user(self, *roles):
+		frappe.set_user("Administrator")
+		email = f"gx-code-{uuid.uuid4().hex[:8]}@example.com"
+		user = frappe.get_doc(
+			{"doctype": "User", "email": email, "first_name": "Sree", "send_welcome_email": 0}
+		).insert(ignore_permissions=True)
+		user.add_roles(*roles)
+		update_password(email, PASSWORD)
+		self.addCleanup(remove_users, [email])  # after tearDown's rollback
+		return email
+
+	def _login(self, email=None):
+		frappe.set_user("Guest")
+		return _call(auth.login, email=email or self.email, password=PASSWORD, client="web")
+
+	def _ticket(self, email=None):
+		status, body = self._login(email)
+		self.assertEqual(status, 202, _shown(body))
+		return body["ticket"]
+
+	def _send_code(self, ticket, code):
+		frappe.set_user("Guest")
+		return _call(auth.login_code, ticket=ticket, code=code, client="web")
+
+	def _assert_error(self, result, status, code, message=None):
+		self.assertEqual(result[0], status, _shown(result[1]))
+		self.assertEqual(result[1]["error"]["code"], code)
+		if message:
+			self.assertEqual(result[1]["error"]["message"], message)
+
+	# ---------------------------------------------------------------- step one
+
+	def test_editor_login_asks_for_a_code(self):
+		status, body = self._login()
+		self.assertEqual(status, 202, _shown(body))
+		self.assertEqual(set(body), {"codeRequired", "ticket", "enrolled", "expiresAt"})
+		self.assertIs(body["codeRequired"], True)
+		self.assertGreaterEqual(len(body["ticket"]), 40)
+		expires = datetime.strptime(body["expiresAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+		self.assertAlmostEqual((expires - datetime.now(UTC)).total_seconds(), 600, delta=10)
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+
+	def test_admin_customer_and_admin_editor_log_in_as_before(self):
+		for roles in (("GrowthX Admin",), ("GrowthX Customer",), ("GrowthX Admin", EDITOR_ROLE)):
+			email = self._user(*roles)
+			status, body = self._login(email)
+			self.assertEqual(status, 200, (roles, _shown(body)))
+			self.assertTrue(body["accessToken"], roles)
+
+	def test_unenrolled_editor_gets_the_setup_email(self):
+		status, body = self._login()
+		self.assertEqual(status, 202, _shown(body))
+		self.assertIs(body["enrolled"], False)
+		self.sendmail.assert_called_once()
+		sent = self.sendmail.call_args.kwargs
+		self.assertEqual(sent["recipients"], self.email)
+		self.assertTrue(sent["subject"].startswith("One Time Password (OTP) Registration Code"))
+		self.assertIn("/qrcode?k=", sent["message"])  # the QR code comes by email only
+		text = json.dumps(body)
+		for secret_part in ("otpauth://", "/qrcode", frappe.twofactor.get_otpsecret_for_(self.email)):
+			self.assertNotIn(secret_part, text)
+
+	def test_enrolled_editor_gets_no_email(self):
+		frappe.twofactor.get_otpsecret_for_(self.email)
+		frappe.twofactor.set_default(self.email + "_otplogin", 1)
+		status, body = self._login()
+		self.assertEqual(status, 202, _shown(body))
+		self.assertIs(body["enrolled"], True)
+		self.sendmail.assert_not_called()
+
+	# ---------------------------------------------------------------- step two
+
+	def test_right_code_signs_in_and_enrols(self):
+		ticket = self._ticket()
+		self.assertFalse(frappe.twofactor.get_default(self.email + "_otplogin"))
+		status, body = self._send_code(ticket, _code(self.email))
+		self.assertEqual(status, 200, _shown(body))
+		self.assertEqual(set(body), {"accessToken", "expiresAt", "refreshToken", "refreshExpiresAt", "user"})
+		self.assertEqual(body["user"]["role"], "content_editor")
+		self.assertEqual(body["user"]["email"], self.email)
+		self.assertTrue(frappe.twofactor.get_default(self.email + "_otplogin"))
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email, "status": "Active"}), 1)
+
+	def test_desk_secret_is_reused(self):
+		secret = frappe.twofactor.get_otpsecret_for_(self.email)  # as desk creates it
+		ticket = self._ticket()
+		status, body = self._send_code(ticket, pyotp.TOTP(secret).now())
+		self.assertEqual(status, 200, _shown(body))
+		self.assertEqual(frappe.twofactor.get_otpsecret_for_(self.email), secret)
+
+	def test_wrong_code(self):
+		ticket = self._ticket()
+		result = self._send_code(ticket, _wrong_code(self.email))
+		self._assert_error(result, 401, "invalid_code", WRONG_CODE_MESSAGE)
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+		# The ticket survives a wrong code.
+		self.assertEqual(self._send_code(ticket, _code(self.email))[0], 200)
+
+	def test_five_wrong_codes_end_the_ticket(self):
+		ticket = self._ticket()
+		for _ in range(5):
+			self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+		result = self._send_code(ticket, _code(self.email))
+		self._assert_error(result, 401, "code_expired", EXPIRED_MESSAGE)
+
+	def test_ticket_is_single_use(self):
+		ticket = self._ticket()
+		self.assertEqual(self._send_code(ticket, _code(self.email))[0], 200)
+		self._assert_error(self._send_code(ticket, _code(self.email)), 401, "code_expired", EXPIRED_MESSAGE)
+
+	def test_unknown_ticket(self):
+		self._ticket()
+		result = self._send_code("not-a-ticket", _code(self.email))
+		self._assert_error(result, 401, "code_expired", EXPIRED_MESSAGE)
+
+	def test_expired_ticket(self):
+		ticket = self._ticket()
+		key = _ticket_key(ticket)
+		self.assertIsNone(frappe.cache.get_value("gx_login_code:" + ticket))  # stored as its hash only
+		self.assertEqual(frappe.cache.get_value(key), {"user": self.email, "attempts": 0})
+		self.assertAlmostEqual(frappe.cache.ttl(frappe.cache.make_key(key)), 600, delta=10)
+		frappe.cache.delete_value(key)  # what Redis does after 600 s
+		self._assert_error(self._send_code(ticket, _code(self.email)), 401, "code_expired", EXPIRED_MESSAGE)
+
+	def test_disabled_or_switched_off_between_steps(self):
+		ticket = self._ticket()
+		frappe.db.set_value("User", self.email, "enabled", 0)
+		self._assert_error(self._send_code(ticket, _code(self.email)), 401, "code_expired", EXPIRED_MESSAGE)
+
+		frappe.db.set_value("User", self.email, "enabled", 1)
+		ticket = self._ticket()
+		with patch.dict(frappe.conf, {"growthx_content_portal_login": 0}):
+			result = self._send_code(ticket, _code(self.email))
+		self._assert_error(result, 401, "code_expired", EXPIRED_MESSAGE)
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+
+	def test_malformed_code(self):
+		ticket = self._ticket()
+		for code in ("12345", "abcdef", "1234567", "١٢٣٤٥٦", 123456, None):
+			status, body = self._send_code(ticket, code)
+			self.assertEqual(status, 422, (code, _shown(body)))
+			self.assertIn("code", body["error"]["fields"], code)
+		# A malformed code never uses up an attempt.
+		self.assertEqual(frappe.cache.get_value(_ticket_key(ticket))["attempts"], 0)
+		self.assertEqual(self._send_code(ticket, _code(self.email))[0], 200)
+
+	# ---------------------------------------------------------------- go-live
+
+	def test_patch_ends_editor_sessions_only(self):
+		from growthx_core.patches.v1 import end_editor_password_sessions
+
+		admin_editor = self._user("GrowthX Admin", EDITOR_ROLE)
+		disabled_editor = self._user(EDITOR_ROLE)
+		for user in (self.email, admin_editor, disabled_editor):
+			tokens.issue(user)
+			tokens.issue(user)
+		frappe.db.set_value("User", disabled_editor, "enabled", 0)
+
+		out = io.StringIO()
+		with redirect_stdout(out):
+			end_editor_password_sessions.execute()
+
+		for user in (self.email, disabled_editor):
+			self.assertEqual(frappe.db.count("GX Auth Token", {"user": user, "status": "Active"}), 0)
+			self.assertEqual(frappe.db.count("GX Auth Token", {"user": user, "status": "Revoked"}), 2)
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": admin_editor, "status": "Active"}), 2)
+		self.assertNotIn("@", out.getvalue())  # the count only, never who

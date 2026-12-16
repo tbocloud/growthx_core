@@ -288,20 +288,24 @@ class TestContentEditorTwoFactor(IntegrationTestCase):
 		self.assertFalse(two_factor_is_enabled(self._user("GrowthX Admin")))
 
 	def test_api_login_only_while_portal_sign_in_is_on(self):
-		# Portal sign-in is password-only by decision (DevOps, 6 Nov 2026); turning it off is the way
-		# back to "desk with two-factor only". Details in test_content_editor_login.
+		# Portal sign-in asks for an authenticator code after the password (202); turning it off is the
+		# way back to "desk with two-factor only". Details in test_content_editor_login and
+		# test_login_code.
 		from frappe.utils.password import update_password
 
 		from growthx_core.api.v1 import auth
+		from growthx_core.tests.test_login_code import remove_users
 
 		email = self._user(EDITOR_ROLE)
+		self.addCleanup(remove_users, [email])  # the code step commits the user (two-factor secret)
 		update_password(email, "Long-Enough-Pass-91")
 		frappe.set_user("Guest")
 		frappe.local.request = None
 		frappe.local.form_dict = frappe._dict({"email": email, "password": "Long-Enough-Pass-91"})
-		self.assertEqual(auth.login().status_code, 200)
+		with patch.object(frappe, "sendmail"):  # the authenticator setup email
+			self.assertEqual(auth.login().status_code, 202)
 		with patch.dict(frappe.conf, {"growthx_content_portal_login": 0}):
-			self.assertEqual(auth.login().status_code, 401)  # last: a refusal rolls back the test user
+			self.assertEqual(auth.login().status_code, 401)
 
 
 class TestStoredAsTyped(IntegrationTestCase):

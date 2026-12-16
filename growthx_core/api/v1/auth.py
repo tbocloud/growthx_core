@@ -17,6 +17,7 @@ from growthx_core import (
 	social_signup,
 	tokens,
 )
+from growthx_core import login_code as login_codes
 from growthx_core.api.v1 import _serializers as s
 from growthx_core.api.v1._core import (
 	ApiError,
@@ -107,8 +108,25 @@ def login():
 	except frappe.AuthenticationError:
 		raise ApiError(401, "invalid_credentials", "The email or password is incorrect.")
 
+	if tokens.content_editor_only(user):
+		# The /content portal: an authenticator-app code comes next (`login_code`), always.
+		return 202, login_codes.start(user)
 	pair = tokens.issue(user, _client(data))
 	return s.auth_session(pair, user)
+
+
+@endpoint(methods=("POST",), auth=False, rate_limit=RateLimit(20, 15 * 60))
+def login_code():
+	"""A content editor's second step: the ticket from `login` and the code from their authenticator
+	app. Logged in as by a password login (200)."""
+	data = body()
+	client = _client(data)
+	ticket = get_str(data, "ticket", required=True, max_length=100, label="Ticket")
+	user = login_codes.verify(ticket, data.get("code"))
+	if not _with_growthx_role(user, editors=True):
+		# Disabled, or portal sign-in switched off, since the password step.
+		raise ApiError(401, "code_expired", "Your sign-in timed out. Please log in again.")
+	return s.auth_session(tokens.issue(user, client), user)
 
 
 def _social_login(identity: dict, data):

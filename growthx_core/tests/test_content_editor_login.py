@@ -1,5 +1,6 @@
-"""Content editors sign in through auth.login (the /content portal). Their token reaches only the
-content endpoints and their own account; `growthx_content_portal_login: 0` turns it all off."""
+"""Content editors sign in through auth.login and auth.login_code (the /content portal; the code
+step is in test_login_code). Their token reaches only the content endpoints and their own account;
+`growthx_content_portal_login: 0` turns it all off."""
 
 import json
 import uuid
@@ -10,6 +11,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils.password import update_password
 
 from growthx_core.api.v1 import _core, admin, auth, customer
+from growthx_core.tests.test_login_code import remove_users, sign_in
 
 EDITOR_ROLE = "GrowthX Content Editor"
 PASSWORD = "Long-Enough-Pass-91"
@@ -40,11 +42,11 @@ class TestContentEditorLogin(IntegrationTestCase):
 		).insert(ignore_permissions=True)
 		user.add_roles(*roles)
 		update_password(email, PASSWORD)
+		self.addCleanup(remove_users, [email])  # signing in commits the user (two-factor secret)
 		return email
 
 	def _login(self, email=None):
-		frappe.set_user("Guest")
-		return _call(auth.login, email=email or self.email, password=PASSWORD)
+		return sign_in(email or self.email, PASSWORD)
 
 	def _as(self, email):
 		frappe.set_user(email)
