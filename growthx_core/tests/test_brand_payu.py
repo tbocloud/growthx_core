@@ -681,6 +681,41 @@ class TestBrandPayU(IntegrationTestCase):
 		)
 		self.assertEqual(overrides(attempt_data(payment_request)), {})
 
+	def test_a_receipt_that_fails_to_build_keeps_the_brand(self):
+		"""Building the receipt fails (layout.render or layout.images raise, e.g. a DB error or a missing image
+		file; or the receipt's values can't be gathered). The hook doesn't raise: it returns the brand's keys
+		without the email, so frappe_payu sends its own receipt with them. A tbo customer still gets Team Back
+		Office's sender, branding and print format, never GrowthX's; growthx gets what it gets without the new
+		email (replies to its support inbox). The cause is in the Error Log, named by the invoice."""
+		brand_keys = {"tbo": TBO_RECEIPT, "growthx": {"reply_to": INBOX["growthx"]}}
+		requests = {
+			"tbo": self._payment_request(self._account("tbo-broken", DIRECT)),
+			"growthx": self._payment_request(self._account("growthx-broken", APP)),
+		}
+		self._attempt()
+		failures = {
+			"layout.render": patch.object(layout, "render", side_effect=frappe.db.InternalError("lost")),
+			"layout.images": patch.object(layout, "images", side_effect=FileNotFoundError("logo.png")),
+			"_receipt": patch.object(payu_brand, "_receipt", side_effect=KeyError("one_week")),
+		}
+		for where, failure in failures.items():
+			for brand, payment_request in requests.items():
+				invoice = self._invoice(payment_request)
+				self.assertEqual(self._brand(invoice), brand)
+				title = f"GrowthX: could not build the PayU receipt for {invoice}"
+				logged = frappe.db.count("Error Log", {"method": title})
+				with self.subTest(where=where, brand=brand), failure:
+					result = overrides(attempt_data(payment_request))
+					self.assertEqual(result, brand_keys[brand])
+					self.assertNotIn("message_html", result)
+					self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 1)
+
+		# Built as usual once nothing fails.
+		for brand, payment_request in requests.items():
+			self.assertReceipt(
+				overrides(attempt_data(payment_request)), brand, self._invoice(payment_request)
+			)
+
 
 class TestReceiptBuilder(IntegrationTestCase):
 	"""emails.billing.payu_payment_receipt against the copy deck, with its gallery sample values, in both brands

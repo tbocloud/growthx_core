@@ -15,6 +15,11 @@ outgoing Email Account).
 
 Any other payment (a reference that isn't a Core invoice's Payment Request) gets {}: frappe_payu's own receipt
 as before. The function never raises for an unexpected reference. frappe_payu is never imported.
+
+If the receipt can't be built (any error in gathering its values or rendering it), the hook still returns
+the brand's keys, without subject, message_html and inline_images, and logs the cause named by the invoice:
+frappe_payu then sends its own receipt with them, so a tbo customer keeps Team Back Office's sender, branding
+and print format. growthx's are then only the replies to its support inbox.
 """
 
 import html
@@ -50,30 +55,42 @@ MODE_LABELS = {
 
 
 def confirmation_overrides(attempt_name: str, data: dict) -> dict:
-	"""What frappe_payu changes in this payment attempt's receipt (see the module docstring)."""
+	"""What frappe_payu changes in this payment attempt's receipt (see the module docstring). If the receipt
+	can't be built, the brand's keys alone (logged, named by the invoice): frappe_payu then sends its own
+	receipt with them, so a tbo customer still gets Team Back Office's, never GrowthX's."""
 	invoice = _invoice(data)
 	if not invoice:
 		return {}
 	brand = tax_invoice.issued_brand(invoice.name)
-	email = _receipt(brand, invoice, attempt_name, data)
-	overrides = {
-		"subject": email.subject,
-		"message_html": layout.render(brand, email),
-		"inline_images": layout.images(brand),
-		"reply_to": brands.settings(brand).support_email,
-	}
-	if brand == "tbo":
+	overrides = _brand_keys(brand)
+	try:
+		email = _receipt(brand, invoice, attempt_name, data)
 		overrides.update(
 			{
-				**brands.mail_kwargs("tbo"),  # sender, and replies to the support inbox
-				"company": "Team Back Office",
-				"footer_html": "Team Back Office · https://teambackoffice.com",  # the TBO Email Account's footer line
-				"email_logo": brands.settings("tbo").logo_url,
-				"brand_color": "#17667f",
-				"print_format": brands.TBO_PRINT_FORMAT,
+				"subject": email.subject,
+				"message_html": layout.render(brand, email),
+				"inline_images": layout.images(brand),
 			}
 		)
+	except Exception:
+		frappe.log_error(title=f"GrowthX: could not build the PayU receipt for {invoice.name}")
 	return overrides
+
+
+def _brand_keys(brand: str) -> dict:
+	"""The receipt's keys that come from the brand, with or without the new email: replies to the brand's
+	support inbox; for tbo also Team Back Office's sender, name, footer (so PayU Settings' GrowthX footer note
+	doesn't show), logo, colour and print format."""
+	if brand != "tbo":
+		return {"reply_to": brands.settings(brand).support_email}
+	return {
+		**brands.mail_kwargs("tbo"),  # sender, and replies to the support inbox
+		"company": "Team Back Office",
+		"footer_html": "Team Back Office · https://teambackoffice.com",  # the TBO Email Account's footer line
+		"email_logo": brands.settings("tbo").logo_url,
+		"brand_color": "#17667f",
+		"print_format": brands.TBO_PRINT_FORMAT,
+	}
 
 
 def _invoice(data):
