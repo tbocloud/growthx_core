@@ -118,7 +118,10 @@ class TestWebsitePostDoctype(IntegrationTestCase):
 		self.assertEqual(frappe.db.get_value("Role", EDITOR_ROLE, "desk_access"), 1)
 		perms = frappe.get_all("DocPerm", {"role": EDITOR_ROLE}, pluck="parent")
 		perms += frappe.get_all("Custom DocPerm", {"role": EDITOR_ROLE}, pluck="parent")
-		self.assertEqual(sorted(set(perms)), ["GX Content Page", "GX Content Site", "GX Website Post"])
+		self.assertEqual(
+			sorted(set(perms)),
+			["GX Content Page", "GX Content Site", "GX Page Text", "GX Page Text Version", "GX Website Post"],
+		)
 		email = f"gx-editor-{uuid.uuid4().hex[:8]}@example.com"
 		user = frappe.get_doc(
 			{"doctype": "User", "email": email, "first_name": "Editor", "send_welcome_email": 0}
@@ -126,6 +129,10 @@ class TestWebsitePostDoctype(IntegrationTestCase):
 		user.add_roles(EDITOR_ROLE)
 		frappe.set_user(email)
 		self.assertTrue(frappe.has_permission("GX Website Post", "create"))
+		for doctype in ("GX Page Text", "GX Page Text Version"):  # writes go through the admin API only
+			self.assertTrue(frappe.has_permission(doctype, "read"), doctype)
+			for ptype in ("create", "write", "delete"):
+				self.assertFalse(frappe.has_permission(doctype, ptype), f"{doctype} {ptype}")
 		for doctype in ("GX Account", "GX Contact Request", "GX Plan", "GX Audit Log"):
 			self.assertFalse(frappe.has_permission(doctype, "read"), doctype)
 

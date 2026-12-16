@@ -1,0 +1,124 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "format:GXT-{#####}",
+ "creation": "2026-12-15 12:00:00.000000",
+ "description": "Editable text for one page of a product site, or _shared for text on every page: the draft and the published text.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "fields": [
+  {
+   "fieldname": "site",
+   "fieldtype": "Select",
+   "label": "Site",
+   "reqd": 1,
+   "options": "growthx\nprintagx\nwillpex\nbillax\nphoebix\nstayvex",
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "path",
+   "fieldtype": "Data",
+   "label": "Path",
+   "reqd": 1,
+   "length": 200,
+   "in_list_view": 1,
+   "search_index": 1,
+   "description": "e.g. /pricing, or _shared for text on every page. Not under /blog/."
+  },
+  {
+   "fieldname": "site_path",
+   "fieldtype": "Data",
+   "label": "Site and Path",
+   "length": 220,
+   "unique": 1,
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "draft",
+   "fieldtype": "Code",
+   "label": "Draft",
+   "options": "JSON",
+   "ignore_xss_filter": 1
+  },
+  {
+   "fieldname": "published",
+   "fieldtype": "Code",
+   "label": "Published",
+   "options": "JSON",
+   "ignore_xss_filter": 1
+  },
+  {
+   "fieldname": "draft_updated_at",
+   "fieldtype": "Datetime",
+   "label": "Draft Updated At"
+  },
+  {
+   "fieldname": "draft_updated_by",
+   "fieldtype": "Link",
+   "label": "Draft Updated By",
+   "options": "User"
+  },
+  {
+   "fieldname": "published_at",
+   "fieldtype": "Datetime",
+   "label": "Published At"
+  },
+  {
+   "fieldname": "published_by",
+   "fieldtype": "Link",
+   "label": "Published By",
+   "options": "User"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "istable": 0,
+ "links": [],
+ "modified": "2026-12-15 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "GrowthX Core",
+ "name": "GX Page Text",
+ "naming_rule": "Expression",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "GrowthX Admin"
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "GrowthX Content Editor"
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "path",
+ "track_changes": 0,
+ "field_order": [
+  "site",
+  "path",
+  "site_path",
+  "draft",
+  "published",
+  "draft_updated_at",
+  "draft_updated_by",
+  "published_at",
+  "published_by"
+ ]
+}
