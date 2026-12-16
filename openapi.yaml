@@ -1545,6 +1545,8 @@ paths:
           adds a note to it) and a line in the account's history in Admin (`delete_needs_support`, naming the
           ticket). The ticket shows in the customer's own tickets; the team's note is internal. No Error Log:
           a request is the normal path. The team closes the account with `admin.close_customer`.
+        - `payment_in_progress`: the account was busy (a payment being applied, or the renewal job: a lock
+          wait that timed out or a deadlock). Nothing is recorded but an Error Log. Try again in a few minutes.
         - `idempotency_conflict`: the Idempotency-Key was used with a different body. Nothing is recorded.
       operationId: deleteCustomerAccount
       x-phase: 2
@@ -1565,7 +1567,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "409":
-          description: "`needs_support` (always: the request is recorded as a support ticket and an audit line; see above) or `idempotency_conflict`; the account isn't closed"
+          description: "`needs_support` (always: the request is recorded as a support ticket and an audit line; see above), `payment_in_progress` (the account was busy; try again in a few minutes) or `idempotency_conflict`; the account isn't closed"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3329,6 +3331,11 @@ paths:
         `fields.confirm`. On a 409 nothing has changed:
         - `already_closed`: the customer can't sign in, no subscription is left that isn't canceled, and every
           site is archived.
+        - `sites_not_closable`: a site must not be archived yet, the same checks as `admin.terminate_tenant`.
+          The message names each one ("Can't close this account yet: ..."): a site still being set up (wait
+          for it to finish), or an ERPNext Direct (imported) site that is switched off, suspended or not yet
+          switched back on by the hosting platform. Archived, it would leave the platform's list and stay off
+          for good: switch it back on first (Give extra days or Reactivate), then close.
         - `payment_in_progress`: a PayU payment may still go through in minutes (an attempt Queued under 30
           minutes old), or the request clashed with a payment being applied or the renewal job (an Error Log
           is written). Try again in a few minutes.
@@ -3366,7 +3373,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: "`already_closed`, `payment_in_progress` (try again in a few minutes) or `needs_attention` (an open checkout to look at first; the message says which); nothing has changed"
+          description: "`already_closed`, `sites_not_closable` (a site to wait for or switch back on first; the message names each), `payment_in_progress` (try again in a few minutes) or `needs_attention` (an open checkout to look at first; the message says which); nothing has changed"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }

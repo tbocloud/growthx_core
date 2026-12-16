@@ -2597,6 +2597,35 @@ class TestReactivatedEmail(RenewalsCase):
 		email = self.assertOneEmail(account, tenant)
 		self.assertIn("Active until: 5 Jan 2027", email["lines"])  # the extra days' end
 
+	def test_extra_days_on_a_paused_trial_say_trial(self):
+		"""Give extra days for a trial the job paused: back into the trial (the copy deck's variant), "Trial
+		ends" the extra days' end."""
+		account, sub, tenant = self._suspended("trialing", trial_ends_at="2026-12-20 12:00:00")
+		frappe.db.set_value(
+			"GX Subscription",
+			sub.name,
+			{
+				"status": "suspended",
+				"suspended_by": "billing",
+				"suspended_at": "2026-12-21 10:00:00",
+				"notified_stages": "-3,-1,0",
+				"final_warning_on": "2026-12-19",
+			},
+		)
+		status, body = self._at(
+			"2026-12-26 10:00:00", admin.extend_grace, {"id": sub.name, "until": "2026-12-30"}
+		)
+		self.assertEqual(status, 200, body)
+		self.assertEqual((self._status(sub), self._status(tenant)), ("trialing", "ready"))
+		email = self.assertOneEmail(account, tenant)
+		self.assertIn(
+			f"Your GrowthX trial for {self._site(tenant)} is active again, and your site is running. Your data is"
+			" just as you left it.",
+			email["lines"],
+		)
+		self.assertIn("Trial ends: 30 Dec 2026", email["lines"])
+		self.assertFalse([line for line in email["lines"] if line.startswith("Active until")])
+
 	def test_reactivate_emails_each_suspended_site(self):
 		account, _first, first_site = self._customer("provisioned", "active", current_period_end="2027-01-20")
 		_, _second, second_site = self._customer(

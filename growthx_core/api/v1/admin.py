@@ -714,16 +714,17 @@ def terminate_tenant():
 		details = _stop_billing(tenant, account, "already archived; billing stopped")
 		audit("tenant.terminate", "GX Tenant", tenant.name, details)
 		return s.admin_tenant_detail(frappe.get_doc("GX Tenant", tenant.name))
-	if tenant.status in ("requested", "provisioning"):
+	blocker = runner.archive_blocker(tenant)  # the same checks as closing a whole account
+	if blocker == "setting_up":
 		raise ApiError(409, "invalid_transition", "This site is still being set up. Wait for it to finish.")
-	if tenant.origin == "imported" and tenant.status == "suspended":
+	if blocker == "suspended":
 		# Once archived it leaves the Press-side job's list, so nothing would ever switch the site back on.
 		raise ApiError(
 			409,
 			"site_suspended",
 			"Reactivate or give extra days first, so the site is running again before billing ends.",
 		)
-	if tenant.origin == "imported" and (tenant.sync_status or "").strip().lower() in SYNC_STILL_OFF:
+	if blocker == "still_off":
 		# Running again in Core (reactivated, extra days), but the Press-side job hasn't switched it back on
 		# yet (Ruling 20): archived now, it would leave the job's list and stay off. No report yet: not blocked.
 		raise ApiError(
@@ -783,8 +784,6 @@ MAX_GRACE_DAYS = 60
 # Sync states that need an admin: the Press-side job's report (the site wasn't found, was held back, or failed),
 # or Core's own matching (site_sync: no longer on the platform's list; another tenant already is that site).
 SYNC_PROBLEMS = ("Not found", "Not on platform", "held", "error", "Duplicate")
-# Sync states (lower-cased) meaning the site may still be switched off on Press: terminate waits (Ruling 20).
-SYNC_STILL_OFF = ("suspended", "held")
 
 
 def _renewal_item(sub, tenant, accounts_by_id: dict, plan_names: dict, job) -> dict:

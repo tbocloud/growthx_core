@@ -23,6 +23,9 @@ CUSTOMER_PRIORITIES = ("low", "normal", "high")  # urgent is the team's call
 STATUSES = ("open", "pending_customer", "resolved", "closed")
 SUBJECT_MAX = 140
 BODY_MAX = 5000
+# The support ticket a customer's request to close their account opens (customer.delete_account, one open per
+# account); the team's closing (billing/closing.py) adds a note to it.
+DELETION_TICKET_SUBJECT = "Close my account"
 
 # status -> statuses the team may move it to
 TRANSITIONS = {
@@ -44,6 +47,19 @@ def support_inbox(brand: str = "growthx") -> str:
 def one_line(value) -> str:
 	"""Collapse line breaks and runs of whitespace: text in an email header must not span lines."""
 	return " ".join((value or "").split())
+
+
+def open_closure_ticket(account_name: str) -> str | None:
+	"""The account's open "Close my account" ticket (customer.delete_account opens it), if there is one."""
+	return frappe.db.get_value(
+		"GX Support Ticket",
+		{
+			"account": account_name,
+			"category": "billing",
+			"subject": DELETION_TICKET_SUBJECT,
+			"status": ("in", ("open", "pending_customer")),
+		},
+	)
 
 
 def locked(ticket_id: str):

@@ -615,8 +615,8 @@ class TestCheckoutPayU(IntegrationTestCase):
 				admin.close_customer, {k: v for k, v in data.items() if v is not None}, real_rollback=True
 			)
 
-	def _site(self, name="gx-close-test.example.com") -> str:
-		"""A ready site of the account's, on Press."""
+	def _site(self, name="gx-close-test.example.com", **values) -> str:
+		"""A site of the account's on Press, ready unless `values` say otherwise."""
 		return (
 			frappe.get_doc(
 				{
@@ -626,6 +626,7 @@ class TestCheckoutPayU(IntegrationTestCase):
 					"status": "ready",
 					"press_site_id": name,
 					"site_url": f"https://{name}",
+					**values,
 				}
 			)
 			.insert(ignore_permissions=True)
@@ -869,6 +870,93 @@ class TestCheckoutPayU(IntegrationTestCase):
 			self._close_line(),
 			f"Asked by phone (subscriptions canceled: none; sites archived: {second})",
 		)
+
+	def test_a_busy_account_asks_the_customer_to_try_again(self):
+		"""Taking the account lock timed out or deadlocked (a payment being applied, or the renewal job, which
+		holds it through its Press calls): 409 payment_in_progress, not a 500. Nothing is recorded but a deferred
+		Error Log (it survives the rollback), so a clash that keeps coming back shows."""
+		for error in (
+			frappe.QueryTimeoutError("Lock wait timeout exceeded; try restarting transaction"),
+			frappe.QueryDeadlockError("Deadlock found when trying to get lock"),
+		):
+			with self.subTest(type(error).__name__):
+				with (
+					patch.object(customer_api, "lock_account", side_effect=error),
+					patch.object(frappe, "log_error") as log_error,
+				):
+					status, res = self._delete_account()
+				self.assertEqual((status, res["error"]["code"]), (409, "payment_in_progress"), res)
+				self.assertEqual(self._support_tickets(), [])
+				self.assertIsNone(self._support_line())
+				self.sendmail.assert_not_called()
+				log_error.assert_called_once()
+				logged = log_error.call_args.kwargs
+				self.assertEqual(
+					(logged["title"], logged["reference_name"], logged["defer_insert"]),
+					(
+						f"GrowthX: close request for account {self.account} not recorded: {type(error).__name__}",
+						self.account,
+						True,
+					),
+				)
+
+	def _refused_for_a_site(self, message, **site):
+		"""close_customer refuses before anything changes: 409 sites_not_closable naming the site. Archiving it
+		now would race its setting up, or leave an imported site switched off for good."""
+		_, body = self._checkout()
+		ready = self._site("gx-close-ready.example.com")
+		blocked = self._site("gx-close-blocked.example.com", **site)
+		status, res = self._close()
+		self.assertEqual(status, 409, res)
+		self.assertEqual(
+			res["error"]["message"], f"Can't close this account yet: gx-close-blocked.example.com {message}"
+		)
+		self._nothing_closed(body, res, "sites_not_closable", ready)
+		self.assertEqual(frappe.db.get_value("GX Tenant", blocked, "status"), site["status"])
+		runner.get_client.return_value.archive_site.assert_not_called()
+
+	def test_a_site_still_being_set_up_keeps_the_account_open(self):
+		self._refused_for_a_site("is still being set up; wait for it to finish.", status="provisioning")
+
+	def test_a_switched_off_direct_site_keeps_the_account_open(self):
+		self._refused_for_a_site(
+			"is an ERPNext Direct site that is switched off; switch it back on (Give extra days or Reactivate)"
+			" first.",
+			origin="imported",
+			status="suspended",
+		)
+
+	def test_a_direct_site_not_yet_back_on_keeps_the_account_open(self):
+		"""Running again in Core, but the Press-side job hasn't switched it back on yet (its sync status)."""
+		self._refused_for_a_site(
+			"is still switched off on the hosting platform; wait until it is running again (a few minutes after"
+			" reactivating).",
+			origin="imported",
+			status="ready",
+			sync_status="Suspended",
+		)
+
+	def test_each_blocked_site_is_named(self):
+		self._site("gx-close-new.example.com", status="requested")
+		self._site("gx-close-direct.example.com", origin="imported", status="suspended")
+		status, res = self._close()
+		self.assertEqual((status, res["error"]["code"]), (409, "sites_not_closable"), res)
+		self.assertEqual(
+			res["error"]["message"],
+			"Can't close this account yet: gx-close-new.example.com is still being set up; wait for it to finish."
+			" gx-close-direct.example.com is an ERPNext Direct site that is switched off; switch it back on (Give"
+			" extra days or Reactivate) first.",
+		)
+
+	def test_press_failing_at_the_first_site_changes_nothing(self):
+		"""The error response rolls back everything before the first archive: the checkout's cancel, the
+		subscription's and the account's status."""
+		_, body = self._checkout()
+		site = self._site()
+		runner.get_client.return_value.archive_site.side_effect = press.PressError("Press is down")
+		status, res = self._close()
+		self.assertEqual(status, 502, res)
+		self._nothing_closed(body, res, "press_unavailable", site)
 
 	def test_status_follows_the_payment_and_is_private(self):
 		_, body = self._checkout()

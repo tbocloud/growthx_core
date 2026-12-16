@@ -433,6 +433,28 @@ def archive_failed(tenant_name: str) -> bool:
 	return True
 
 
+# Sync states (lower-cased) meaning an imported site may still be switched off on Press (Ruling 20).
+SYNC_STILL_OFF = ("suspended", "held")
+
+
+def archive_blocker(tenant) -> str | None:
+	"""Why the tenant's site must not be archived now, or None. For admin.terminate_tenant and
+	closing.close_account, which word it themselves.
+	- "setting_up": still being set up (requested, provisioning): archiving would race the provisioning job,
+	  which sets it ready.
+	- "suspended": an imported site that is suspended. Once archived it leaves the Press-side job's list
+	  (site_sync), so nothing would ever switch the customer's own site back on.
+	- "still_off": an imported site running again in Core (reactivated, extra days) whose Press-side job hasn't
+	  switched it back on yet (its sync status, Ruling 20): archived now, it would stay off the same way."""
+	if tenant.status in ("requested", "provisioning"):
+		return "setting_up"
+	if tenant.origin == "imported" and tenant.status == "suspended":
+		return "suspended"
+	if tenant.origin == "imported" and (tenant.sync_status or "").strip().lower() in SYNC_STILL_OFF:
+		return "still_off"
+	return None
+
+
 def archive(tenant_name: str, client: PressClient | None = None):
 	"""Delete the tenant's site on Press (it is backed up first) and mark the tenant archived."""
 	client = client or get_client()

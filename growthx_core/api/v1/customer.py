@@ -28,6 +28,7 @@ from growthx_core.billing import payu, site_usage, tax_invoice
 from growthx_core.billing.doctype.gx_subscription.gx_subscription import sync_account_status
 from growthx_core.billing.locks import lock_account
 from growthx_core.provisioning import apps, custom_domains, runner, site_login
+from growthx_core.support import DELETION_TICKET_SUBJECT, open_closure_ticket
 
 SITE_FIELDS = [
 	"name",
@@ -42,8 +43,8 @@ SITE_FIELDS = [
 	"platform_site",
 ]
 # Accounts are closed by our support team only (Arun, 16 Dec 2026): a customer's request to close theirs
-# (delete_account) opens this support ticket, one open per account. The customer sees its message.
-DELETION_TICKET_SUBJECT = "Close my account"
+# (delete_account) opens a support ticket (support.DELETION_TICKET_SUBJECT), one open per account. The customer
+# sees its message.
 DELETION_TICKET_MESSAGE = (
 	"You asked to close your account. Accounts are closed by our support team. We've let them know, and they'll"
 	" contact you."
@@ -157,7 +158,9 @@ def delete_account():
 	the team gets a support ticket "Close my account" (one open per account: support@ is emailed when it opens,
 	and a later request adds a note to it), and the account's history an audit line (`delete_needs_support`,
 	naming the ticket). A request is the normal path, not a failure: no Error Log. The team closes the
-	account from the admin (admin.close_customer, billing/closing.py).
+	account from the admin (admin.close_customer, billing/closing.py). A lock wait timeout or deadlock while
+	taking the account lock (a payment being applied, or the renewal job): 409 payment_in_progress, try again,
+	with a deferred Error Log.
 
 	The endpoint, its route, rate limit and request stay as they were (a page still open may call it): `confirm`
 	is the account's email address, else 422."""
@@ -167,26 +170,27 @@ def delete_account():
 		message = "Type your email address to confirm."
 		raise validation_error({"confirm": message})
 
-	lock_account(account.name)  # before any write: two requests at once open one ticket
+	try:
+		lock_account(account.name)  # before any write: two requests at once open one ticket
+	except (frappe.QueryTimeoutError, frappe.QueryDeadlockError) as e:
+		# A payment being applied, or the renewal job (it holds the lock through its Press calls), has the
+		# account: try again in a few minutes. Logged, deferred so it survives the rollback: a clash that keeps
+		# coming back shows.
+		frappe.db.rollback()
+		frappe.log_error(
+			title=f"GrowthX: close request for account {account.name} not recorded: {type(e).__name__}",
+			message=frappe.get_traceback(),
+			reference_doctype="GX Account",
+			reference_name=account.name,
+			defer_insert=True,
+		)
+		raise payu._payment_in_progress() from None
 	tbo = brands.account_brand(account.name) == "tbo"
 	ticket = _closure_ticket(account, tbo)
 	details = "The customer asked to close their account" + (" (Team Back Office)" if tbo else "")
 	audit("customer.delete_needs_support", "GX Account", account.name, f"{details} (ticket {ticket})")
 	frappe.db.commit()  # so the error response's rollback keeps them (tests patch frappe.db.commit)
 	raise ApiError(409, "needs_support", CLOSE_REQUEST_MESSAGE)
-
-
-def open_closure_ticket(account_name: str) -> str | None:
-	"""The account's open "Close my account" ticket (delete_account opens it), if there is one."""
-	return frappe.db.get_value(
-		"GX Support Ticket",
-		{
-			"account": account_name,
-			"category": "billing",
-			"subject": DELETION_TICKET_SUBJECT,
-			"status": ("in", ("open", "pending_customer")),
-		},
-	)
 
 
 def _closure_ticket(account, tbo: bool) -> str:
