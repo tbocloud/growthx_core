@@ -1544,7 +1544,7 @@ paths:
           my account" on the account (support@ is emailed; while one is open, asking again opens no other and
           adds a note to it) and a line in the account's history in Admin (`delete_needs_support`, naming the
           ticket). The ticket shows in the customer's own tickets; the team's note is internal. No Error Log:
-          a request is the normal path. The team closes the account.
+          a request is the normal path. The team closes the account with `admin.close_customer`.
         - `idempotency_conflict`: the Idempotency-Key was used with a different body. Nothing is recorded.
       operationId: deleteCustomerAccount
       x-phase: 2
@@ -3309,6 +3309,73 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.close_customer:
+    post:
+      tags: [admin]
+      summary: Close a customer's account
+      description: |
+        Accounts are closed by the team only: a customer's own request (`customer.delete_account`) opens a
+        "Close my account" support ticket, and the team closes the account here. It cancels the account's open
+        checkouts (their unpaid invoices too) and every subscription that isn't canceled, archives every site
+        that isn't archived (Press backs each one up before deleting it; an imported ERPNext site is never
+        deleted on Press, only marked archived, and its billing stops), revokes every session and disables the
+        customer's sign-in. A Team Back Office account is closed the same way. Paid tax invoices are kept. The
+        account's status follows its subscriptions (`churned`). `history` gets `close` with the reason; if the
+        account has an open "Close my account" ticket, it gets an internal note "Account closed by the team:
+        {reason}" (its status is left to support). No email goes to the customer.
+
+        `confirm` must be the customer's contact email (case ignored), else `422 validation_failed` with
+        `fields.confirm`. On a 409 nothing has changed:
+        - `already_closed`: the customer can't sign in, no subscription is left that isn't canceled, and every
+          site is archived.
+        - `payment_in_progress`: a PayU payment may still go through in minutes (an attempt Queued under 30
+          minutes old), or the request clashed with a payment being applied or the renewal job (an Error Log
+          is written). Try again in a few minutes.
+        - `needs_attention`: an open checkout must be looked at first; the message names it ("Can't close this
+          account yet: ..."): its invoice is part-paid, PayU has authorized a payment that isn't applied yet,
+          or ERPNext refused to cancel its invoice (a closed accounting period, frozen accounts; the traceback
+          is in the Error Log). No support ticket is opened.
+
+        `502 press_unavailable`: Press couldn't be reached while archiving a site. Each site archived before it
+        stays archived, and the subscriptions stay canceled if one was; call it again to finish. Accepts
+        `Idempotency-Key`: a new key per intended action.
+      operationId: adminCloseCustomer
+      x-phase: 2
+      x-roles: [admin]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, reason, confirm]
+              properties:
+                id: { type: string, description: Customer id }
+                reason: { type: string, maxLength: 500, description: Why the account is closed; goes in the history }
+                confirm: { type: string, description: "The admin types the customer's contact email to confirm", example: noor@noorsolar.com }
+      responses:
+        "200":
+          description: Closed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminCustomerDetail" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`already_closed`, `payment_in_progress` (try again in a few minutes) or `needs_attention` (an open checkout to look at first; the message says which); nothing has changed"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "502":
+          description: "`press_unavailable`: Press couldn't be reached while archiving a site; sites archived before it stay so; call again to finish"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /growthx_core.api.v1.admin.record_payment:
     post:
@@ -6435,7 +6502,7 @@ components:
                 properties:
                   at: { type: string, format: date-time }
                   actor: { type: string }
-                  action: { type: string, enum: [extend_trial, suspend, reactivate, record_payment, online_payment, online_payment_cancelled, billing_details_updated, delete_needs_support, delete_account] }
+                  action: { type: string, enum: [extend_trial, suspend, reactivate, record_payment, online_payment, online_payment_cancelled, billing_details_updated, delete_needs_support, delete_account, close] }
                   details: { type: string, example: "trial → suspended: Chargeback" }
 
     AuditLogEntry:

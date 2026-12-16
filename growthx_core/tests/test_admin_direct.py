@@ -874,6 +874,56 @@ class TestDirectBilling(DirectCase):
 			frappe.db.count("Error Log", {"reference_name": self.account, "creation": (">=", started)}), 0
 		)
 
+	def test_the_team_closes_a_team_back_office_account_and_its_imported_site_keeps_running(self):
+		"""admin.close_customer has no Team Back Office case: billing is cancelled and the imported site marked
+		archived, but it is never deleted on Press (the customer's own ERPNext site keeps running)."""
+		brands.ensure_brands()
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		self.assertEqual(brands.account_brand(self.account), "tbo")
+		user = frappe.db.get_value("GX Account", self.account, "user")
+		frappe.db.set_value("GX Tenant", self.tenant.name, "press_site_id", SITE)
+		client = MagicMock()
+		self.sendmail.reset_mock()
+		with (
+			patch.object(runner, "get_client", return_value=client),
+			patch.object(frappe.db, "commit"),  # runner.archive commits
+		):
+			status, body = _call(
+				admin.close_customer,
+				{"id": self.account, "reason": "Moved to another provider", "confirm": self.email},
+			)
+		self.assertEqual(status, 200, body)
+		client.archive_site.assert_not_called()
+		self.assertEqual(
+			(
+				frappe.db.get_value("GX Subscription", self.tenant.subscription, "status"),
+				frappe.db.get_value("GX Tenant", self.tenant.name, "status"),
+				frappe.db.get_value("GX Account", self.account, "status"),
+				frappe.db.get_value("User", user, "enabled"),
+			),
+			("canceled", "archived", "churned", 0),
+		)
+		self.assertEqual(
+			frappe.get_last_doc("GX Audit Log", {"action": "customer.close"}).details,
+			f"Moved to another provider (subscriptions canceled: {self.tenant.subscription};"
+			f" sites archived: {self.tenant.name})",
+		)
+		self.sendmail.assert_not_called()  # no email to the customer
+
+	def test_only_admins_close_an_account(self):
+		self._as_customer(self.email)
+		status, body = _call(
+			admin.close_customer,
+			{"id": self.account, "reason": "x", "confirm": self.email},
+			auth_patched=False,
+		)
+		frappe.set_user("Administrator")
+		self.assertEqual((status, body["error"]["code"]), (403, "forbidden"), body)
+		self.assertNotEqual(
+			frappe.db.get_value("GX Subscription", self.tenant.subscription, "status"), "canceled"
+		)
+		self.assertTrue(frappe.db.get_value("User", {"email": self.email}, "enabled"))
+
 	def test_send_payment_link_emails_the_billing_page(self):
 		self.sendmail.reset_mock()
 		status, body = _call(admin.send_payment_link, {"id": self.tenant.name})

@@ -157,7 +157,7 @@ def delete_account():
 	the team gets a support ticket "Close my account" (one open per account: support@ is emailed when it opens,
 	and a later request adds a note to it), and the account's history an audit line (`delete_needs_support`,
 	naming the ticket). A request is the normal path, not a failure: no Error Log. The team closes the
-	account.
+	account from the admin (admin.close_customer, billing/closing.py).
 
 	The endpoint, its route, rate limit and request stay as they were (a page still open may call it): `confirm`
 	is the account's email address, else 422."""

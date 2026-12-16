@@ -40,7 +40,7 @@ from growthx_core.api.v1._core import (
 	validation_error,
 	web_url,
 )
-from growthx_core.billing import billing_details, manual_invoice, payments, payu
+from growthx_core.billing import billing_details, closing, manual_invoice, payments, payu
 from growthx_core.billing import renewals as renewal_jobs
 from growthx_core.billing.doctype.gx_subscription.gx_subscription import sync_account_status_after_cancel
 from growthx_core.billing.locks import lock_account
@@ -312,6 +312,27 @@ def update_customer_status():
 		details += f": {reason}"
 	audit(f"customer.{action}", "GX Account", account.name, details)
 	return _customer_detail(account.name)
+
+
+@endpoint(methods=("POST",), roles=("admin",), idempotent=True)
+def close_customer():
+	"""Close a customer's account for good. Accounts are closed by the team only (Arun, 16 Dec 2026): a
+	customer's own request opens a "Close my account" support ticket (customer.delete_account), and the team
+	closes the account here. `reason` (required) goes in the account's history; `confirm` is the customer's
+	contact email, case ignored. What it does and refuses: closing.close_account (already closed: 409
+	already_closed; a payment in flight: 409 payment_in_progress; a checkout to look at first: 409
+	needs_attention). Returns the customer's details."""
+	data = body()
+	account_id = get_str(data, "id", required=True)
+	reason = get_str(data, "reason", required=True, max_length=500, label="Reason")
+	confirm = get_str(data, "confirm", max_length=140)
+	if not frappe.db.exists("GX Account", account_id):
+		raise not_found()
+	email = (frappe.db.get_value("GX Account", account_id, "contact_email") or "").strip().lower()
+	if not confirm or not email or confirm.lower() != email:
+		raise validation_error({"confirm": "Type the customer's email address to confirm."})
+	closing.close_account(account_id, reason)
+	return _customer_detail(account_id)
 
 
 def _extend_trial(account, days: int) -> str:

@@ -18,8 +18,8 @@ from werkzeug.test import EnvironBuilder
 from growthx_core import accounts, support
 from growthx_core.api.v1 import _core, billing
 from growthx_core.api.v1 import customer as customer_api
-from growthx_core.billing import billing_details, payments, payu, tax_invoice
-from growthx_core.provisioning import runner
+from growthx_core.billing import billing_details, closing, payments, payu, tax_invoice
+from growthx_core.provisioning import press, runner
 from growthx_core.setup import seed
 from growthx_core.tests import test_locks
 
@@ -558,8 +558,8 @@ class TestCheckoutPayU(IntegrationTestCase):
 		self.assertEqual(status, 409, res)
 		self.assertEqual(calls, [(self.account, writes)])  # locked before any write
 		self._not_closed(body, res)
-		for closing in (cancel, archive, revoke_all):
-			closing.assert_not_called()
+		for closing_step in (cancel, archive, revoke_all):
+			closing_step.assert_not_called()
 		[ticket] = self._support_tickets()
 		self.assertEqual(
 			(ticket.category, ticket.priority, ticket.status, ticket.customer_user),
@@ -600,6 +600,275 @@ class TestCheckoutPayU(IntegrationTestCase):
 		frappe.db.set_value("GX Support Ticket", ticket.name, "status", "closed")
 		self._delete_account()
 		self.assertEqual(len(self._support_tickets()), 2)
+
+	# ------------------------------------------------------------ Close account (admin.close_customer)
+	# Accounts are closed by the team: the closing delete_account did itself until 16 Dec 2026, with its
+	# payment safety checks, is the admin's now (billing/closing.py).
+
+	def _close(self, reason="Asked by phone", confirm="GX-Checkout@example.com", account=None):
+		"""admin.close_customer as an admin, with the request's own rollback and commit, and emails caught."""
+		from growthx_core.api.v1 import admin
+
+		data = {"id": account or self.account, "reason": reason, "confirm": confirm}
+		with patch.object(frappe, "sendmail") as self.sendmail:
+			return _call(
+				admin.close_customer, {k: v for k, v in data.items() if v is not None}, real_rollback=True
+			)
+
+	def _site(self, name="gx-close-test.example.com") -> str:
+		"""A ready site of the account's, on Press."""
+		return (
+			frappe.get_doc(
+				{
+					"doctype": "GX Tenant",
+					"account": self.account,
+					"product": PRODUCT,
+					"status": "ready",
+					"press_site_id": name,
+					"site_url": f"https://{name}",
+				}
+			)
+			.insert(ignore_permissions=True)
+			.name
+		)
+
+	def _subscription(self) -> str:
+		return frappe.db.get_value("GX Subscription", {"account": self.account})
+
+	def _close_line(self):
+		return frappe.db.get_value(
+			"GX Audit Log", {"reference_name": self.account, "action": "customer.close"}, "details"
+		)
+
+	def _nothing_closed(self, body, res, code, site=None):
+		"""A refused close changes nothing: the open checkout and its invoice, the subscription, the site and
+		the sign-in are as they were, with no audit line and no support ticket."""
+		self.assertEqual(res["error"]["code"], code, res)
+		self.assertEqual(frappe.db.get_value("GX Checkout", body["reference"], "status"), "pending")
+		invoice = self._checkout_docs(body["reference"]).sales_invoice
+		self.assertEqual(frappe.db.get_value("Sales Invoice", invoice, "docstatus"), 1)
+		self.assertEqual(frappe.db.get_value("GX Subscription", self._subscription(), "status"), "trialing")
+		if site:
+			self.assertEqual(frappe.db.get_value("GX Tenant", site, "status"), "ready")
+		self.assertTrue(frappe.db.get_value("User", self.user, "enabled"))
+		self.assertNotEqual(frappe.db.get_value("GX Account", self.account, "status"), "churned")
+		self.assertIsNone(self._close_line())
+		self.assertEqual(self._support_tickets(), [])
+
+	def _cancelled_then(self, error):
+		"""A cancel_open_checkouts that cancels the account's open checkouts, as the real one does, then
+		raises `error` (as for a later product, or ERPNext at the end): the request's rollback must undo the
+		cancel."""
+
+		def cancel(account, product):
+			for name in frappe.get_all(
+				"GX Checkout", {"account": account, "status": "pending"}, pluck="name"
+			):
+				frappe.db.set_value("GX Checkout", name, "status", "cancelled")
+			raise error
+
+		return cancel
+
+	def test_closing_an_account_cancels_its_checkout_billing_and_sites_and_blocks_signing_in(self):
+		"""No payment can land on a closed account: its unpaid checkout and invoice are cancelled. Then its
+		subscriptions, its sites (Press backs each one up first) and the sign-in. The customer's open "Close
+		my account" ticket gets the team's note and stays open; nothing is emailed. Closing again: 409."""
+		_, body = self._checkout()
+		row = self._checkout_docs(body["reference"])
+		site, sub = self._site(), self._subscription()
+		self._delete_account()  # the customer asked first: the ticket
+		[ticket] = self._support_tickets()
+		writes = frappe.db.transaction_writes
+		with (
+			test_locks.lock_spy(closing) as calls,
+			patch.object(closing.tokens, "revoke_all") as revoke_all,
+		):
+			status, res = self._close()
+		self.assertEqual(status, 200, res)
+		self.assertEqual(calls, [(self.account, writes)])  # locked before any write
+		self.assertEqual(frappe.db.get_value("GX Checkout", body["reference"], "status"), "cancelled")
+		self.assertEqual(frappe.db.get_value("Sales Invoice", row.sales_invoice, "docstatus"), 2)
+		self.assertEqual(frappe.db.get_value("GX Subscription", sub, "status"), "canceled")
+		self.assertEqual(frappe.db.get_value("GX Tenant", site, "status"), "archived")
+		runner.get_client.return_value.archive_site.assert_called_once_with("gx-close-test.example.com")
+		self.assertEqual(frappe.db.get_value("GX Account", self.account, "status"), "churned")
+		self.assertFalse(frappe.db.get_value("User", self.user, "enabled"))
+		revoke_all.assert_called_once_with(self.user)
+		self.assertEqual(
+			self._close_line(), f"Asked by phone (subscriptions canceled: {sub}; sites archived: {site})"
+		)
+		self.assertEqual(
+			(res["id"], res["status"], [x["status"] for x in res["sites"]], res["history"][-1]["action"]),
+			(self.account, "churned", ["archived"], "close"),
+		)
+		self.assertEqual(frappe.db.get_value("GX Support Ticket", ticket.name, "status"), "open")
+		self.assertEqual(
+			self._ticket_messages(ticket.name, internal=1)[-1], "Account closed by the team: Asked by phone"
+		)
+		self.sendmail.assert_not_called()
+		self.assertEqual(self._account_errors(), 0)
+
+		status, res = self._close()
+		self.assertEqual(
+			(status, res["error"]["code"], res["error"]["message"]),
+			(409, "already_closed", "This customer's account is already closed."),
+		)
+
+	def test_closing_needs_a_reason_and_the_customers_email(self):
+		_, body = self._checkout()
+		confirm = "Type the customer's email address to confirm."
+		for data, field, message in (
+			({"confirm": "someone-else@example.com"}, "confirm", confirm),
+			({"confirm": None}, "confirm", confirm),
+			({"reason": None}, "reason", "Reason is required."),
+			({"reason": "x" * 501}, "reason", "Reason must be at most 500 characters."),
+		):
+			with self.subTest(field=field, data=data):
+				status, res = self._close(**data)
+				self.assertEqual((status, res["error"]["fields"]), (422, {field: message}), res)
+				self._nothing_closed(body, res, "validation_failed")
+		status, res = self._close(account="GXA-NO-SUCH-ACCOUNT")
+		self.assertEqual(status, 404, res)
+
+	def test_closing_waits_for_a_payment_still_on_payus_page(self):
+		"""A Queued attempt under 30 minutes old is a matter of minutes: try again, nothing changed."""
+		_, body = self._checkout()
+		site = self._site()
+		self._payu_records(self._with_payment_request(body), "PAYUclose0", "Queued")
+		status, res = self._close()
+		self.assertEqual(status, 409, res)
+		self.assertEqual(res["error"]["message"], closing.PAYMENT_IN_PROGRESS)
+		self._nothing_closed(body, res, "payment_in_progress", site)
+		runner.get_client.return_value.archive_site.assert_not_called()
+
+	def test_an_authorized_payment_needs_attention_before_closing(self):
+		"""PayU has the money and frappe_payu keeps trying to apply it: "try again" could go on for ever. The
+		admin is the team: no support ticket, no Error Log."""
+		_, body = self._checkout()
+		pr = self._with_payment_request(body)
+		self._payu_records(pr, "PAYUclose1", "Authorized")
+		status, res = self._close()
+		self.assertEqual(status, 409, res)
+		self._nothing_closed(body, res, "needs_attention")
+		self.assertEqual(
+			res["error"]["message"],
+			f"Can't close this account yet: checkout {body['reference']}: PayU has authorized a payment on"
+			f" Payment Request {pr}",
+		)
+		self.assertEqual(self._account_errors(), 0)
+
+	def test_a_part_paid_invoice_needs_attention_before_closing(self):
+		_, body = self._checkout()
+		invoice = self._checkout_docs(body["reference"]).sales_invoice
+		site = self._site()
+		self._pay(invoice, amount=50000)
+		status, res = self._close()
+		self.assertEqual(status, 409, res)
+		self._nothing_closed(body, res, "needs_attention", site)
+		self.assertTrue(
+			res["error"]["message"].startswith(
+				f"Can't close this account yet: checkout {body['reference']}: invoice {invoice} is part-paid"
+			),
+			res,
+		)
+
+	def test_an_invoice_erpnext_wont_cancel_needs_attention(self):
+		"""e.g. a closed accounting period or frozen accounts: what was cancelled before the refusal is rolled
+		back, and the traceback goes to the Error Log (deferred: the error response rolls back)."""
+		_, body = self._checkout()
+		refused = frappe.ValidationError("Cannot cancel: the accounting period is closed")
+		with (
+			patch.object(payu, "cancel_open_checkouts", side_effect=self._cancelled_then(refused)),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			status, res = self._close()
+		self.assertEqual(status, 409, res)
+		self._nothing_closed(body, res, "needs_attention")
+		self.assertEqual(
+			res["error"]["message"],
+			f"Can't close this account yet: ERPNext refused to cancel the open checkout for {PRODUCT}:"
+			" Cannot cancel: the accounting period is closed",
+		)
+		log_error.assert_called_once()
+		logged = log_error.call_args.kwargs
+		self.assertEqual(
+			(logged["title"], logged["reference_name"], logged["defer_insert"]),
+			(f"GrowthX: account {self.account} not closed: ERPNext refused to cancel", self.account, True),
+		)
+		self.assertIn("accounting period is closed", logged["message"])
+		self.assertIn("Traceback", logged["message"])
+
+	def _clash_while_closing(self, error, where="cancel"):
+		"""Cancelling (or, `where="lock"`, locking the account) clashed with a payment being applied or the
+		renewal job, which clears in minutes: 409 payment_in_progress and what was cancelled first is rolled
+		back. A deferred Error Log (it survives the rollback) shows a clash that keeps coming back."""
+		_, body = self._checkout()
+		if where == "lock":
+			clash = patch.object(closing, "lock_account", side_effect=error)
+		else:
+			clash = patch.object(payu, "cancel_open_checkouts", side_effect=self._cancelled_then(error))
+		with clash, patch.object(frappe, "log_error") as log_error:
+			status, res = self._close()
+		self.assertEqual(status, 409, res)
+		self.assertEqual(res["error"]["message"], closing.PAYMENT_IN_PROGRESS)
+		self._nothing_closed(body, res, "payment_in_progress")
+		log_error.assert_called_once()
+		logged = log_error.call_args.kwargs
+		self.assertEqual(
+			(logged["title"], logged["reference_name"], logged["defer_insert"]),
+			(f"GrowthX: account {self.account} not closed: {type(error).__name__}", self.account, True),
+		)
+		self.assertIn(type(error).__name__, logged["message"])  # the traceback
+
+	def test_closing_in_a_clash_with_a_payment_is_payment_in_progress(self):
+		"""A deadlock; or the invoice or Payment Request saved (TimestampMismatchError, a ValidationError) or
+		locked by a payment meanwhile: not something to look at."""
+		for error in (
+			frappe.QueryDeadlockError("Deadlock found when trying to get lock"),
+			frappe.TimestampMismatchError("Document has been modified after you have opened it"),
+			frappe.DocumentLockedError("This document is currently locked and queued for execution"),
+		):
+			with self.subTest(type(error).__name__):
+				self._clash_while_closing(error)
+
+	def test_a_lock_wait_timeout_while_closing_is_payment_in_progress(self):
+		"""innodb_lock_wait_timeout ran out (frappe.QueryTimeoutError): the renewal job holds the account lock
+		through its Press calls, or a payment holds a row. Try again, not a 500."""
+		timeout = frappe.QueryTimeoutError("Lock wait timeout exceeded; try restarting transaction")
+		for where in ("lock", "cancel"):
+			with self.subTest(where):
+				self._clash_while_closing(timeout, where)
+
+	def test_a_close_press_stopped_is_finished_by_closing_again(self):
+		"""runner.archive commits after each site. Press down at the second site: 502, the first site and the
+		canceled subscription stay, the account isn't closed yet (the user can still sign in), and closing
+		again finishes it."""
+		first, second = self._site("gx-close-a.example.com"), self._site("gx-close-b.example.com")
+		sub = self._subscription()
+		archive_site = runner.get_client.return_value.archive_site
+		archive_site.side_effect = [None, press.PressError("Press is down")]
+		status, res = self._close()
+		self.assertEqual((status, res["error"]["code"]), (502, "press_unavailable"), res)
+		self.assertEqual(
+			(
+				frappe.db.get_value("GX Tenant", first, "status"),
+				frappe.db.get_value("GX Tenant", second, "status"),
+				frappe.db.get_value("GX Subscription", sub, "status"),
+			),
+			("archived", "ready", "canceled"),
+		)
+		self.assertTrue(frappe.db.get_value("User", self.user, "enabled"))
+		self.assertIsNone(self._close_line())
+
+		archive_site.side_effect = None
+		status, res = self._close()
+		self.assertEqual(status, 200, res)
+		self.assertEqual(frappe.db.get_value("GX Tenant", second, "status"), "archived")
+		self.assertFalse(frappe.db.get_value("User", self.user, "enabled"))
+		self.assertEqual(
+			self._close_line(),
+			f"Asked by phone (subscriptions canceled: none; sites archived: {second})",
+		)
 
 	def test_status_follows_the_payment_and_is_private(self):
 		_, body = self._checkout()
