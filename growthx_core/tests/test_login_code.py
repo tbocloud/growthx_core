@@ -28,6 +28,8 @@ EDITOR_ROLE = "GrowthX Content Editor"
 PASSWORD = "Long-Enough-Pass-91"
 WRONG_CODE_MESSAGE = "That code isn't right. Check your authenticator app and try again."
 EXPIRED_MESSAGE = "Your sign-in timed out. Please log in again."
+TOO_MANY_MESSAGE = "Too many wrong codes for this account. Please try again tomorrow."
+DAY = 24 * 60 * 60
 
 
 def _call(fn, **data):
@@ -63,6 +65,16 @@ def _counter_key(ticket: str) -> bytes:
 	return frappe.cache.make_key("gx_login_code_attempts:" + hashlib.sha256(ticket.encode()).hexdigest())
 
 
+def _account_key(user: str) -> bytes:
+	"""The account's code-try counter across tickets, a raw Redis key."""
+	return frappe.cache.make_key("gx_login_code_fails:" + user)
+
+
+def _drop_ticket(ticket: str):
+	frappe.cache.delete_value(_ticket_key(ticket))
+	frappe.cache.delete(_counter_key(ticket))
+
+
 def sign_in(email: str, password: str = PASSWORD) -> tuple[int, dict]:
 	"""Sign in as the portal does: the password, then the authenticator code when Core asks for one."""
 	frappe.set_user("Guest")
@@ -74,11 +86,13 @@ def sign_in(email: str, password: str = PASSWORD) -> tuple[int, dict]:
 
 
 def remove_users(emails: list[str]):
-	"""Delete test users, and their two-factor secrets, that a sign-in committed."""
+	"""Delete test users, and their two-factor secrets, that a sign-in committed, and their code-try
+	counters."""
 	for email in emails:
 		frappe.delete_doc("User", email, force=True, ignore_permissions=True, delete_permanently=True)
 		for suffix in ("_otpsecret", "_otplogin"):
 			frappe.twofactor.clear_default(email + suffix)
+		frappe.cache.delete(_account_key(email))
 	frappe.db.commit()
 
 
@@ -108,9 +122,12 @@ class TestLoginCode(IntegrationTestCase):
 		self.addCleanup(remove_users, [email])  # after tearDown's rollback
 		return email
 
-	def _login(self, email=None):
+	def _login(self, email=None, password=PASSWORD):
 		frappe.set_user("Guest")
-		return _call(auth.login, email=email or self.email, password=PASSWORD, client="web")
+		status, body = _call(auth.login, email=email or self.email, password=password, client="web")
+		if status == 202:
+			self.addCleanup(_drop_ticket, body["ticket"])
+		return status, body
 
 	def _ticket(self, email=None):
 		status, body = self._login(email)
@@ -302,6 +319,111 @@ class TestLoginCode(IntegrationTestCase):
 		# A malformed code never uses up a try.
 		self.assertEqual(frappe.cache.get(_counter_key(ticket)), b"0")
 		self.assertEqual(self._send_code(ticket, _code(self.email))[0], 200)
+
+	# ---------------------------------------------------------------- wrong codes per account
+
+	def test_ten_wrong_codes_across_tickets_lock_the_account(self):
+		tickets = [self._ticket() for _ in range(4)]
+		with patch.object(frappe, "log_error"):
+			for ticket, tries in zip(tickets, (4, 4, 2), strict=False):
+				for _ in range(tries):
+					result = self._send_code(ticket, _wrong_code(self.email))
+					self._assert_error(result, 401, "invalid_code", WRONG_CODE_MESSAGE)
+			# The fourth ticket was issued before the cap: even the right code isn't checked now.
+			result = self._send_code(tickets[3], _code(self.email))
+		self._assert_error(result, 429, "rate_limited", TOO_MANY_MESSAGE)
+		self.assertIsNone(frappe.cache.get_value(_ticket_key(tickets[3]), use_local_cache=False))
+		self.assertIsNone(frappe.cache.get(_counter_key(tickets[3])))
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+		self.assertFalse(frappe.twofactor.get_default(self.email + "_otplogin"))
+
+	def test_at_the_cap_the_right_password_gets_429_and_no_email(self):
+		frappe.cache.set(_account_key(self.email), 10, ex=60 * 60)
+		tickets_before = len(frappe.cache.get_keys("gx_login_code:"))
+		frappe.set_user("Guest")
+		frappe.local.form_dict = frappe._dict(email=self.email, password=PASSWORD, client="web")
+		frappe.local.request = None
+		response = auth.login()
+		self.assertEqual(response.status_code, 429)
+		self.assertEqual(
+			json.loads(response.get_data())["error"], {"code": "rate_limited", "message": TOO_MANY_MESSAGE}
+		)
+		self.assertTrue(0 < int(response.headers["Retry-After"]) <= 60 * 60)
+		self.sendmail.assert_not_called()  # no setup email
+		self.assertEqual(len(frappe.cache.get_keys("gx_login_code:")), tickets_before)  # no ticket
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+		# A wrong password still answers as before: the cap shows only to someone with the password.
+		self._assert_error(self._login(password="Wrong-Password-77"), 401, "invalid_credentials")
+
+	def test_a_capped_counter_without_an_expiry_gets_one(self):
+		frappe.cache.set(_account_key(self.email), 10)  # no expiry: must not lock the account forever
+		self._assert_error(self._login(), 429, "rate_limited", TOO_MANY_MESSAGE)
+		self.assertTrue(0 < frappe.cache.ttl(_account_key(self.email)) <= DAY)
+
+	def test_right_code_after_wrong_ones_clears_the_count(self):
+		ticket = self._ticket()
+		for _ in range(3):
+			self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+		self.assertEqual(frappe.cache.get(_account_key(self.email)), b"3")
+		self.assertEqual(self._send_code(ticket, _code(self.email))[0], 200)
+		self.assertIsNone(frappe.cache.get(_account_key(self.email)))
+
+	def test_malformed_codes_cost_no_account_try(self):
+		ticket = self._ticket()
+		self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+		for code in ("12345", "abcdef", "1234567", "١٢٣٤٥٦", 123456, None):
+			self.assertEqual(self._send_code(ticket, code)[0], 422, code)
+		self.assertEqual(frappe.cache.get(_account_key(self.email)), b"1")
+
+	def test_the_count_lasts_a_day_from_the_first_try(self):
+		key = _account_key(self.email)
+		ticket = self._ticket()
+		self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+		self.assertTrue(DAY - 60 < frappe.cache.ttl(key) <= DAY)
+		# Later tries don't move the window.
+		frappe.cache.expire(key, 100)
+		self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+		self.assertTrue(0 < frappe.cache.ttl(key) <= 100)
+		# A counter found without an expiry gets one.
+		frappe.cache.persist(key)
+		self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+		self.assertTrue(0 < frappe.cache.ttl(key) <= DAY)
+		self.assertEqual(frappe.cache.get(key), b"3")
+
+	def test_one_error_log_when_the_cap_is_reached(self):
+		frappe.cache.set(_account_key(self.email), 8, ex=60 * 60)
+		ticket = self._ticket()
+		with patch.object(frappe, "log_error") as log_error:
+			self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+			log_error.assert_not_called()  # 9
+			self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+			log_error.assert_called_once()  # 10: the cap
+			self._assert_error(
+				self._send_code(ticket, _code(self.email)), 429, "rate_limited", TOO_MANY_MESSAGE
+			)
+			self._assert_error(self._login(), 429, "rate_limited", TOO_MANY_MESSAGE)
+		# Once per window, and only the user's name: no ticket, code, secret or traceback.
+		log_error.assert_called_once_with(
+			title="Editor sign-in: too many wrong codes", message=self.email, defer_insert=True
+		)
+
+	def test_tries_in_flight_cant_pass_the_account_cap(self):
+		# Ten tries already counted for the account (in flight at once, say): another isn't checked at
+		# all, even with the right code, and ends its ticket.
+		ticket = self._ticket()
+		frappe.cache.incrby(_account_key(self.email), 10)
+		frappe.cache.expire(_account_key(self.email), 60 * 60)
+		with (
+			patch.object(pyotp.TOTP, "verify") as check,
+			patch.object(frappe, "log_error") as log_error,
+		):
+			result = self._send_code(ticket, _code(self.email))
+		self._assert_error(result, 429, "rate_limited", TOO_MANY_MESSAGE)
+		check.assert_not_called()
+		log_error.assert_not_called()  # the try that reached the cap logged; refusals don't
+		self.assertIsNone(frappe.cache.get_value(_ticket_key(ticket), use_local_cache=False))
+		self.assertIsNone(frappe.cache.get(_counter_key(ticket)))
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
 
 	# ---------------------------------------------------------------- go-live
 
