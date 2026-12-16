@@ -3306,7 +3306,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: "`invalid_transition`: the action doesn't apply to the customer's status (or there's no trial to extend). `billing_suspended`: a reactivate for a customer whose site the renewal job suspended for non-payment; use `admin.extend_grace` (Give extra days) instead"
+          description: "`account_closed`: a suspend for an account the team closed (`closed` in the customer's details; it may still read `trial`). `invalid_transition`: the action doesn't apply to the customer's status (or there's no trial to extend, as for a closed account). `billing_suspended`: a reactivate for a customer whose site the renewal job suspended for non-payment; use `admin.extend_grace` (Give extra days) instead"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3447,7 +3447,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: "`invalid_transition`: the customer is churned. `duplicate_payment`: this reference is already recorded on the subscription. `payment_in_progress`: an online payment for this product is under way (see above), or the database cancelled this request in a clash with a payment being applied: try again."
+          description: "`account_closed`: the account was closed by the team (`closed` in the customer's details); nothing is recorded. `invalid_transition`: the customer is churned. `duplicate_payment`: this reference is already recorded on the subscription. `payment_in_progress`: an online payment for this product is under way (see above), or the database cancelled this request in a clash with a payment being applied: try again."
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -6470,8 +6470,11 @@ components:
       allOf:
         - $ref: "#/components/schemas/AdminCustomer"
         - type: object
-          required: [billingCountry, exportBilling, sites, subscriptions, history]
+          required: [billingCountry, exportBilling, sites, subscriptions, history, closed]
           properties:
+            closed:
+              type: boolean
+              description: "The team closed the account (`admin.close_customer`): the customer can't sign in, no subscription is left that isn't canceled, and every site is archived. Its `status` may still read `trial` (an account that had no subscription) or `churned`. Record payment and Suspend refuse it (`409 account_closed`)."
             contactName: { type: string, nullable: true }
             country: { type: string, nullable: true, example: India }
             billingCountry:

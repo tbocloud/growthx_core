@@ -229,6 +229,8 @@ def _customer_detail(account_id: str) -> dict:
 				for sub in subs
 			],
 			"history": _history("GX Account", account_id, "customer."),
+			# Closed by the team (close_customer): sign-in disabled, nothing live, every site archived.
+			"closed": closing.is_closed(r),
 		}
 	)
 	return result
@@ -267,7 +269,8 @@ MAX_TRIAL_EXTENSION = 30
 def update_customer_status():
 	"""extend_trial {days 1-30} (trial only: from now or the trial end, whichever is later),
 	suspend {reason} (trial or active: their sites go offline), reactivate (suspended → trial if the
-	trial hasn't ended, else active: their sites come back). Returns the customer's details."""
+	trial hasn't ended, else active: their sites come back). Returns the customer's details. A closed account
+	(close_customer) can't be suspended: 409 account_closed."""
 	data = body()
 	account_id = get_str(data, "id", required=True)
 	action = get_choice(data, "action", CUSTOMER_ACTIONS, required=True)
@@ -281,6 +284,8 @@ def update_customer_status():
 		raise not_found()
 
 	account = lock_account(account_id)
+	if action == "suspend":
+		closing.refuse_if_closed(account)  # a closed account may still read "trial"
 	allowed = {"extend_trial": ("trial",), "suspend": ("trial", "active"), "reactivate": ("suspended",)}
 	if account.status not in allowed[action]:
 		what = {
@@ -374,7 +379,7 @@ def record_payment():
 	refused. A one-time (lifetime) plan has no period end and can't be paid again.
 	A GST tax invoice, paid by a Payment Entry for the transfer, is made when GST invoicing and
 	site_config growthx_bank_account are set up (billing.manual_invoice); the audit line names it, or why
-	there is none."""
+	there is none. A closed account (close_customer) takes no payment: 409 account_closed."""
 	data = body()
 	account_id = get_str(data, "id", required=True)
 	plan_id = get_str(data, "plan", required=True)
@@ -391,6 +396,7 @@ def record_payment():
 
 	try:
 		account = lock_account(account_id)
+		closing.refuse_if_closed(account)  # a payment would put a plan on a closed account
 		_record_manual_payment(account, plan, reference, amount, paid_on)
 	except frappe.QueryDeadlockError:
 		# The database cancelled this request in a clash with an online payment being applied (it locks the

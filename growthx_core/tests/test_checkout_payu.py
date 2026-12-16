@@ -679,6 +679,9 @@ class TestCheckoutPayU(IntegrationTestCase):
 		site, sub = self._site(), self._subscription()
 		self._delete_account()  # the customer asked first: the ticket
 		[ticket] = self._support_tickets()
+		from growthx_core.api.v1 import admin
+
+		self.assertFalse(admin._customer_detail(self.account)["closed"])
 		writes = frappe.db.transaction_writes
 		with (
 			test_locks.lock_spy(closing) as calls,
@@ -702,6 +705,7 @@ class TestCheckoutPayU(IntegrationTestCase):
 			(res["id"], res["status"], [x["status"] for x in res["sites"]], res["history"][-1]["action"]),
 			(self.account, "churned", ["archived"], "close"),
 		)
+		self.assertIs(res["closed"], True)
 		self.assertEqual(frappe.db.get_value("GX Support Ticket", ticket.name, "status"), "open")
 		self.assertEqual(
 			self._ticket_messages(ticket.name, internal=1)[-1], "Account closed by the team: Asked by phone"
@@ -714,6 +718,46 @@ class TestCheckoutPayU(IntegrationTestCase):
 			(status, res["error"]["code"], res["error"]["message"]),
 			(409, "already_closed", "This customer's account is already closed."),
 		)
+
+	def test_a_closed_account_takes_no_payment_or_suspension(self):
+		"""Closed with no subscription, the account reads "trial" (sync_account_status), so its status alone
+		would let the admin record a payment (a plan on a closed account) or suspend it: 409 account_closed,
+		checked under the account lock before any write. Extend trial refuses anyway: there's no trialing
+		subscription."""
+		from growthx_core.api.v1 import admin
+
+		frappe.db.delete("GX Subscription", {"account": self.account})
+		status, res = self._close()
+		self.assertEqual((status, res["status"], res["closed"]), (200, "trial", True), res)
+		audits = frappe.db.count("GX Audit Log", {"reference_name": self.account})
+		closed = (409, "account_closed", "This customer's account is closed.")
+
+		writes = frappe.db.transaction_writes
+		with test_locks.lock_spy(admin) as calls:
+			status, res = self._record_payment()
+		self.assertEqual((status, res["error"]["code"], res["error"]["message"]), closed, res)
+		self.assertEqual(calls, [(self.account, writes)])
+		self.assertFalse(frappe.db.exists("GX Subscription", {"account": self.account}))
+
+		with test_locks.lock_spy(admin) as calls:
+			status, res = _call(
+				admin.update_customer_status,
+				{"id": self.account, "action": "suspend", "reason": "Chargeback"},
+			)
+		self.assertEqual((status, res["error"]["code"], res["error"]["message"]), closed, res)
+		self.assertEqual([account for account, _ in calls], [self.account])
+		self.assertEqual(frappe.db.get_value("GX Account", self.account, "status"), "trial")
+
+		status, res = _call(
+			admin.update_customer_status, {"id": self.account, "action": "extend_trial", "days": 5}
+		)
+		self.assertEqual(
+			(status, res["error"]["code"], res["error"]["message"]),
+			(409, "invalid_transition", "This customer has no trial subscription to extend."),
+			res,
+		)
+		self.assertEqual(frappe.db.count("GX Audit Log", {"reference_name": self.account}), audits)
+		self.assertTrue(admin._customer_detail(self.account)["closed"])
 
 	def test_closing_needs_a_reason_and_the_customers_email(self):
 		_, body = self._checkout()

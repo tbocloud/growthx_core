@@ -38,6 +38,7 @@ CLASHES = (
 LIVE = ("trialing", "active", "past_due", "suspended")
 PAYMENT_IN_PROGRESS = "A payment is being processed for this customer. Try again in a few minutes."
 ALREADY_CLOSED = "This customer's account is already closed."
+ACCOUNT_CLOSED = "This customer's account is closed."
 TICKET_NOTE = "Account closed by the team: {reason}"
 
 
@@ -51,6 +52,15 @@ def is_closed(account) -> bool:
 	if frappe.db.exists("GX Subscription", {"account": account.name, "status": ("in", LIVE)}):
 		return False
 	return not frappe.db.exists("GX Tenant", {"account": account.name, "status": ("!=", "archived")})
+
+
+def refuse_if_closed(account):
+	"""409 account_closed for an admin action that would put billing or a suspension back on a closed account
+	(record_payment, suspend). A closed account's status is churned, or trial when it had no subscription, so
+	its status alone doesn't stop them. The caller took the account lock (lock_account) and has written
+	nothing yet."""
+	if is_closed(account):
+		raise ApiError(409, "account_closed", ACCOUNT_CLOSED)
 
 
 def close_account(account_name: str, reason: str) -> None:
