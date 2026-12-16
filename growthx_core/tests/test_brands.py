@@ -332,6 +332,88 @@ class TestBrands(IntegrationTestCase):
 			growthx.set(field, "")
 		growthx.save(ignore_permissions=True)  # its own fall back to GrowthX's settings, by design
 
+	def test_brand_links_are_full_web_addresses(self):
+		"""A link without its scheme ("teambackoffice.com") would reach customers as
+		https://<Core site>/teambackoffice.com: Frappe expands relative links in every email
+		(expand_relative_urls), which also puts Core's address in a tbo email. So each link field, when set,
+		must be an absolute http:// or https:// address with a host, on every brand record, enabled or not.
+		Blank stays allowed (each falls back or is hidden). ensure_brands' own write is not a save, so a stored
+		value is never re-checked by a migrate."""
+		fields = {
+			"web_url": "Website URL",
+			"company_url": "Company website",
+			"privacy_url": "Privacy Policy URL",
+			"terms_url": "Terms URL",
+			"refund_url": "Refund Policy URL",
+		}
+		refused = (
+			"teambackoffice.com",
+			"www.teambackoffice.com/privacy-policy",
+			"/privacy-policy",
+			"//teambackoffice.com",
+			"https:teambackoffice.com",
+			"https://",
+			"https:///privacy-policy",
+			"ftp://teambackoffice.com",
+			"mailto:support@teambackoffice.com",
+			"javascript:alert(1)",
+		)
+		stored = {
+			brand: frappe.db.get_value("GX Brand", brand, list(fields), as_dict=True)
+			for brand in brands.BRANDS
+		}
+		for enabled in (1, 0):
+			self._switch(enabled)
+			for brand in brands.BRANDS:
+				for field, label in fields.items():
+					for value in refused:
+						with self.subTest(enabled=enabled, brand=brand, field=field, value=value):
+							doc = frappe.get_doc("GX Brand", brand)
+							doc.set(field, value)
+							with self.assertRaises(frappe.ValidationError) as caught:
+								doc.save(ignore_permissions=True)
+							self.assertIn(label, str(caught.exception))
+							for other in set(fields.values()) - {label}:
+								self.assertNotIn(other, str(caught.exception))
+		for brand in brands.BRANDS:  # nothing refused was stored
+			self.assertEqual(
+				frappe.db.get_value("GX Brand", brand, list(fields), as_dict=True), stored[brand]
+			)
+
+		self._switch(1)
+		accepted = (
+			"https://teambackoffice.com",
+			"https://teambackoffice.com/privacy-policy",
+			"HTTPS://TeamBackOffice.com/terms",
+			" https://teambackoffice.com/refund-policy ",
+			"http://localhost:8000",  # http for local and dev hosts
+			"http://portal.tbo.test/terms",
+		)
+		for brand in brands.BRANDS:
+			for field in fields:
+				for value in accepted:
+					with self.subTest(brand=brand, field=field, value=value):
+						doc = frappe.get_doc("GX Brand", brand)
+						doc.set(field, value)
+						doc.save(ignore_permissions=True)
+						self.assertEqual(frappe.db.get_value("GX Brand", brand, field).strip(), value.strip())
+				if brand == "growthx" or field != "web_url":  # an enabled tbo needs its website
+					for blank in ("", "  ", None):
+						doc = frappe.get_doc("GX Brand", brand)
+						doc.set(field, blank)
+						doc.save(ignore_permissions=True)
+
+		# A record stored before this check (or written with set_value) is left alone by ensure_brands.
+		frappe.db.set_value("GX Brand", "tbo", {"privacy_url": "teambackoffice.com", "print_format": None})
+		brands.ensure_brands()
+		self.assertEqual(frappe.db.get_value("GX Brand", "tbo", "privacy_url"), "teambackoffice.com")
+		self.assertEqual(frappe.db.get_value("GX Brand", "tbo", "print_format"), brands.TBO_PRINT_FORMAT)
+		# and a new record is seeded with the seed's links, which pass
+		for brand in brands.BRANDS:
+			frappe.delete_doc("GX Brand", brand, ignore_permissions=True, force=True)
+		brands.ensure_brands()
+		self.assertEqual(frappe.db.count("GX Brand"), 2)
+
 	# ------------------------------------------------------------ what the API returns
 
 	def test_me_has_brand(self):
