@@ -106,9 +106,22 @@ def resume_subscription_site(sub_name: str, why: str = "after payment") -> None:
 			frappe.log_error(title=f"GrowthX: resume_site failed for {tenant.name}")
 			_mark_resume_pending(sub_name, sub, 1)
 			return
-	frappe.db.set_value("GX Tenant", tenant.name, "status", "ready")
+	site_running_again(tenant.name, sub_name)
 	_mark_resume_pending(sub_name, sub, 0)
 	audit("renewal.resume", "GX Subscription", sub_name, f"site {tenant.name} resumed {why}")
+
+
+def site_running_again(tenant_name: str, sub_name: str | None = None) -> None:
+	"""The one write of a GX Tenant from `suspended` to `ready`, for whatever brings a site back: a payment
+	(resume_subscription_site, payments.set_customer_status), Give extra days, the admin's Reactivate
+	(set_customer_status) and the job's retry of a resume Press refused. The caller has checked, under the
+	account lock, that the site is suspended and, for a GrowthX site, that Press resumed it.
+
+	It queues renewal-reactivated to the customer (renewal_emails.send_reactivated), in the same transaction: a
+	rollback drops the email with the status change. A failure to build or queue the email is logged and never
+	stops the resume; the email takes no lock."""
+	frappe.db.set_value("GX Tenant", tenant_name, "status", "ready")
+	renewal_emails.send_reactivated(tenant_name, sub_name)
 
 
 def _mark_resume_pending(sub_name: str, sub, value: int):

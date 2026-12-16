@@ -1372,6 +1372,64 @@ class TestRenewalEmailBuilders(brand_mail.BuilderCase):
 				"/customer/billing", layout.render(brand, email)
 			)  # no billing link (6.6 item 10)
 
+	def test_renewal_reactivated(self):
+		"""Added 16 Dec, wording approved by Arun: the site is running again, in both brands; the trial variant;
+		no date row when there is no date; nothing to pay, so no billing link."""
+		for brand in brands.BRANDS:
+			site, product = brand_mail.SAMPLE[brand]["site"], brand_mail.PRODUCT[brand]
+			values = {
+				"name": brand_mail.NAME,
+				"site": site,
+				"site_url": f"https://{site}",
+				"plan_name": brand_mail.SAMPLE[brand]["plan_name"],
+			}
+			expected = {
+				"subject": f"Your site {site} is running again",
+				"label": "ACTIVE",
+				"tone": "success",  # the payment receipt's
+				"title": "Your site is back",
+				"greeting": brand_mail.NAME,
+				"intro": [
+					f"Your {product} plan for {site} is active again, and your site is running. Your data is just as"
+					" you left it."
+				],
+				"details_heading": None,
+				"details": [
+					f"Site: {site}",
+					f"Plan: {brand_mail.SAMPLE[brand]['plan_name']}",
+					"Active until: 4 Feb 2027",
+				],
+				"items": [],
+				"total": None,
+				"button": ("Open my site", f"https://{site}", False),
+				"closing": [f"If anything here looks wrong, write to {brand_mail.INBOX[brand]}."],  # S-HELP
+			}
+			email = billing.renewal_reactivated(brand, **values, until="4 Feb 2027")
+			self.assertDeck(email, expected, brand)
+			html = layout.render(brand, email)
+			self.assertNotIn("/customer/billing", html)
+			self.assertIn('bgcolor="#e3f4ec"', html)  # the receipt's green label
+			self.assertIn("Hello Priya Nair,", brand_mail.lines(email, brand))
+			if brand == "tbo":
+				self.assertNotIn("growthx", html.lower())
+
+			trial = billing.renewal_reactivated(brand, **values, until="18 Dec 2026", trial=True)
+			self.assertDeck(
+				trial,
+				{
+					**expected,
+					"intro": [
+						f"Your {product} trial for {site} is active again, and your site is running. Your data is just"
+						" as you left it."
+					],
+					"details": [*expected["details"][:2], "Trial ends: 18 Dec 2026"],
+				},
+				brand,
+			)
+			# no period end (a lifetime plan, a day already past): the row is left out; no address: no button
+			bare = billing.renewal_reactivated(brand, **{**values, "site_url": None}, until=None)
+			self.assertDeck(bare, {**expected, "details": expected["details"][:2], "button": None}, brand)
+
 
 # ---------------------------------------------------------------- R6: a Direct customer's plan errors
 

@@ -8,16 +8,18 @@ import re
 from unittest.mock import patch
 
 import frappe
+from frappe.core.utils import html_to_plain_text
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, add_months, cint, get_datetime, getdate, now_datetime, nowdate
 
-from growthx_core import accounts, direct
+from growthx_core import accounts, brands, direct
 from growthx_core.api.v1 import _serializers as s
 from growthx_core.api.v1 import admin
 from growthx_core.api.v1._core import iso, web_url
 from growthx_core.billing import payments, renewal_emails, renewals, site_sync
 from growthx_core.billing.doctype.gx_billing_settings import gx_billing_settings as billing_settings
 from growthx_core.billing.renewal_schedule import parse_sent
+from growthx_core.emails import formats, layout
 from growthx_core.patches.v1 import billing_settings_defaults, direct_due_dates
 from growthx_core.provisioning import press, runner
 from growthx_core.support import support_inbox
@@ -27,6 +29,7 @@ from growthx_core.tests import test_locks
 PRODUCT = "test-renewals"
 PLAN = "test-renewals-month"
 YEARLY = "test-renewals-year"
+DIRECT_PRODUCT = "erpnext-direct-test-renewals"  # a Direct product: an account with only these sites is `tbo`
 # The copy deck's payment lines (S-PAY-OFF starts with NOT_OPEN; S-PAY-ON, S-PAY-ON-PLAN)
 NOT_OPEN = "Online payment isn't open yet."
 PAY_ON = "Open your billing page with the button below, sign in and pay securely on PayU by card, UPI or net banking."
@@ -510,7 +513,7 @@ class TestSuspendAndArchive(RenewalsCase):
 		self.assertEqual(log.reference_name, sub.name)
 
 	def test_suspend_paid_gx_site_has_no_archive_date(self):
-		account, sub, _t = self._gx_customer("past_due", current_period_end=add_days(nowdate(), -8))
+		_account, sub, _t = self._gx_customer("past_due", current_period_end=add_days(nowdate(), -8))
 		frappe.db.set_value("GX Subscription", sub.name, "last_payment_id", "pay-1")
 		self.assertTrue(renewals.suspend_subscription(sub.name, by="admin"))
 		sub.reload()
@@ -763,8 +766,11 @@ class TestRenewalJob(RenewalsCase):
 		self.assertEqual(self._row_pending(sub), 0)
 		self.assertEqual((self._status(sub), self._status(tenant)), ("trialing", "ready"))
 		self.assertEqual(self.press.calls, [("resume_site", tenant.press_site_id)])
-		self.assertEqual(self._emails(sub), [])
-		self.assertEqual(self._renewal_audits(sub), ["renewal.resume"])
+		self.assertEqual(self._emails(sub), [])  # no billing email
+		# The site is running again: the customer is told so (renewal-reactivated, whatever brought it back).
+		self.assertEqual(self._renewal_audits(sub), ["renewal.email", "renewal.resume"])
+		log = frappe.get_last_doc("GX Audit Log", {"action": "renewal.email", "reference_name": sub.name})
+		self.assertIn("reactivated", log.details)
 
 	def _row_pending(self, sub):
 		return frappe.db.get_value("GX Subscription", sub.name, "resume_pending")
@@ -1118,7 +1124,7 @@ class TestRenewalJob(RenewalsCase):
 
 	def test_a_client_billed_outside_india_is_told_no_gst(self):
 		"""An export of services has no GST: the price in the email says so, never "incl. GST"."""
-		_, sub, tenant = self._gx_customer("active", current_period_end="2026-12-26")
+		_, sub, _tenant = self._gx_customer("active", current_period_end="2026-12-26")
 		customer = frappe.db.get_value("GX Account", sub.account, "customer")
 		with patch.object(renewal_emails.billing_details, "is_export", return_value=True) as is_export:
 			self._run("2026-12-19 10:00:00")
@@ -1860,7 +1866,7 @@ class TestRenewalAdminApi(RenewalsCase):
 		self.assertEqual(self.sent, [(sub.name, "trial_ended", 0)])
 
 	def test_extend_grace_on_a_running_subscription_only_moves_the_date(self):
-		_, sub, tenant = self._gx_customer("past_due", current_period_end="2026-12-24")
+		_, sub, _tenant = self._gx_customer("past_due", current_period_end="2026-12-24")
 		status, body = self._at(
 			"2026-12-26 10:00:00", admin.extend_grace, {"id": sub.name, "until": "2027-01-10"}
 		)
@@ -1880,7 +1886,7 @@ class TestRenewalAdminApi(RenewalsCase):
 		self.assertEqual(frappe.db.get_value("GX Tenant", tenant.name, "status"), "suspended")
 
 	def test_extend_grace_refused_when_press_cannot_resume(self):
-		_, sub, tenant = self._suspended_past_due()
+		_, sub, _tenant = self._suspended_past_due()
 		with patch.object(renewals, "resume_subscription_site") as resume:  # it logs and leaves it suspended
 			status, body = self._at(
 				"2026-12-26 10:00:00", admin.extend_grace, {"id": sub.name, "until": "2027-01-05"}
@@ -1958,7 +1964,7 @@ class TestRenewalAdminApi(RenewalsCase):
 		frappe.db.set_value(
 			"GX Tenant", t5.name, {"sync_status": "Not found", "sync_message": "No such site on Press"}
 		)
-		_, unmatched, t6 = self._direct_customer(
+		_, unmatched, _t6 = self._direct_customer(
 			"active", current_period_end="2027-01-20"
 		)  # no platform_site
 		_, _healthy, t7 = self._direct_customer("active", current_period_end="2027-01-20")
@@ -2180,7 +2186,7 @@ class TestRenewalAdminApi(RenewalsCase):
 		frappe.db.set_value("GX Subscription", unpaid.name, "suspended_by", "billing")
 		frappe.db.set_value("GX Tenant", unpaid_site.name, "status", "suspended")
 		# the same customer's other subscription, made later (so a payment for the plan applies to it)
-		_, sub, site = self._customer(
+		_, _sub, site = self._customer(
 			"provisioned", "active", current_period_end="2027-01-20", account=account
 		)
 		doc = frappe.get_doc("GX Account", account.name)
@@ -2431,3 +2437,325 @@ class TestRenewalAdminApi(RenewalsCase):
 		self.assertTrue(
 			frappe.db.exists("GX Audit Log", {"action": "renewal.due_date", "reference_name": legacy.name})
 		)
+
+
+class TestReactivatedEmail(RenewalsCase):
+	"""renewal-reactivated: exactly one email per site, whenever a site goes from suspended to running again
+	(renewals.site_running_again), whatever brought it back: a payment, Give extra days, the admin's Reactivate,
+	the job's retry of a resume Press refused. None while Press refuses, for a site that wasn't suspended, for a
+	site kept suspended, or for any other status change. A failure to build it never stops the resume."""
+
+	def setUp(self):
+		super().setUp()
+		self.commit = patch.object(frappe.db, "commit")  # the job commits per subscription
+		self.commit.start()
+		# Only this test's subscriptions take part in a run (tearDown rolls this back).
+		frappe.db.sql(
+			"update `tabGX Subscription` set status = 'canceled' where status in %(live)s",
+			{"live": renewals.LIVE},
+		)
+		self.layout_patch = patch.object(layout, "send", wraps=layout.send)
+		self.layout_send = self.layout_patch.start()
+
+	def tearDown(self):
+		self.layout_patch.stop()
+		self.commit.stop()
+		super().tearDown()
+
+	def _reactivated(self, account=None) -> list[dict]:
+		"""The "running again" emails queued (to `account`'s contact): brand, recipients, subject, the plain-text
+		lines and frappe.sendmail's arguments."""
+		found = []
+		for layout_call, mail in zip(
+			self.layout_send.call_args_list, self.sendmail.call_args_list, strict=True
+		):
+			brand, email, recipients = layout_call.args[:3]
+			if not email.subject.endswith(" is running again"):
+				continue
+			if account and recipients != [account.contact_email]:
+				continue
+			text = [
+				" ".join(line.split()) for line in html_to_plain_text(mail.kwargs["message"]).splitlines()
+			]
+			found.append(
+				{
+					"brand": brand,
+					"to": recipients,
+					"subject": email.subject,
+					"lines": text,
+					"mail": mail.kwargs,
+				}
+			)
+		return found
+
+	def _site(self, tenant) -> str:
+		return tenant.site_url.removeprefix("https://")
+
+	def _suspended(self, status="active", account=None, **dates):
+		"""A GrowthX customer's site, suspended (by the admin unless the subscription says otherwise)."""
+		account, sub, tenant = self._customer("provisioned", status, account=account, **dates)
+		frappe.db.set_value("GX Tenant", tenant.name, "status", "suspended")
+		return account, sub, tenant
+
+	def _pay(self, account, paid_on="2026-12-20", reference="pay-back"):
+		return payments.apply_payment(
+			frappe.get_doc("GX Account", account.name),
+			frappe.get_doc("GX Plan", PLAN),
+			reference,
+			getdate(paid_on),
+			"manual",
+		)
+
+	def _status(self, doc):
+		return frappe.db.get_value(doc.doctype, doc.name, "status")
+
+	def _at(self, when, fn, data=None):
+		with patch.object(renewals, "_now", return_value=get_datetime(when)):
+			return direct_tests._call(fn, data)
+
+	def assertOneEmail(self, account, tenant, brand="growthx") -> dict:
+		[email] = self._reactivated(account)
+		site = self._site(tenant)
+		self.assertEqual(
+			(email["brand"], email["to"], email["subject"]),
+			(brand, [account.contact_email], f"Your site {site} is running again"),
+		)
+		self.assertIn(f"Site: {site}", email["lines"])
+		self.assertIn("Open my site", email["lines"])
+		self.assertIn(f'href="{tenant.site_url}"', email["mail"]["message"])
+		self.assertIs(email["mail"]["now"], False)  # queued, in the status change's transaction
+		return email
+
+	# ------------------------------------------------------------ each way back
+
+	def test_a_payment_brings_the_site_back_with_one_email(self):
+		account, sub, tenant = self._suspended("suspended", current_period_end="2026-12-01")
+		frappe.db.set_value("GX Subscription", sub.name, "suspended_by", "billing")
+		self._pay(account, "2026-12-20")  # after a suspension: a month from the payment day
+		self.assertEqual(self._status(tenant), "ready")
+		email = self.assertOneEmail(account, tenant)
+		self.assertIn(
+			f"Your GrowthX plan for {self._site(tenant)} is active again, and your site is running. Your data is"
+			" just as you left it.",
+			email["lines"],
+		)
+		for line in ("ACTIVE", "Your site is back", "Hello Renewals,", "Plan: Monthly"):
+			self.assertIn(line, email["lines"])
+		self.assertIn("Active until: 20 Jan 2027", email["lines"])  # the paid period's end
+		self.assertEqual(email["mail"]["reply_to"], support_inbox())
+		self.assertEqual(
+			(email["mail"]["reference_doctype"], email["mail"]["reference_name"]),
+			("GX Subscription", sub.name),
+		)
+		log = frappe.get_last_doc("GX Audit Log", {"action": "renewal.email", "reference_name": sub.name})
+		self.assertEqual(log.details, f"reactivated ({tenant.name}) to {account.contact_email}")
+
+	def test_a_payment_by_an_admin_suspended_customer_emails_each_site_back(self):
+		"""The paid site comes back through the resume, the customer's other site through the account's
+		status change (set_customer_status): one email each."""
+		account, _other, other_site = self._suspended(current_period_end="2027-01-20")
+		_, paid, paid_site = self._suspended(account=account, current_period_end="2027-01-20")
+		frappe.db.set_value("GX Account", account.name, "status", "suspended")
+		sub, _details, _end = self._pay(account, "2026-12-20")
+		self.assertEqual(sub.name, paid.name)  # the newest subscription of the product
+		self.assertEqual([self._status(t) for t in (other_site, paid_site)], ["ready", "ready"])
+		emails = self._reactivated(account)
+		self.assertEqual(
+			sorted(e["subject"] for e in emails),
+			sorted(f"Your site {self._site(t)} is running again" for t in (other_site, paid_site)),
+		)
+
+	def test_a_site_kept_suspended_gets_no_email(self):
+		"""A payment brings back only the paid site: another one billing suspended stays off (keep=), unpaid."""
+		account, unpaid, unpaid_site = self._suspended("suspended", current_period_end="2026-11-01")
+		_, paid, paid_site = self._suspended("suspended", account=account, current_period_end="2026-11-01")
+		for sub in (unpaid, paid):
+			frappe.db.set_value("GX Subscription", sub.name, "suspended_by", "billing")
+		frappe.db.set_value("GX Account", account.name, "status", "suspended")
+		self._pay(account, "2026-12-01")
+		self.assertEqual([self._status(t) for t in (paid_site, unpaid_site)], ["ready", "suspended"])
+		self.assertOneEmail(account, paid_site)
+
+	def test_extra_days_bring_the_site_back_with_one_email(self):
+		account, sub, tenant = self._suspended("past_due", current_period_end="2026-12-17")
+		frappe.db.set_value(
+			"GX Subscription",
+			sub.name,
+			{
+				"status": "suspended",
+				"suspended_by": "billing",
+				"suspended_at": "2026-12-24 10:00:00",
+				"notified_stages": "-7,-3,-1,0,1,3,5",
+				"final_warning_on": "2026-12-22",
+			},
+		)
+		status, body = self._at(
+			"2026-12-26 10:00:00", admin.extend_grace, {"id": sub.name, "until": "2027-01-05"}
+		)
+		self.assertEqual(status, 200, body)
+		self.assertEqual(self._status(tenant), "ready")
+		email = self.assertOneEmail(account, tenant)
+		self.assertIn("Active until: 5 Jan 2027", email["lines"])  # the extra days' end
+
+	def test_reactivate_emails_each_suspended_site(self):
+		account, _first, first_site = self._customer("provisioned", "active", current_period_end="2027-01-20")
+		_, _second, second_site = self._customer(
+			"provisioned", "active", current_period_end="2027-01-20", account=account
+		)
+		suspend = {"id": account.name, "action": "suspend", "reason": "Chargeback"}
+		status, body = direct_tests._call(admin.update_customer_status, suspend)
+		self.assertEqual(status, 200, body)
+		self.assertEqual(self._reactivated(), [])  # suspending sends none
+		status, body = direct_tests._call(
+			admin.update_customer_status, {"id": account.name, "action": "reactivate"}
+		)
+		self.assertEqual(status, 200, body)
+		self.assertEqual([self._status(t) for t in (first_site, second_site)], ["ready", "ready"])
+		emails = self._reactivated(account)
+		self.assertEqual(len(emails), 2, emails)
+		self.assertEqual(
+			sorted(e["subject"] for e in emails),
+			sorted(f"Your site {self._site(t)} is running again" for t in (first_site, second_site)),
+		)
+		for email in emails:
+			self.assertIn("Active until: 20 Jan 2027", email["lines"])
+
+	def test_reactivate_into_a_trial_says_trial(self):
+		ends = add_days(now_datetime(), 10)
+		account, _sub, tenant = self._customer("provisioned", "trialing", trial_ends_at=ends)
+		frappe.db.set_value("GX Account", account.name, "status", "trial")
+		suspend = {"id": account.name, "action": "suspend", "reason": "Abuse report"}
+		self.assertEqual(direct_tests._call(admin.update_customer_status, suspend)[0], 200)
+		status, body = direct_tests._call(
+			admin.update_customer_status, {"id": account.name, "action": "reactivate"}
+		)
+		self.assertEqual((status, body["status"]), (200, "trial"), body)
+		email = self.assertOneEmail(account, tenant)
+		self.assertIn(
+			f"Your GrowthX trial for {self._site(tenant)} is active again, and your site is running. Your data is"
+			" just as you left it.",
+			email["lines"],
+		)
+		self.assertIn(f"Trial ends: {formats.day(ends)}", email["lines"])
+		self.assertFalse([line for line in email["lines"] if line.startswith("Active until")])
+
+	def test_press_refusing_sends_none_until_the_job_brings_the_site_back(self):
+		account, sub, tenant = self._suspended("suspended", current_period_end="2026-12-01")
+		frappe.db.set_value("GX Subscription", sub.name, "suspended_by", "billing")
+		self.press.fail_resume = True
+		self._pay(account, "2026-12-20")  # paid, but Press refused: still off, marked for the job
+		self.assertEqual(self._status(tenant), "suspended")
+		self.assertEqual(self._reactivated(), [])
+		with patch.object(renewals, "_now", return_value=get_datetime("2026-12-21 10:00:00")):
+			renewals.run()  # refused again
+		self.assertEqual(self._status(tenant), "suspended")
+		self.assertEqual(self._reactivated(), [])
+		self.press.fail_resume = False
+		with patch.object(renewals, "_now", return_value=get_datetime("2026-12-21 11:00:00")):
+			renewals.run()
+		self.assertEqual(self._status(tenant), "ready")
+		self.assertOneEmail(account, tenant)
+		with patch.object(renewals, "_now", return_value=get_datetime("2026-12-21 12:00:00")):
+			renewals.run()
+		self.assertEqual(len(self._reactivated(account)), 1)  # once per site
+
+	def test_reactivate_refused_by_press_sends_none_for_that_site(self):
+		account, _sub, tenant = self._customer("provisioned", "active", current_period_end="2027-01-20")
+		suspend = {"id": account.name, "action": "suspend", "reason": "Chargeback"}
+		self.assertEqual(direct_tests._call(admin.update_customer_status, suspend)[0], 200)
+		self.press.fail_resume = True
+		reactivate = {"id": account.name, "action": "reactivate"}
+		self.assertEqual(direct_tests._call(admin.update_customer_status, reactivate)[0], 200)
+		self.assertEqual(self._status(tenant), "suspended")
+		self.assertEqual(self._reactivated(), [])
+
+	def test_an_imported_site_counts_and_a_tbo_customer_gets_team_back_offices(self):
+		"""An ERPNext Direct site only changes status in Core (no Press call); its customer is emailed all the
+		same, from Team Back Office while the switch is on, naming TBO Cloud."""
+		if not frappe.db.exists("GX Product", DIRECT_PRODUCT):
+			frappe.get_doc(
+				{
+					"doctype": "GX Product",
+					"slug": DIRECT_PRODUCT,
+					"product_name": "Direct",
+					"availability": "hidden",
+				}
+			).insert()
+		brands.ensure_brands()
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		account, sub, tenant = self._customer("imported", "suspended", current_period_end="2026-12-01")
+		frappe.db.set_value("GX Tenant", tenant.name, {"status": "suspended", "product": DIRECT_PRODUCT})
+		frappe.db.set_value("GX Subscription", sub.name, "suspended_by", "billing")
+		self.assertEqual(brands.account_brand(account.name), "tbo")
+		self._pay(account, "2026-12-20")
+		self.assertEqual(self._status(tenant), "ready")
+		self.assertEqual(self.press.calls, [])
+		email = self.assertOneEmail(account, tenant, brand="tbo")
+		self.assertIn(
+			f"Your TBO Cloud plan for {self._site(tenant)} is active again, and your site is running. Your data"
+			" is just as you left it.",
+			email["lines"],
+		)
+		self.assertEqual(email["mail"]["sender"], "Team Back Office <noreply@teambackoffice.com>")
+		self.assertEqual(email["mail"]["reply_to"], "support@teambackoffice.com")
+		self.assertNotIn("growthx", email["mail"]["message"].lower())
+
+	# ------------------------------------------------------------ never sent
+
+	def test_a_site_that_was_not_suspended_gets_none(self):
+		account, sub, tenant = self._customer("provisioned", "active", current_period_end="2027-01-20")
+		renewals.resume_subscription_site(sub.name)
+		doc = frappe.get_doc("GX Account", account.name)
+		payments.set_customer_status(doc, "active", "suspended", "ready", "resume_site")
+		self._pay(account, "2026-12-20")
+		self.assertEqual(self._status(tenant), "ready")
+		self.assertEqual(self._reactivated(), [])
+		# nor any other status change: a suspension
+		payments.set_customer_status(doc, "suspended", "ready", "suspended", "suspend_site")
+		self.assertEqual(self._status(tenant), "suspended")
+		self.assertEqual(self._reactivated(), [])
+
+	def test_a_builder_failure_is_logged_and_the_site_still_comes_back(self):
+		_account, sub, tenant = self._suspended(current_period_end="2027-01-20")
+		with (
+			patch.object(
+				renewal_emails.billing_emails, "renewal_reactivated", side_effect=ValueError("boom")
+			),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			renewals.resume_subscription_site(sub.name)
+		self.assertEqual(self._status(tenant), "ready")
+		self.assertEqual(self._reactivated(), [])
+		log_error.assert_called_once()
+		self.assertEqual(
+			(log_error.call_args.kwargs["title"], log_error.call_args.kwargs["reference_name"]),
+			(renewal_emails.REACTIVATED_FAILED, tenant.name),
+		)
+		self.assertTrue(
+			frappe.db.exists("GX Audit Log", {"action": "renewal.resume", "reference_name": sub.name})
+		)
+
+	def test_a_deadlock_while_queueing_is_raised(self):
+		"""The database has undone the whole transaction, the resume with it: the caller must fail."""
+		_, sub, _tenant = self._suspended(current_period_end="2027-01-20")
+		clash = frappe.QueryDeadlockError("Deadlock found when trying to get lock")
+		with patch.object(layout, "send", side_effect=clash):
+			self.assertRaises(frappe.QueryDeadlockError, renewals.resume_subscription_site, sub.name)
+
+	def test_active_until(self):
+		"""The later of day 0 as the job counts it and the end of extra days; none when past, for a lifetime
+		plan, or for a subscription that isn't billed."""
+		_, sub, tenant = self._customer("provisioned", "active", current_period_end="2027-01-20")
+		tenant = frappe._dict(origin="provisioned")
+		with patch.object(renewals, "_now", return_value=get_datetime("2026-12-26 10:00:00")):
+			doc = frappe.get_doc("GX Subscription", sub.name)
+			self.assertEqual(renewal_emails.reactivated_until(doc, tenant), getdate("2027-01-20"))
+			doc.grace_until = "2027-02-01"
+			self.assertEqual(renewal_emails.reactivated_until(doc, tenant), getdate("2027-02-01"))
+			doc.grace_until, doc.current_period_end, doc.status = None, "2026-12-20", "past_due"
+			self.assertIsNone(renewal_emails.reactivated_until(doc, tenant))  # already past
+			doc.current_period_end, doc.status, doc.not_billed = "2027-01-20", "active", 1
+			self.assertIsNone(renewal_emails.reactivated_until(doc, tenant))
+			doc.not_billed, doc.billing_interval = 0, "one_time"
+			self.assertIsNone(renewal_emails.reactivated_until(doc, tenant))  # lifetime: nothing ends
+			self.assertIsNone(renewal_emails.reactivated_until(None, tenant))

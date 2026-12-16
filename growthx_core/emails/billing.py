@@ -588,6 +588,41 @@ def renewal_suspended(
 	)
 
 
+def renewal_reactivated(
+	brand: str,
+	*,
+	name: str | None,
+	site: str,
+	site_url: str | None,
+	plan_name: str | None,
+	until: str | None,
+	trial: bool = False,
+) -> Email:
+	"""renewal-reactivated (added 16 Dec, wording approved by Arun): the site is running again after a suspension,
+	whatever brought it back. `until`: the day its current period (paid, extra days or trial) ends, None when
+	there is none (the row is left out). trial: it came back into a GrowthX trial, whose end `until` is. The button
+	opens the site itself (`site_url`; none without an address). Nothing to pay, so no pay line: S-HELP."""
+	product = _product(brand)
+	return Email(
+		subject=f"Your site {site} is running again",
+		label="ACTIVE",
+		tone="success",  # the payment receipt's
+		title="Your site is back",
+		greeting_name=name,
+		intro=(
+			f"Your {product} {'trial' if trial else 'plan'} for {site} is active again, and your site is running."
+			" Your data is just as you left it.",
+		),
+		details=(
+			("Site", site),
+			("Plan", plan_name),
+			("Trial ends" if trial else "Active until", until),
+		),
+		button=Button("Open my site", site_url) if site_url else None,
+		closing=(_help(brand),),
+	)
+
+
 def renewal_canceled(
 	brand: str,
 	*,
@@ -1028,6 +1063,31 @@ def _renewal_suspended_worst(brand: str) -> Email:
 		first_payment=True,
 		online=False,
 	)
+
+
+def _reactivated(brand: str, **variant) -> Email:
+	"""renewal-reactivated's sample: suspended on 2 Jan 2027 (renewal-suspended's sample), paid on 4 Jan 2027 for
+	a month."""
+	values = _realistic(brand)
+	return renewal_reactivated(
+		brand,
+		name=values["name"],
+		site=values["site"],
+		site_url=f"https://{values['site']}",
+		plan_name=values["plan_name"],
+		**{"until": "4 Feb 2027", **variant},
+	)
+
+
+@sample("renewal-reactivated")
+def _renewal_reactivated(brand: str) -> Email:
+	return _reactivated(brand)
+
+
+@sample("renewal-reactivated-trial")
+def _renewal_reactivated_trial(brand: str) -> Email:
+	"""Reactivated by the admin while the trial hasn't ended (its last day, as in the trial samples)."""
+	return _reactivated(brand, trial=True, until="18 Dec 2026")
 
 
 @sample("renewal-canceled")
