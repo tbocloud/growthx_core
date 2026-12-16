@@ -16,6 +16,7 @@ from growthx_core.tests.test_email_layout import LayoutCase
 
 PASSWORD = "Long-Enough-Pass-91"
 HOSTILE = "<b>bold</b> {{ 7*7 }} {% raw %}"  # Review Focus 1: a subject or message a customer could type
+DIRECT = "erpnext-direct-test"  # a Direct product: an account whose only site is one is Team Back Office's
 
 
 class TicketCase(IntegrationTestCase):
@@ -137,6 +138,46 @@ class TestCustomerTickets(TicketCase):
 		self.assertNotIn("assignee", out)
 		_, reply = self.call(support.reply, self.alice, {"id": tid, "message": "thanks"})
 		self.assertNotIn("SECRET", json.dumps(reply))
+
+	def test_a_staff_message_without_a_name_is_from_the_accounts_support_team(self):
+		"""A staff message whose author name is blank reads as the brand's support team: Team Back Office
+		support on a TBO account's ticket, GrowthX support (as before) on everyone else's."""
+		if not frappe.db.exists("GX Product", DIRECT):
+			frappe.get_doc(
+				{"doctype": "GX Product", "slug": DIRECT, "product_name": DIRECT, "availability": "hidden"}
+			).insert()
+		alice_account = frappe.db.get_value("GX Account", {"user": self.alice})
+		frappe.get_doc(
+			{
+				"doctype": "GX Tenant",
+				"account": alice_account,
+				"product": DIRECT,
+				"origin": "imported",
+				"subdomain": "tkt-" + frappe.generate_hash(length=10),
+				"status": "ready",
+			}
+		).insert(ignore_permissions=True)
+		brands.ensure_brands()
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		self.assertEqual(brands.account_brand(alice_account), "tbo")
+
+		tbo_ticket, growthx_ticket = self.new_ticket(self.alice), self.new_ticket(self.bob)
+		for tid in (tbo_ticket, growthx_ticket):
+			self.call(admin.support_reply, self.staff, {"id": tid, "message": "Looking into it"})
+			for name in frappe.get_all("GX Ticket Message", {"ticket": tid}, pluck="name"):
+				frappe.db.set_value("GX Ticket Message", name, "author_name", "")
+
+		for user, tid, support_team in (
+			(self.alice, tbo_ticket, "Team Back Office support"),
+			(self.bob, growthx_ticket, "GrowthX support"),
+		):
+			status, out = self.call(support.ticket, user, {"id": tid})
+			self.assertEqual(status, 200, out)
+			self.assertEqual(
+				[(m["fromStaff"], m["authorName"]) for m in out["messages"]],
+				[(False, "Customer"), (True, support_team)],
+				support_team,
+			)
 
 	def test_a_staff_token_cannot_use_customer_endpoints_and_vice_versa(self):
 		status, _ = self.call(support.tickets, self.staff)

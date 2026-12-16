@@ -4,7 +4,7 @@ and never the team's internal notes. Rules live in growthx_core/support.py."""
 
 import frappe
 
-from growthx_core import support
+from growthx_core import brands, support
 from growthx_core.api.v1 import _serializers as s
 from growthx_core.api.v1._core import (
 	RateLimit,
@@ -46,7 +46,8 @@ def _detail(ticket) -> dict:
 		fields=["name", "author", "author_name", "is_staff", "body", "creation"],
 		order_by="creation asc, name asc",
 	)
-	return {**s.ticket(ticket), "messages": [s.ticket_message(r) for r in rows]}
+	brand = brands.account_brand(ticket.account)
+	return {**s.ticket(ticket), "messages": [s.ticket_message(r, brand=brand) for r in rows]}
 
 
 @endpoint(methods=("POST",), roles=("customer",), rate_limit=RateLimit(10, 60 * 60, by_user=True))

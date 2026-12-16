@@ -280,10 +280,16 @@ def ticket(row) -> dict:
 	}
 
 
-def ticket_message(row, admin=False) -> dict:
+def _support_team(brand: str) -> str:
+	return "GrowthX support" if brand == "growthx" else f"{brands.settings(brand).display_name} support"
+
+
+def ticket_message(row, admin=False, brand="growthx") -> dict:
+	"""A staff message with no author name is from the support team of `brand` (the ticket account's, in
+	the customer's view): GrowthX support, or Team Back Office support on a tbo account's ticket."""
 	out = {
 		"id": row.name,
-		"authorName": row.author_name or ("GrowthX support" if row.is_staff else "Customer"),
+		"authorName": row.author_name or (_support_team(brand) if row.is_staff else "Customer"),
 		"fromStaff": bool(cint(row.is_staff)),
 		"body": row.body,
 		"createdAt": iso(row.creation),

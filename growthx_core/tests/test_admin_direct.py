@@ -12,7 +12,7 @@ from frappe.core.utils import html_to_plain_text
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, nowdate
 
-from growthx_core import accounts, direct
+from growthx_core import accounts, brands, direct
 from growthx_core.api.v1 import _core, admin, admin_direct, auth, billing, customer
 from growthx_core.billing import billing_details, payments, payu
 from growthx_core.emails import formats
@@ -783,6 +783,65 @@ class TestDirectBilling(DirectCase):
 		frappe.set_user("Administrator")
 		self.assertEqual(status, 200, body)
 		client.archive_site.assert_not_called()
+
+	def test_a_team_back_office_customer_cannot_close_their_account_themselves(self):
+		"""The portal offers no self-service closing (ruling R15): a crafted call from a TBO account gets
+		409 needs_support, the team gets a ticket in the TBO inbox, and nothing is closed (billing would end
+		while the imported ERPNext site keeps running). The same account as GrowthX's (switch off) closes."""
+		brands.ensure_brands()
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		self.assertEqual(brands.account_brand(self.account), "tbo")
+		user = frappe.db.get_value("GX Account", self.account, "user")
+		frappe.db.set_value("GX Tenant", self.tenant.name, "press_site_id", SITE)
+		before = (
+			frappe.db.get_value("User", user, "enabled"),
+			frappe.db.get_value("GX Account", self.account, "status"),
+			frappe.db.get_value("GX Subscription", self.tenant.subscription, "status"),
+			frappe.db.get_value("GX Tenant", self.tenant.name, "status"),
+		)
+		self.sendmail.reset_mock()
+
+		def delete():
+			self._as_customer(self.email)
+			try:
+				with (
+					patch.object(runner, "get_client", return_value=MagicMock()),
+					patch.object(customer.tokens, "revoke_all") as revoke_all,
+					patch.object(frappe.db, "commit"),  # needs_support and runner.archive commit
+				):
+					return (*_call(customer.delete_account, {"confirm": self.email}), revoke_all)
+			finally:
+				frappe.set_user("Administrator")
+
+		status, body, revoke_all = delete()
+		self.assertEqual((status, body["error"]["code"]), (409, "needs_support"), body)
+		revoke_all.assert_not_called()
+		self.assertEqual(
+			(
+				frappe.db.get_value("User", user, "enabled"),
+				frappe.db.get_value("GX Account", self.account, "status"),
+				frappe.db.get_value("GX Subscription", self.tenant.subscription, "status"),
+				frappe.db.get_value("GX Tenant", self.tenant.name, "status"),
+			),
+			before,
+		)
+		self.assertTrue(
+			frappe.db.exists(
+				"GX Support Ticket", {"account": self.account, "subject": customer.DELETION_TICKET_SUBJECT}
+			)
+		)
+		self.assertTrue(
+			frappe.db.exists(
+				"GX Audit Log", {"action": "customer.delete_needs_support", "reference_name": self.account}
+			)
+		)
+		self.assertIn(
+			["support@teambackoffice.com"], [c.kwargs.get("recipients") for c in self.sendmail.call_args_list]
+		)
+
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 0)
+		status, body, _ = delete()
+		self.assertEqual(status, 200, body)
 
 	def test_send_payment_link_emails_the_billing_page(self):
 		self.sendmail.reset_mock()
