@@ -531,7 +531,8 @@ paths:
         session. The code step is always on for them, whatever the desk two-factor settings. A user who also has the
         admin, partner or customer role signs in with the password alone (**200**). Turning
         `growthx_content_portal_login` off refuses editors' login, code step and refresh and stops tokens they hold
-        (`401`). Google sign-in (`auth.google`) stays closed to them.
+        (`401`). Google sign-in (`auth.google`) stays closed to them. An editor whose account has had 10 wrong codes
+        (see `auth.login_code`) gets **429** for the right password, and no ticket or setup email.
       operationId: login
       x-phase: 1
       security: []
@@ -563,12 +564,24 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: |
+            `rate_limited`: too many requests ("Too many requests. Please try again later."; 5 per email and 20 per IP
+            address in 15 minutes), or a content editor with the right password whose account has had 10 wrong codes
+            ("Too many wrong codes for this account. Please try again tomorrow."; see `auth.login_code`). Show the
+            message. The `Retry-After` header gives the number of seconds to wait.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "503":
           description: |
             `email_unavailable` ("We couldn't send the setup email just now. Please try again in a few minutes."): a content
-            editor who hasn't set up their authenticator app yet, and Core couldn't send the setup email. No ticket is
-            issued; they log in again later.
+            editor who hasn't set up their authenticator app yet, and Core couldn't queue the setup email (Frappe sends
+            queued email after the request, so a mail server failure doesn't show here). No ticket is issued; they log
+            in again later.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -589,9 +602,13 @@ paths:
           the portal and desk.
         - A ticket lasts 10 minutes and works once. It checks at most five codes: the fifth wrong code ends it, and
           tries beyond five (for example, sent at the same moment) are refused unchecked.
+        - An account gets at most 10 wrong codes in 24 hours, across tickets, counted from the first; a right code
+          starts the count again. After the tenth, the code step answers **429** without checking the code (the
+          ticket ends), and so does `auth.login` with the right password, until the 24 hours end. Tries beyond ten
+          (for example, sent at the same moment) are refused unchecked. A code that isn't 6 digits doesn't count.
         - Before issuing the session Core checks again that the account is enabled and portal sign-in is on.
 
-        Rate-limited per IP address.
+        Rate-limited to 20 per 15 minutes per IP address.
       operationId: loginCode
       x-phase: 4
       security: []
@@ -622,11 +639,22 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "422":
-          description: "`validation_failed`: `fields.code` when the code isn't 6 digits 0-9 (it doesn't count as a wrong code), `fields.ticket` when the ticket is missing"
+          description: "`validation_failed`: `fields.code` when the code isn't 6 digits 0-9 (it doesn't count as a wrong code), `fields.ticket` when the ticket is missing, isn't a string or is over 100 characters"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: |
+            `rate_limited`: too many requests ("Too many requests. Please try again later."; 20 per IP address in 15
+            minutes), or the account has had 10 wrong codes in 24 hours ("Too many wrong codes for this account. Please
+            try again tomorrow."): the code wasn't checked, the ticket has ended and `auth.login` answers the same until
+            the 24 hours end. Show the message. The `Retry-After` header gives the number of seconds to wait.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /growthx_core.api.v1.auth.google:
     post:

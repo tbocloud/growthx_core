@@ -44,7 +44,7 @@ A slash (`{GROWTHX_API_URL}/catalogue.products`) is not a Frappe method and retu
 | Lists | `?page=1&pageSize=20` (max 100) → `{items, page, pageSize, total}`. Admin lists also take `q`, `status` and `sort` (e.g. `sort=-createdAt`). |
 | Ids | Opaque strings (e.g. `GXT-00004`, `solar-growth-month`). Don't parse them. |
 | Idempotency | `auth.signup`, `billing.create_checkout` and `admin.retry_provisioning` accept an `Idempotency-Key: <uuid>` header. Same key + same body within 24 h → the original response. Same key + different body → `409 idempotency_conflict`. |
-| Rate limits | Exceeding one → `429 rate_limited` with a `Retry-After` header (seconds). Login: 5 per email and 20 per IP per 15 min. Sign-up: 10 per IP per hour. Forgot password: 3 per email per 15 min. Contact form: 5 per IP per hour. |
+| Rate limits | Exceeding one → `429 rate_limited` with a `Retry-After` header (seconds). Login: 5 per email and 20 per IP per 15 min. Content editor code step (`auth.login_code`): 20 per IP per 15 min, and 10 wrong codes per account in 24 hours, across tickets (then `429` "Too many wrong codes for this account. Please try again tomorrow." from `auth.login_code` and from `auth.login` with the right password, §5.1). Sign-up: 10 per IP per hour. Forgot password: 3 per email per 15 min. Contact form: 5 per IP per hour. |
 | Caching | Every response sends `Cache-Control: no-store`. Don't cache them in the Next.js data cache. |
 
 ## 3. Authentication and sessions (OI-4)
@@ -187,8 +187,9 @@ POST {GROWTHX_API_URL}.auth.login_code
 - `enrolled: false`: they haven't set up the app yet. Core has emailed them the setup link (Frappe's "One Time Password (OTP) Registration Code" email). The QR code comes **by email only**: no response from Core contains the secret, a setup URI or a QR link, so the portal never shows one. Their first right code completes the setup.
 - `401 invalid_code` "That code isn't right. Check your authenticator app and try again.": stay on the code step. The ticket survives four wrong codes; the fifth ends it.
 - `401 code_expired` "Your sign-in timed out. Please log in again.": the ticket is unknown, expired, used or ended by five wrong codes, or the account was disabled or portal sign-in switched off since the password step. Go back to the password step.
-- `422` with `fields.code`: the code isn't 6 digits (0-9). It doesn't count as a wrong code.
-- `503 email_unavailable` from `auth.login` "We couldn't send the setup email just now. Please try again in a few minutes.": an editor who hasn't set up the app, and Core couldn't send the setup email. There is no ticket; they log in again later.
+- `422` with `fields.code`: the code isn't 6 digits (0-9). It doesn't count as a wrong code. With `fields.ticket`: the ticket is missing, isn't a string or is over 100 characters.
+- `429 rate_limited` "Too many wrong codes for this account. Please try again tomorrow.": the account has had 10 wrong codes in 24 hours, across tickets, counted from the first (a right code starts the count again). The code wasn't checked and the ticket has ended; until the 24 hours end, `auth.login` with the right password answers the same, with no ticket and no setup email. Show the message. `Retry-After` gives the seconds left. (Other `429`s are the usual request limits, §2.)
+- `503 email_unavailable` from `auth.login` "We couldn't send the setup email just now. Please try again in a few minutes.": an editor who hasn't set up the app, and Core couldn't queue the setup email (Frappe sends queued email after the request, so a mail server failure doesn't show here). There is no ticket; they log in again later.
 
 ```http
 POST {GROWTHX_API_URL}.auth.refresh
@@ -783,14 +784,14 @@ Emails (best effort, text escaped, subject `[TKT-00001] ...`): new ticket -> sup
 | 405 | `method_not_allowed` | e.g. POST to a GET endpoint |
 | 409 | `email_taken`, `site_not_ready`, `not_retryable`, `idempotency_conflict`, `slot_taken` | See the endpoints above |
 | 422 | `validation_failed`, `invalid_plan` | See `fields` |
-| 429 | `rate_limited` | Wait `Retry-After` seconds |
+| 429 | `rate_limited` | Wait `Retry-After` seconds. A content editor's account with 10 wrong codes in 24 hours gets it from `auth.login_code` and `auth.login` (§5.1) |
 | 500 | `internal_error` | Show a friendly message with `reference` |
 | 503 | `payment_unavailable` | Gateway not configured or unreachable |
 | 503 | `google_unavailable` | Google sign-in not configured or Google unreachable |
 | 503 | `microsoft_unavailable` | Microsoft sign-in not configured or Microsoft unreachable |
 | 503 | `github_unavailable` | GitHub sign-in not configured or GitHub unreachable |
 | 503 | `apple_unavailable` | Apple sign-in not configured or Apple unreachable |
-| 503 | `email_unavailable` | The sign-up code email couldn't be sent (§5.4), or a content editor's authenticator setup email (§5.1) |
+| 503 | `email_unavailable` | The sign-up code email couldn't be sent (§5.4), or a content editor's authenticator setup email couldn't be queued (§5.1) |
 | 503 | `hosting_unavailable` | Press couldn't be reached to remove a custom domain (§5.15) |
 
 ## 7. What the web app needs to add
