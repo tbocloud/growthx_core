@@ -70,6 +70,14 @@ def _count_try(user: str) -> int:
 	return tries
 
 
+def _log(title: str, message: str):
+	"""An Error Log with this title and message and nothing else, deferred so it survives the rollback
+	after the error. Written directly, not with `frappe.log_error`: that one stores the request
+	(`form_dict`, with the ticket and code; the email on `auth.login`) in the log's metadata and, with
+	Sentry set up, sends Sentry the raw request body, password included."""
+	frappe.get_doc({"doctype": "Error Log", "method": title, "error": message}).deferred_insert()
+
+
 def _expired() -> ApiError:
 	return ApiError(401, "code_expired", "Your sign-in timed out. Please log in again.")
 
@@ -106,9 +114,10 @@ def start(user: str) -> dict:
 
 
 def _send_setup_email(user: str, secret: str):
-	"""Frappe's authenticator setup email, with the link to the QR code. A failure logs only the
-	exception's name: Frappe's usual traceback keeps every frame's variables, and Frappe's frame here
-	holds the secret's otpauth:// URI and the QR page link."""
+	"""Frappe's authenticator setup email, with the link to the QR code. A failure leaves one Error Log,
+	"GrowthX: editor setup email failed", whose message is only the exception's class name: no
+	traceback (Frappe's frame here holds the secret's otpauth:// URI and the QR page link), and nothing
+	from the request (`_log`)."""
 	issuer = frappe.get_system_settings("otp_issuer_name")
 	failure = None
 	try:
@@ -116,9 +125,8 @@ def _send_setup_email(user: str, secret: str):
 	except Exception as e:
 		failure = type(e).__name__
 	if failure:
-		# Outside the except block: error reporting finds no exception (and no frames) to attach, and
-		# the ApiError carries none. Deferred, so the log survives the rollback after the error.
-		frappe.log_error(title="GrowthX: editor setup email failed", message=failure, defer_insert=True)
+		# Outside the except block, so the ApiError carries no exception context or frames.
+		_log("GrowthX: editor setup email failed", failure)
 		raise ApiError(
 			503,
 			"email_unavailable",
@@ -160,7 +168,7 @@ def verify(ticket: str, code: str) -> str:
 		if tries == MAX_CODE_TRIES:
 			# Once per window: only the try that made the count exactly the cap (INCR gives that
 			# number to one request), and only when it was wrong. The user's name and nothing else.
-			frappe.log_error(title="Editor sign-in: too many wrong codes", message=user, defer_insert=True)
+			_log("Editor sign-in: too many wrong codes", user)
 		if attempt == MAX_ATTEMPTS:
 			_forget(ticket)
 		raise ApiError(

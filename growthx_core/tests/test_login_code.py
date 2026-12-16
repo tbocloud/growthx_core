@@ -11,7 +11,7 @@ import io
 import json
 import time
 import uuid
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from datetime import UTC, datetime
 from unittest.mock import patch
 
@@ -21,8 +21,10 @@ import pyotp
 from frappe.tests import IntegrationTestCase
 from frappe.utils.password import update_password
 
+from growthx_core import login_code as login_codes
 from growthx_core import tokens
 from growthx_core.api.v1 import auth
+from growthx_core.api.v1._core import ApiError
 
 EDITOR_ROLE = "GrowthX Content Editor"
 PASSWORD = "Long-Enough-Pass-91"
@@ -30,6 +32,13 @@ WRONG_CODE_MESSAGE = "That code isn't right. Check your authenticator app and tr
 EXPIRED_MESSAGE = "Your sign-in timed out. Please log in again."
 TOO_MANY_MESSAGE = "Too many wrong codes for this account. Please try again tomorrow."
 DAY = 24 * 60 * 60
+# What the request around a logged event carries (dummies): none of it may reach the Error Log or Sentry.
+REQUEST_DUMMIES = {
+	"ticket": "dummy-ticket-Q7wZ3kV9pR2mX8nL4tY6",
+	"code": "135791",
+	"email": "dummy-sender@example.com",
+	"password": "Dummy-Request-Pass-62",
+}
 
 
 def _call(fn, **data):
@@ -83,6 +92,29 @@ def sign_in(email: str, password: str = PASSWORD) -> tuple[int, dict]:
 	if status != 202:
 		return status, body
 	return _call(auth.login_code, ticket=body["ticket"], code=_code(email))
+
+
+def _post_request(path: str, **fields):
+	"""A real POST request context: `fields` as the JSON body and in form_dict, as Frappe sets them."""
+	from werkzeug.test import EnvironBuilder
+	from werkzeug.wrappers import Request
+
+	frappe.local.request = Request(EnvironBuilder(method="POST", path=path, json=fields).get_environ())
+	frappe.local.form_dict = frappe._dict(fields)
+
+
+@contextmanager
+def deferred_error_logs():
+	"""The Error Log records deferred inside the block, captured instead of queued (the deferred-insert
+	queue is shared and outlives the test). Yields the list they are added to."""
+	logs = []
+
+	def capture(doctype, records):
+		if doctype == "Error Log":
+			logs.extend(records if isinstance(records, list) else [records])
+
+	with patch("frappe.deferred_insert.deferred_insert", side_effect=capture):
+		yield logs
 
 
 def remove_users(emails: list[str]):
@@ -180,7 +212,7 @@ class TestLoginCode(IntegrationTestCase):
 		started = frappe.utils.now_datetime()
 		tickets_before = len(frappe.cache.get_keys("gx_login_code"))
 		self.sendmail.side_effect = frappe.OutgoingEmailError("Please setup default outgoing Email Account")
-		with patch.object(frappe, "log_error") as log_error:
+		with deferred_error_logs() as logs:
 			result = self._login()
 		self._assert_error(
 			result,
@@ -188,13 +220,14 @@ class TestLoginCode(IntegrationTestCase):
 			"email_unavailable",
 			"We couldn't send the setup email just now. Please try again in a few minutes.",
 		)
-		# Logged once, by name only: with a message Frappe stores no traceback of frame variables.
-		log_error.assert_called_once()
-		self.assertEqual(log_error.call_args.kwargs["message"], "OutgoingEmailError")
-		self.assertIs(log_error.call_args.kwargs["defer_insert"], True)  # survives the rollback
+		# Logged once, deferred (survives the rollback), by name only: no traceback of frame variables.
+		self.assertEqual(
+			[(log["method"], log["error"]) for log in logs],
+			[("GrowthX: editor setup email failed", "OutgoingEmailError")],
+		)
 		secret = frappe.twofactor.get_otpsecret_for_(self.email)
 		new_logs = frappe.get_all("Error Log", {"creation": (">=", started)}, ["method", "error"])
-		for text in (json.dumps(result[1]), str(log_error.call_args_list), json.dumps(new_logs, default=str)):
+		for text in (json.dumps(result[1]), json.dumps(logs, default=str), json.dumps(new_logs, default=str)):
 			for secret_part in ("otpauth://", "/qrcode", secret):
 				self.assertNotIn(secret_part, text)
 		# No ticket was made, and no tokens.
@@ -324,7 +357,7 @@ class TestLoginCode(IntegrationTestCase):
 
 	def test_ten_wrong_codes_across_tickets_lock_the_account(self):
 		tickets = [self._ticket() for _ in range(4)]
-		with patch.object(frappe, "log_error"):
+		with deferred_error_logs():
 			for ticket, tries in zip(tickets, (4, 4, 2), strict=False):
 				for _ in range(tries):
 					result = self._send_code(ticket, _wrong_code(self.email))
@@ -393,18 +426,19 @@ class TestLoginCode(IntegrationTestCase):
 	def test_one_error_log_when_the_cap_is_reached(self):
 		frappe.cache.set(_account_key(self.email), 8, ex=60 * 60)
 		ticket = self._ticket()
-		with patch.object(frappe, "log_error") as log_error:
+		with deferred_error_logs() as logs:
 			self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
-			log_error.assert_not_called()  # 9
+			self.assertEqual(logs, [])  # 9
 			self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
-			log_error.assert_called_once()  # 10: the cap
+			self.assertEqual(len(logs), 1)  # 10: the cap
 			self._assert_error(
 				self._send_code(ticket, _code(self.email)), 429, "rate_limited", TOO_MANY_MESSAGE
 			)
 			self._assert_error(self._login(), 429, "rate_limited", TOO_MANY_MESSAGE)
-		# Once per window, and only the user's name: no ticket, code, secret or traceback.
-		log_error.assert_called_once_with(
-			title="Editor sign-in: too many wrong codes", message=self.email, defer_insert=True
+		# Once per window, deferred, and only the user's name: no ticket, code, secret or traceback.
+		self.assertEqual(
+			[(log["method"], log["error"]) for log in logs],
+			[("Editor sign-in: too many wrong codes", self.email)],
 		)
 
 	def test_tries_in_flight_cant_pass_the_account_cap(self):
@@ -415,15 +449,70 @@ class TestLoginCode(IntegrationTestCase):
 		frappe.cache.expire(_account_key(self.email), 60 * 60)
 		with (
 			patch.object(pyotp.TOTP, "verify") as check,
-			patch.object(frappe, "log_error") as log_error,
+			deferred_error_logs() as logs,
 		):
 			result = self._send_code(ticket, _code(self.email))
 		self._assert_error(result, 429, "rate_limited", TOO_MANY_MESSAGE)
 		check.assert_not_called()
-		log_error.assert_not_called()  # the try that reached the cap logged; refusals don't
+		self.assertEqual(logs, [])  # the try that reached the cap logged; refusals don't
 		self.assertIsNone(frappe.cache.get_value(_ticket_key(ticket), use_local_cache=False))
 		self.assertIsNone(frappe.cache.get(_counter_key(ticket)))
 		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+
+	# ---------------------------------------------------------------- what the logs keep
+
+	def _assert_only(self, logs, title, message):
+		"""One Error Log with exactly this title and message, and nothing from the request around it."""
+		self.assertEqual([(log["method"], log["error"]) for log in logs], [(title, message)])
+		self.assertFalse(bool(logs[0].get("metadata")), "the Error Log stored the request")
+		text = json.dumps(logs, default=str)
+		for field, value in REQUEST_DUMMIES.items():
+			self.assertFalse(value in text, f"the request's {field} reached the Error Log")
+		# The queued record becomes a v16 Error Log as Frappe's flush inserts it. `tabError Log` is MyISAM
+		# (no transactions), so the rollback can't undo this: the cleanup deletes it.
+		frappe.set_user("Administrator")
+		saved = frappe.get_doc({**logs[0], "doctype": "Error Log"}).insert()
+		self.addCleanup(frappe.db.delete, "Error Log", {"name": saved.name})
+		self.assertEqual((saved.method, saved.error, saved.metadata), (title, message, None))
+
+	def test_cap_log_keeps_the_request_out(self):
+		frappe.cache.set(_account_key(self.email), 9, ex=60 * 60)
+		ticket = self._ticket()
+		_post_request(
+			"/api/method/growthx_core.api.v1.auth.login_code",
+			ticket=REQUEST_DUMMIES["ticket"],
+			code=REQUEST_DUMMIES["code"],
+			client="web",
+		)
+		with (
+			deferred_error_logs() as logs,
+			patch("frappe.utils.sentry.capture_exception") as sentry,
+			self.assertRaises(ApiError) as refused,
+		):
+			login_codes.verify(ticket, _wrong_code(self.email))  # the tenth wrong code
+		self.assertEqual(refused.exception.code, "invalid_code")
+		self._assert_only(logs, "Editor sign-in: too many wrong codes", self.email)
+		sentry.assert_not_called()
+
+	def test_setup_email_log_keeps_the_request_out(self):
+		self.sendmail.side_effect = frappe.OutgoingEmailError("Please setup default outgoing Email Account")
+		_post_request(
+			"/api/method/growthx_core.api.v1.auth.login",
+			email=REQUEST_DUMMIES["email"],
+			password=REQUEST_DUMMIES["password"],
+			ticket=REQUEST_DUMMIES["ticket"],
+			code=REQUEST_DUMMIES["code"],
+			client="web",
+		)
+		with (
+			deferred_error_logs() as logs,
+			patch("frappe.utils.sentry.capture_exception") as sentry,
+			self.assertRaises(ApiError) as refused,
+		):
+			login_codes.start(self.email)
+		self.assertEqual(refused.exception.code, "email_unavailable")
+		self._assert_only(logs, "GrowthX: editor setup email failed", "OutgoingEmailError")
+		sentry.assert_not_called()
 
 	# ---------------------------------------------------------------- go-live
 
