@@ -1,14 +1,18 @@
 """Admin portal team: admin.staff, admin.add_staff, admin.update_staff, admin.remove_staff."""
 
 import json
+import re
 import uuid
 from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
+from frappe.utils import sha256_hash
 
-from growthx_core import accounts, tokens
+from growthx_core import accounts, brands, tokens
 from growthx_core.api.v1 import _core, admin
+from growthx_core.emails import account as account_emails
+from growthx_core.emails import layout
 
 ADMIN = "GrowthX Admin"
 EDITOR = "GrowthX Content Editor"
@@ -40,6 +44,7 @@ class TestAdminStaff(IntegrationTestCase):
 			frappe.db.set_value("User", name, "enabled", 0)
 		frappe.set_user(self.me)
 		self.mail = patch("frappe.sendmail").start()
+		self.layout_send = patch.object(layout, "send", wraps=layout.send).start()
 
 	def tearDown(self):
 		patch.stopall()
@@ -128,6 +133,84 @@ class TestAdminStaff(IntegrationTestCase):
 		self.assertEqual(
 			frappe.db.get_value("GX Audit Log", {"action": "staff.add", "reference_name": email}, "actor"),
 			self.me,
+		)
+
+	def test_the_invite_is_the_copy_decks(self):
+		"""staff-invite, in the GrowthX layout, at once, replies to the support inbox; the role named without the
+		brand; the link's lifetime from System Settings, the one auth.reset_password checks."""
+		self.enterContext(patch.dict(frappe.local.conf, {"growthx_web_url": "https://tbogrowthx.com"}))
+		real = frappe.get_system_settings
+		for role, label, seconds, lifetime in (
+			("admin", "Admin", 0, "24 hours"),
+			("content_editor", "Content editor", 1200, "20 minutes"),
+		):
+			with self.subTest(role=role):
+				email = f"new-{uuid.uuid4().hex[:6]}@example.com"
+				with patch.object(
+					frappe,
+					"get_system_settings",
+					side_effect=lambda key, s=seconds: s
+					if key == "reset_password_link_expiry_duration"
+					else real(key),
+				):
+					status, body = _call(admin.add_staff, {"email": email, "name": "Arjun Das", "role": role})
+				self.assertEqual(status, 201, body)
+				brand, sent, recipients = self.layout_send.call_args.args
+				self.assertEqual((brand, recipients), ("growthx", [email]))
+				key = re.search(r"/reset-password\?key=([0-9a-f]+)", sent.button.url).group(1)
+				self.assertEqual(frappe.db.get_value("User", email, "reset_password_key"), sha256_hash(key))
+				expected = account_emails.staff_invite(
+					"growthx",
+					name="Arjun Das",
+					role=label,
+					email=email,
+					password_link=f"https://tbogrowthx.com/reset-password?key={key}",
+					link_lifetime=lifetime,
+				)
+				self.assertEqual(sent, expected)
+				self.assertNotIn("GrowthX", label)
+				kwargs = self.mail.call_args.kwargs
+				self.assertEqual(kwargs["message"], layout.render("growthx", sent))
+				self.assertEqual(kwargs["reply_to"], brands.settings("growthx").support_email)
+				self.assertIsNone(kwargs.get("sender"))
+				self.assertIs(kwargs["now"], True)
+
+	def test_staff_invite_builder(self):
+		link = "https://tbogrowthx.com/reset-password?key=9c2f4e1a7b3d5f60"
+		self.enterContext(patch.dict(frappe.local.conf, {"growthx_web_url": "https://tbogrowthx.com"}))
+		email = account_emails.staff_invite(
+			"growthx",
+			name="Arjun Das",
+			role="Admin",
+			email="arjun@tbogrowthx.com",
+			password_link=link,
+			link_lifetime="24 hours",
+		)
+		self.assertEqual(
+			(email.subject, email.label, email.tone, email.title, email.greeting_name),
+			(
+				"You're invited to the GrowthX team",
+				"INVITATION",
+				"info",
+				"You're invited to the team",
+				"Arjun Das",
+			),
+		)
+		self.assertEqual(email.intro, ("You've been added to the GrowthX team.",))
+		self.assertEqual(email.details_heading, "Your access")
+		self.assertEqual(email.details, (("Role", "Admin"), ("Sign-in email", "arjun@tbogrowthx.com")))
+		self.assertEqual(email.button, layout.Button("Set your password", link))
+		self.assertEqual(len(email.closing), 1)
+		closing = re.sub(r'<a\b[^>]*?\bhref="([^"]*)"[^>]*>(.*?)</a>', r"[\2](\1)", str(email.closing[0]))
+		self.assertEqual(
+			closing,
+			"Set your password with the button below, then sign in at"
+			" [https://tbogrowthx.com/login](https://tbogrowthx.com/login). The link works once and expires in"
+			" 24 hours. If it has expired, use Forgot password on the sign-in page.",
+		)
+		self.assertEqual(
+			[account_emails.role_label(role) for role in ("admin", "content_editor")],
+			["Admin", "Content editor"],
 		)
 
 	def test_add_survives_a_mail_failure(self):

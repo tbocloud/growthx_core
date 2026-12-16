@@ -9,6 +9,7 @@ from frappe.tests import IntegrationTestCase
 
 from growthx_core import signup_codes
 from growthx_core.api.v1 import _core, auth, signup, tenant
+from growthx_core.emails import layout
 from growthx_core.provisioning import runner
 from growthx_core.provisioning.press import PressError, RealPressClient
 
@@ -217,23 +218,38 @@ class TestSignupV2(IntegrationTestCase):
 
 	# ---- site-ready email (step 3)
 
+	def _ready_html(self, site, provider=None, has_password=True) -> str:
+		"""The site-ready email (core-site-ready) for `site`, rendered."""
+		with patch.dict(frappe.conf, {"growthx_web_url": "https://tbogrowthx.com"}):
+			email = runner._ready_email(
+				site,
+				brand="growthx",
+				name=None,
+				login_email="noor@example.com",
+				provider=provider,
+				has_password=has_password,
+			)
+			return layout.render("growthx", email)
+
 	def test_ready_email_has_the_site_address_and_how_to_sign_in(self):
 		site = frappe._dict(
 			display_name="Noor <Solar>", name="GXT-1", site_url="https://noor-solar.tbogrowthx.com"
 		)
-		with patch.dict(frappe.conf, {"growthx_web_url": "https://tbogrowthx.com"}):
-			html = runner._ready_email(site, "noor@example.com", google=False)
-			google_html = runner._ready_email(site, "noor@example.com", google=True)
+		html = self._ready_html(site)
+		google_html = self._ready_html(site, provider="google", has_password=False)
 		self.assertIn('href="https://noor-solar.tbogrowthx.com"', html)
 		self.assertIn("noor@example.com", html)
-		self.assertIn('href="https://tbogrowthx.com/login"', html)
-		self.assertIn("Open app", html)
+		self.assertIn('href="https://tbogrowthx.com/customer"', html)  # Open my app, on the dashboard
+		self.assertIn("Open my app", html)
 		self.assertIn('href="https://tbogrowthx.com/forgot-password"', html)
-		self.assertIn("email and the password", html)
-		self.assertIn("Noor &lt;Solar&gt;", html)
+		self.assertIn("Your email and password", html)
 		self.assertIn("Continue with Google", google_html)
 		self.assertNotIn("Email Link", html)  # customer sites can't send it yet
-		self.assertNotIn("email and the password", google_html)
+		self.assertNotIn("Your email and password", google_html)
+		# without an address, the site's display name, escaped
+		html = self._ready_html(frappe._dict(display_name="Noor <Solar>", name="GXT-1", site_url=None))
+		self.assertIn("Noor &lt;Solar&gt;", html)
+		self.assertNotIn("<Solar>", html)
 
 	def test_ready_email_for_a_site_without_the_theme_uses_its_own_login(self):
 		# Laundry installs no growthx_theme, so there is no "Open app" sign-in: the customer signs in
@@ -247,12 +263,11 @@ class TestSignupV2(IntegrationTestCase):
 			site_url="https://noor-laundry.tbogrowthx.com",
 			product="test-no-theme",
 		)
-		with patch.dict(frappe.conf, {"growthx_web_url": "https://tbogrowthx.com"}):
-			html = runner._ready_email(site, "noor@example.com", google=True)
+		html = self._ready_html(site, provider="google", has_password=False)
 		self.assertIn('href="https://noor-laundry.tbogrowthx.com/login"', html)
 		self.assertIn("Login with Email Link", html)
 		self.assertIn("noor@example.com", html)
-		self.assertNotIn("Open app", html)
+		self.assertNotIn('href="https://tbogrowthx.com/customer"', html)  # no Open my app on the dashboard
 		self.assertNotIn("Continue with Google", html)
 
 	def test_ready_email_goes_to_the_account_and_knows_google(self):
@@ -264,7 +279,7 @@ class TestSignupV2(IntegrationTestCase):
 		with patch("frappe.sendmail") as sendmail:
 			runner._send_ready_email(tenant)
 		self.assertEqual(sendmail.call_args.kwargs["recipients"], ["gx-signup-v2-welcome@example.com"])
-		self.assertIn("email and the password", sendmail.call_args.kwargs["message"])
+		self.assertIn("Your email and password", sendmail.call_args.kwargs["message"])
 		self.assertNotIn("Long-Enough-Pass-91", sendmail.call_args.kwargs["message"])
 
 		frappe.set_user("Administrator")

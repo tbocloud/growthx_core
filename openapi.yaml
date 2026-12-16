@@ -547,6 +547,14 @@ paths:
                 email: { type: string, format: email }
                 password: { type: string, format: password }
                 client: { $ref: "#/components/schemas/ClientKind" }
+                brand:
+                  allOf:
+                    - $ref: "#/components/schemas/Brand"
+                  description: |
+                    The website the sign-in is for; default `growthx` (today's behaviour). With `tbo` (the Team Back
+                    Office portal) only a customer whose `user.brand` is `tbo` signs in. Anyone else (a `growthx`
+                    customer, staff, a partner, a content editor, and everyone while the switch is off) gets the same
+                    `401 invalid_credentials` as a wrong password, and no token. Any other value: `422`.
       responses:
         "200":
           description: Logged in
@@ -559,7 +567,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/LoginCodeRequired" }
         "401":
-          description: "`invalid_credentials`: wrong email or password, or the account is disabled (the response does not say which)"
+          description: "`invalid_credentials`: wrong email or password, the account is disabled, or with `brand: tbo` it isn't a `tbo` customer (the response does not say which)"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -691,6 +699,15 @@ paths:
                 signInOnly:
                   type: boolean
                   description: "Sign-in-only mode (`/login?site=`): a new email gets `404 no_account` instead of a `202`"
+                brand:
+                  allOf:
+                    - $ref: "#/components/schemas/Brand"
+                  description: |
+                    The website the sign-in is for; default `growthx` (today's behaviour). With `tbo` (the Team Back
+                    Office portal) Core exchanges the code with the portal's own Google client (`tbo_google_oauth_*`
+                    in site_config; redirect URI `https://portal.teambackoffice.com/api/auth/google/callback`) and signs
+                    in only an existing customer whose `user.brand` is `tbo`. Anyone else, and everyone while the switch
+                    is off, gets `404 no_account`, as an unknown email does; there's never a `202`. Any other value: `422`.
       responses:
         "200":
           description: Logged in
@@ -723,7 +740,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "404":
-          description: "`no_account`: with `signInOnly`, there's no GrowthX account for this Google account"
+          description: "`no_account`: with `signInOnly`, there's no GrowthX account for this Google account; with `brand: tbo`, no `tbo` customer has it"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -776,6 +793,17 @@ paths:
                 signInOnly:
                   type: boolean
                   description: "Sign-in-only mode (`/login?site=`): a new customer email gets `404 no_account` instead of a `202`"
+                brand:
+                  allOf:
+                    - $ref: "#/components/schemas/Brand"
+                  description: |
+                    The website the sign-in is for; default `growthx` (today's behaviour). With `tbo` (the Team Back
+                    Office portal) Core exchanges the code with the portal's own app registration
+                    (`tbo_microsoft_oauth_*` in site_config; redirect URI
+                    `https://portal.teambackoffice.com/api/auth/microsoft/callback`) and signs in only an existing
+                    customer whose `user.brand` is `tbo`. Staff are never signed in, created or made admin there. Anyone
+                    else, and everyone while the switch is off, gets `404 no_account`, as an unknown email does; there's
+                    never a `202`. Any other value: `422`.
       responses:
         "200":
           description: Logged in
@@ -794,7 +822,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "404":
-          description: "`no_account`: with `signInOnly`, there's no GrowthX account for this Microsoft account"
+          description: "`no_account`: with `signInOnly`, there's no GrowthX account for this Microsoft account; with `brand: tbo`, no `tbo` customer has it (staff included)"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -956,6 +984,14 @@ paths:
                 provider: { type: string, enum: [google, microsoft, github, apple] }
                 code: { type: string, maxLength: 2048 }
                 codeVerifier: { type: string, maxLength: 128 }
+                brand:
+                  allOf:
+                    - $ref: "#/components/schemas/Brand"
+                  description: |
+                    The website the link is made on; default `growthx` (today's behaviour). With `tbo` (the Team Back
+                    Office portal) `provider` must be `google` or `microsoft`, the code is exchanged with the portal's
+                    own keys (as in `auth.google` and `auth.microsoft`), and a user whose `user.brand` isn't `tbo` gets
+                    `404 no_account`. Any other value: `422`.
       responses:
         "200":
           description: Linked
@@ -968,11 +1004,17 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404":
+          description: "`no_account`: with `brand: tbo`, the logged-in user isn't a `tbo` customer"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "409":
           description: "`already_linked`, `provider_linked` or `not_linkable`"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /growthx_core.api.v1.auth.unlink_provider:
@@ -1613,27 +1655,20 @@ paths:
   /growthx_core.api.v1.customer.delete_account:
     post:
       tags: [customer]
-      summary: Close the account (delete it)
+      summary: Ask to close the account (our support team closes it)
       description: |
-        Cancels the account's open checkouts (their unpaid invoices too) and subscriptions, archives its sites
-        (Press backs each one up before deleting it) and blocks signing in; every session is revoked. Paid tax
-        invoices are kept — GST keeps them, and they carry the customer's name. `422 validation_failed` with
-        `fields.confirm` when the typed confirmation isn't the account's email address. On a 409 the account
-        isn't closed: none of the deletion is kept (its checkouts, subscriptions, sites and sign-in are as
-        they were).
-        - `payment_in_progress`: an online payment may still go through in minutes (a PayU attempt Queued
-          under 30 minutes old), or the request clashed with a payment being applied or the renewal job (a
-          deadlock, a lock wait that timed out, or an invoice or Payment Request the payment changed or locked
-          meanwhile). Only an Error Log is written (so a clash that keeps coming back shows). Try again in a
-          few minutes.
-        - `needs_support`: someone at GrowthX must look first: an open invoice is part-paid, PayU has
-          authorized a payment that isn't applied yet, or ERPNext refused to cancel an open invoice (a
-          closed accounting period, frozen accounts). Core records it: a high-priority `billing` support
-          ticket "Close my account" on the account (support@ is emailed; while one is open, trying again
-          opens no other and adds a note to it), a line in the account's history in Admin
-          (`delete_needs_support`, naming the ticket) and an Error Log. The ticket shows in the customer's own
-          tickets with a generic message ("a payment or invoice needs our attention"); the reason is in an
-          internal note only the team sees. Tell the customer the team will contact them.
+        Accounts are closed by our support team only: this records the customer's request and closes nothing.
+        No checkout or subscription is cancelled, no site is archived, and the customer stays signed in.
+        `422 validation_failed` with `fields.confirm` when the typed confirmation isn't the account's email
+        address. Otherwise every account, of either brand, gets 409:
+        - `needs_support`, with the message "Accounts are closed by our support team. We've let them know,
+          and they'll contact you." Core records the request: a high-priority `billing` support ticket "Close
+          my account" on the account (support@ is emailed; while one is open, asking again opens no other and
+          adds a note to it) and a line in the account's history in Admin (`delete_needs_support`, naming the
+          ticket). The ticket shows in the customer's own tickets; the team's note is internal. No Error Log:
+          a request is the normal path. The team closes the account with `admin.close_customer`.
+        - `payment_in_progress`: the account was busy (a payment being applied, or the renewal job: a lock
+          wait that timed out or a deadlock). Nothing is recorded but an Error Log. Try again in a few minutes.
         - `idempotency_conflict`: the Idempotency-Key was used with a different body. Nothing is recorded.
       operationId: deleteCustomerAccount
       x-phase: 2
@@ -1654,7 +1689,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "409":
-          description: "`payment_in_progress` (try again in a few minutes), `needs_support` (the team must look first: a support ticket, an audit line and an Error Log are recorded; see above) or `idempotency_conflict`; the account isn't closed"
+          description: "`needs_support` (always: the request is recorded as a support ticket and an audit line; see above), `payment_in_progress` (the account was busy; try again in a few minutes) or `idempotency_conflict`; the account isn't closed"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3393,11 +3428,83 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: "`invalid_transition`: the action doesn't apply to the customer's status (or there's no trial to extend). `billing_suspended`: a reactivate for a customer whose site the renewal job suspended for non-payment; use `admin.extend_grace` (Give extra days) instead"
+          description: "`account_closed`: a suspend for an account the team closed (`closed` in the customer's details; it may still read `trial`). `invalid_transition`: the action doesn't apply to the customer's status (or there's no trial to extend, as for a closed account). `billing_suspended`: a reactivate for a customer whose site the renewal job suspended for non-payment; use `admin.extend_grace` (Give extra days) instead"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.close_customer:
+    post:
+      tags: [admin]
+      summary: Close a customer's account
+      description: |
+        Accounts are closed by the team only: a customer's own request (`customer.delete_account`) opens a
+        "Close my account" support ticket, and the team closes the account here. It cancels the account's open
+        checkouts (their unpaid invoices too) and every subscription that isn't canceled, archives every site
+        that isn't archived (Press backs each one up before deleting it; an imported ERPNext site is never
+        deleted on Press, only marked archived, and its billing stops), revokes every session and disables the
+        customer's sign-in. A Team Back Office account is closed the same way. Paid tax invoices are kept. The
+        account's status follows its subscriptions (`churned`). `history` gets `close` with the reason; if the
+        account has an open "Close my account" ticket, it gets an internal note "Account closed by the team:
+        {reason}" (its status is left to support). No email goes to the customer.
+
+        `confirm` must be the customer's contact email (case ignored), else `422 validation_failed` with
+        `fields.confirm`. On a 409 nothing has changed:
+        - `already_closed`: the customer can't sign in, no subscription is left that isn't canceled, and every
+          site is archived.
+        - `sites_not_closable`: a site must not be archived yet, the same checks as `admin.terminate_tenant`.
+          The message names each one ("Can't close this account yet: ..."): a site still being set up (wait
+          for it to finish), or an ERPNext Direct (imported) site that is switched off, suspended or not yet
+          switched back on by the hosting platform. Archived, it would leave the platform's list and stay off
+          for good: switch it back on first (Give extra days or Reactivate), then close.
+        - `payment_in_progress`: a PayU payment may still go through in minutes (an attempt Queued under 30
+          minutes old), or the request clashed with a payment being applied or the renewal job (an Error Log
+          is written). Try again in a few minutes.
+        - `needs_attention`: an open checkout must be looked at first; the message names it ("Can't close this
+          account yet: ..."): its invoice is part-paid, PayU has authorized a payment that isn't applied yet,
+          or ERPNext refused to cancel its invoice (a closed accounting period, frozen accounts; the traceback
+          is in the Error Log). No support ticket is opened.
+
+        `502 press_unavailable`: Press couldn't be reached while archiving a site. Each site archived before it
+        stays archived, and the subscriptions stay canceled if one was; call it again to finish. Accepts
+        `Idempotency-Key`: a new key per intended action.
+      operationId: adminCloseCustomer
+      x-phase: 2
+      x-roles: [admin]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, reason, confirm]
+              properties:
+                id: { type: string, description: Customer id }
+                reason: { type: string, maxLength: 500, description: Why the account is closed; goes in the history }
+                confirm: { type: string, description: "The admin types the customer's contact email to confirm", example: noor@noorsolar.com }
+      responses:
+        "200":
+          description: Closed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminCustomerDetail" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`already_closed`, `sites_not_closable` (a site to wait for or switch back on first; the message names each), `payment_in_progress` (try again in a few minutes) or `needs_attention` (an open checkout to look at first; the message says which); nothing has changed"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "502":
+          description: "`press_unavailable`: Press couldn't be reached while archiving a site; sites archived before it stay so; call again to finish"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /growthx_core.api.v1.admin.record_payment:
     post:
@@ -3462,7 +3569,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: "`invalid_transition`: the customer is churned. `duplicate_payment`: this reference is already recorded on the subscription. `payment_in_progress`: an online payment for this product is under way (see above), or the database cancelled this request in a clash with a payment being applied: try again."
+          description: "`account_closed`: the account was closed by the team (`closed` in the customer's details); nothing is recorded. `invalid_transition`: the customer is churned. `duplicate_payment`: this reference is already recorded on the subscription. `payment_in_progress`: an online payment for this product is under way (see above), or the database cancelled this request in a clash with a payment being applied: try again."
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -5172,7 +5279,7 @@ paths:
                   url:
                     type: string
                     format: uri
-                    example: "https://stayvex.in/api/preview?path=%2Fpricing&exp=1765790600&sig=3f6c..."
+                    example: "https://stayvex.in/api/preview?path=%2Fpricing&exp=1765790600&sig=3f6c2b9e"
                   expiresAt:
                     type: string
                     format: date-time
@@ -5885,14 +5992,24 @@ components:
         doesn't accept the token. A user who is also an admin gets `admin`. In Core desk the same role has
         two-factor login with the same authenticator secret.
 
+    Brand:
+      type: string
+      enum: [growthx, tbo]
+      description: |
+        `tbo`: Team Back Office, the portal for ERPNext Direct customers (portal.teambackoffice.com). An account is
+        `tbo` when every site it has that isn't archived is an ERPNext Direct site (with only archived sites: when
+        all of them are). Everyone else is `growthx`: staff, partners, content editors, and every account while
+        Core's Team Back Office switch (GX Brand `tbo` → Enabled) is off.
+
     User:
       type: object
-      required: [id, name, email, role]
+      required: [id, name, email, role, brand]
       properties:
         id: { type: string }
         name: { type: string, example: Amina Noor }
         email: { type: string, format: email }
         role: { $ref: "#/components/schemas/Role" }
+        brand: { $ref: "#/components/schemas/Brand" }
         company: { type: string, nullable: true, example: Noor Solar }
         partnerStatus:
           type: string
@@ -6237,7 +6354,7 @@ components:
       required: [id, number, status, subtotal, tax, total, issuedAt]
       properties:
         id: { type: string }
-        number: { type: string, example: GX/26-27/0001, description: "GST invoice number: GX/<financial year>/<sequence>, at most 16 characters" }
+        number: { type: string, example: GX/26-27/0001, description: "GST invoice number in the series of the brand it was issued under, at most 16 characters: GX/<financial year>/<sequence> (growthx), TBO/<financial year>/<sequence> by default (tbo; the series is a setting). Do not parse it." }
         status: { $ref: "#/components/schemas/InvoiceStatus" }
         subtotal: { $ref: "#/components/schemas/Money" }
         tax: { $ref: "#/components/schemas/Money", description: "Total GST (CGST+SGST, or IGST)" }
@@ -6884,10 +7001,11 @@ components:
 
     AdminCustomer:
       type: object
-      required: [id, company, contactEmail, status, createdAt]
+      required: [id, company, brand, contactEmail, status, createdAt]
       properties:
         id: { type: string }
         company: { type: string }
+        brand: { $ref: "#/components/schemas/Brand" }
         contactEmail: { type: string, format: email }
         status: { $ref: "#/components/schemas/CustomerStatus" }
         plan: { type: string, nullable: true }
@@ -6899,8 +7017,11 @@ components:
       allOf:
         - $ref: "#/components/schemas/AdminCustomer"
         - type: object
-          required: [billingCountry, exportBilling, sites, subscriptions, history]
+          required: [billingCountry, exportBilling, sites, subscriptions, history, closed]
           properties:
+            closed:
+              type: boolean
+              description: "The team closed the account (`admin.close_customer`): the customer can't sign in, no subscription is left that isn't canceled, and every site is archived. Its `status` may still read `trial` (an account that had no subscription) or `churned`. Record payment and Suspend refuse it (`409 account_closed`)."
             contactName: { type: string, nullable: true }
             country: { type: string, nullable: true, example: India }
             billingCountry:
@@ -6938,7 +7059,7 @@ components:
                 properties:
                   at: { type: string, format: date-time }
                   actor: { type: string }
-                  action: { type: string, enum: [extend_trial, suspend, reactivate, record_payment, online_payment, online_payment_cancelled, billing_details_updated, delete_needs_support, delete_account] }
+                  action: { type: string, enum: [extend_trial, suspend, reactivate, record_payment, online_payment, online_payment_cancelled, billing_details_updated, delete_needs_support, delete_account, close] }
                   details: { type: string, example: "trial → suspended: Chargeback" }
 
     AuditLogEntry:
@@ -6961,11 +7082,12 @@ components:
 
     AdminTenant:
       type: object
-      required: [id, customerId, customerName, productSlug, status, attempts, createdAt, updatedAt]
+      required: [id, customerId, customerName, brand, productSlug, status, attempts, createdAt, updatedAt]
       properties:
         id: { type: string }
         customerId: { type: string }
         customerName: { type: string }
+        brand: { $ref: "#/components/schemas/Brand" }
         productSlug: { type: string }
         origin:
           type: string

@@ -282,7 +282,7 @@ def add_direct_site():
 	)
 
 	invite = created_account or not accounts.has_password(user)
-	email_sent = direct.send_invite(account, host, plan, user) if invite else None
+	email_sent = direct.send_invite(account, host, plan, user, tenant) if invite else None
 	if invite and not email_sent:
 		warnings.append("invite_not_sent")
 	return 201, _result(
@@ -343,7 +343,7 @@ def send_payment_link():
 	plan = frappe.get_doc("GX Plan", sub.plan)
 	site = (tenant.site_url or tenant.display_name or tenant.name).removeprefix("https://")
 	if not direct.send_payment_link(
-		account, site, plan, account.user, with_password=not accounts.has_password(account.user)
+		account, site, plan, account.user, not accounts.has_password(account.user), tenant
 	):
 		raise ApiError(502, "email_failed", "The email could not be sent. Check the outgoing email account.")
 	audit(

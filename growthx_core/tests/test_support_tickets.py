@@ -1,16 +1,22 @@
-"""Support tickets: customer endpoints (support.*) and the team's (admin.support_*)."""
+"""Support tickets: customer endpoints (support.*) and the team's (admin.support_*); the ticket emails, queued
+through the real frappe.sendmail, with customer text that looks like HTML or a template."""
 
 import json
 from unittest.mock import patch
 
 import frappe
+from frappe.core.utils import html_to_plain_text
 from frappe.tests import IntegrationTestCase
 
-from growthx_core import accounts, tokens
+from growthx_core import accounts, brands, tokens
 from growthx_core import support as rules
 from growthx_core.api.v1 import _core, admin, support
+from growthx_core.emails import layout
+from growthx_core.tests.test_email_layout import LayoutCase
 
 PASSWORD = "Long-Enough-Pass-91"
+HOSTILE = "<b>bold</b> {{ 7*7 }} {% raw %}"  # Review Focus 1: a subject or message a customer could type
+DIRECT = "erpnext-direct-test"  # a Direct product: an account whose only site is one is Team Back Office's
 
 
 class TicketCase(IntegrationTestCase):
@@ -133,6 +139,46 @@ class TestCustomerTickets(TicketCase):
 		_, reply = self.call(support.reply, self.alice, {"id": tid, "message": "thanks"})
 		self.assertNotIn("SECRET", json.dumps(reply))
 
+	def test_a_staff_message_without_a_name_is_from_the_accounts_support_team(self):
+		"""A staff message whose author name is blank reads as the brand's support team: Team Back Office
+		support on a TBO account's ticket, GrowthX support (as before) on everyone else's."""
+		if not frappe.db.exists("GX Product", DIRECT):
+			frappe.get_doc(
+				{"doctype": "GX Product", "slug": DIRECT, "product_name": DIRECT, "availability": "hidden"}
+			).insert()
+		alice_account = frappe.db.get_value("GX Account", {"user": self.alice})
+		frappe.get_doc(
+			{
+				"doctype": "GX Tenant",
+				"account": alice_account,
+				"product": DIRECT,
+				"origin": "imported",
+				"subdomain": "tkt-" + frappe.generate_hash(length=10),
+				"status": "ready",
+			}
+		).insert(ignore_permissions=True)
+		brands.ensure_brands()
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		self.assertEqual(brands.account_brand(alice_account), "tbo")
+
+		tbo_ticket, growthx_ticket = self.new_ticket(self.alice), self.new_ticket(self.bob)
+		for tid in (tbo_ticket, growthx_ticket):
+			self.call(admin.support_reply, self.staff, {"id": tid, "message": "Looking into it"})
+			for name in frappe.get_all("GX Ticket Message", {"ticket": tid}, pluck="name"):
+				frappe.db.set_value("GX Ticket Message", name, "author_name", "")
+
+		for user, tid, support_team in (
+			(self.alice, tbo_ticket, "Team Back Office support"),
+			(self.bob, growthx_ticket, "GrowthX support"),
+		):
+			status, out = self.call(support.ticket, user, {"id": tid})
+			self.assertEqual(status, 200, out)
+			self.assertEqual(
+				[(m["fromStaff"], m["authorName"]) for m in out["messages"]],
+				[(False, "Customer"), (True, support_team)],
+				support_team,
+			)
+
 	def test_a_staff_token_cannot_use_customer_endpoints_and_vice_versa(self):
 		status, _ = self.call(support.tickets, self.staff)
 		self.assertEqual(status, 403)
@@ -200,6 +246,14 @@ class TestAdminTickets(TicketCase):
 		# Frappe strips the tag when the message is saved; either way no markup reaches the email.
 		self.assertIn("On it", kwargs["message"])
 		self.assertNotIn("<script>", kwargs["message"])
+		# Replies by email never reach the ticket: the email asks for replies in the portal and passes no
+		# reply_to (Frappe then uses the From address, never the support inbox).
+		self.assertIn(
+			"To reply, open the ticket with the button below and sign in. Replies to this email are not added to"
+			" your ticket.",
+			html_to_plain_text(kwargs["message"]),
+		)
+		self.assertNotIn("reply_to", kwargs)
 		first = out["firstResponseAt"]
 		_, out = self.call(admin.support_reply, self.staff, {"id": tid, "message": "More"})
 		self.assertEqual(out["firstResponseAt"], first)
@@ -293,3 +347,75 @@ class TestAdminTickets(TicketCase):
 		self.call(admin.support_note, self.staff, {"id": tid, "note": "private"})
 		_, out = self.call(admin.support_ticket, self.staff, {"id": tid})
 		self.assertEqual([m["internal"] for m in out["messages"]], [False, True])
+
+
+def _shown(text: str) -> str:
+	"""Text as the reader sees it: the layout's invisible zero-width spaces left out, whitespace collapsed."""
+	return " ".join(text.replace(layout.ZWSP, "").split())
+
+
+class TestTicketEmailsQueued(LayoutCase):
+	"""Review Focus 1 through the real functions and the real frappe.sendmail (queued into Email Queue, rolled
+	back; LayoutCase's test outgoing Email Account): a ticket whose subject and message are HOSTILE, opened,
+	answered by the team and then by the customer."""
+
+	def setUp(self):
+		super().setUp()
+		self.user, _ = accounts.create_customer_account(
+			email="gx-tkt-hostile@example.com",
+			full_name="Hostile Customer",
+			company="Hostile Co",
+			password=PASSWORD,
+		)
+		self.account = frappe.db.get_value("GX Account", {"user": self.user})
+		self.staff = "gx-tkt-hostile-staff@example.com"
+		frappe.get_doc(
+			{"doctype": "User", "email": self.staff, "first_name": "Rahul", "send_welcome_email": 0}
+		).insert(ignore_permissions=True).add_roles("GrowthX Admin")
+
+	def test_hostile_text_is_shown_as_typed(self):
+		"""Each queued email shows the subject and message exactly as typed: never run as a template (no 49),
+		never as markup. The HTML Core hands frappe.sendmail, the one Frappe renders with Jinja, has no "{{":
+		its braces are entities. Frappe's Premailer pass, after Jinja, decodes them, so the queued HTML holds the
+		braces as plain text; nothing renders a queued message again (EmailQueue.build_message only replaces
+		its placeholders)."""
+		before = self._queue_names()
+		with patch.object(frappe, "sendmail", wraps=frappe.sendmail) as sendmail:
+			ticket = rules.create_ticket(
+				account=self.account,
+				user=self.user,
+				subject=HOSTILE,
+				body=f"{HOSTILE}\nsecond line",
+				category="billing",
+				priority="normal",
+			)
+			rules.staff_reply(ticket, HOSTILE, self.staff)
+			rules.customer_reply(ticket, HOSTILE, self.user)
+		# stored as typed
+		self.assertEqual(frappe.db.get_value("GX Support Ticket", ticket.name, "subject"), HOSTILE)
+		self.assertEqual(sendmail.call_count, 3)
+		for call in sendmail.call_args_list:
+			for template in ("{{", "{%", "{#"):
+				self.assertNotIn(template, call.kwargs["message"])
+		queued = {str(self._mime(name)["Subject"]).split(" [")[0]: name for name in self._queued(before)}
+		self.assertEqual(set(queued), {"New ticket", "Re:", "Customer reply"})
+		for kind, name in queued.items():
+			message = self._mime(name)
+			html, text, _ = self._parts(message)
+			self.assertNotIn("<b>bold</b>", html, kind)
+			self.assertIn("&lt;b&gt;bold&lt;/b&gt;", html, kind)
+			for where, content in (
+				("subject", str(message["Subject"])),
+				("html", html_to_plain_text(html)),
+				("text", text),
+			):
+				with self.subTest(email=kind, where=where):
+					self.assertIn(HOSTILE, _shown(content))
+					self.assertNotRegex(content, r"\b49\b")
+		# The team's alerts reply to the customer, as today; the customer's email has no reply_to, so its
+		# Reply-To is the From address, never the support inbox.
+		for kind in ("New ticket", "Customer reply"):
+			self.assertEqual(str(self._mime(queued[kind])["Reply-To"]), self.user)
+		reply = self._mime(queued["Re:"])
+		self.assertEqual(str(reply["Reply-To"]), reply["From"].addresses[0].addr_spec)
+		self.assertNotEqual(str(reply["Reply-To"]), brands.settings("growthx").support_email)

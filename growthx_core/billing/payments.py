@@ -228,7 +228,9 @@ def set_customer_status(
 	tenants in `keep`. A site Press refuses keeps its status and is named in the audit details; a resume
 	it refuses is marked `resume_pending`, which the renewal job retries. Suspending the account clears
 	every such mark (the admin's suspension stands), and a site moved back to `ready` has nothing to retry.
-	`fresh` as for apply_payment: False reads the sites and marks by name under lock."""
+	A site that goes from `suspended` to `ready` goes through renewals.site_running_again, which emails the
+	customer that it is running again. `fresh` as for apply_payment: False reads the sites and marks by name
+	under lock."""
 	previous = account.status
 	account.status = new_status
 	account.save(ignore_permissions=True)
@@ -252,7 +254,10 @@ def set_customer_status(
 			if site_to == "ready":
 				renewals.mark_resume_pending(t.name, fresh=fresh)  # a refused resume: the job tries again
 			continue
-		frappe.db.set_value("GX Tenant", t.name, "status", site_to)
+		if site_from == "suspended" and site_to == "ready":
+			renewals.site_running_again(t.name)  # and the "running again" email
+		else:
+			frappe.db.set_value("GX Tenant", t.name, "status", site_to)
 		if site_to == "ready":
 			renewals.clear_resume_pending({"tenant": t.name}, fresh=fresh)
 	details = f"{previous} → {new_status}"

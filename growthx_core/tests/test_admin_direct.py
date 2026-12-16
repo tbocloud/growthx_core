@@ -8,13 +8,16 @@ from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.core.utils import html_to_plain_text
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_days, nowdate
+from frappe.utils import add_days, now_datetime, nowdate
 
-from growthx_core import accounts, direct
+from growthx_core import accounts, brands, direct
 from growthx_core.api.v1 import _core, admin, admin_direct, auth, billing, customer
 from growthx_core.billing import billing_details, payments, payu
+from growthx_core.emails import formats
 from growthx_core.provisioning import press, runner
+from growthx_core.support import support_inbox
 from growthx_core.tests import test_locks
 
 PRODUCT = "erpnext-direct-test"
@@ -138,6 +141,14 @@ def _reset_key(sendmail) -> str:
 	return re.search(r"reset-password\?key=([0-9a-f]+)", html).group(1)
 
 
+def _lines(sendmail) -> list[str]:
+	"""The plain-text part Frappe makes from the last email sent, one entry per line, whitespace collapsed."""
+	return [
+		" ".join(line.split())
+		for line in html_to_plain_text(sendmail.call_args.kwargs["message"]).splitlines()
+	]
+
+
 class TestAddDirectSite(DirectCase):
 	def test_only_admins_can_use_the_endpoints(self):
 		self._add()  # a customer exists to be the caller
@@ -195,6 +206,98 @@ class TestAddDirectSite(DirectCase):
 		# single use
 		self.assertEqual(_call(auth.reset_password, {"key": key, "newPassword": strong + "1"})[0], 400)
 
+	def test_the_invite_is_the_copy_decks_for_each_kind_of_start(self):
+		"""core-direct-invite: due now; billing later; already paid offline, until a date or for life (the copy
+		deck's variants), from the subscription add_direct_site made. PLAN is "+ GST", so online payment is off
+		for it: the button only sets the password."""
+		self._add()
+		kwargs = self.sendmail.call_args.kwargs
+		self.assertEqual(kwargs["subject"], "Pay for your ERPNext site on GrowthX")
+		self.assertEqual(kwargs["reply_to"], support_inbox())
+		self.assertIs(kwargs["now"], True)
+		text = _lines(self.sendmail)
+		for line in (
+			"PENDING PAYMENT",
+			"Your ERPNext site is awaiting payment",
+			"Hello Asha Nair,",
+			f"Your ERPNext site {SITE} is now billed through GrowthX.",
+			"Your first payment of ₹ 1,000.00 + 18% GST is due today.",
+			f"Site: {SITE}",
+			"Plan: Direct Monthly, billed monthly",
+			f"Due date: {formats.day(nowdate())}",
+			"Sign-in email: asha@acme-traders.example.com",
+			"Total due ₹ 1,000.00 + 18% GST",
+			"Set password",
+		):
+			self.assertIn(line, text)
+
+		start = add_days(nowdate(), 20)
+		self._add(site="later.example.com", email="later@example.com", phone="9844444444", billingStart=start)
+		# online payment is off for this plan: the due date only, no "You can pay any time before then."
+		text = _lines(self.sendmail)
+		self.assertIn(f"Your first payment of ₹ 1,000.00 + 18% GST is due on {formats.day(start)}.", text)
+		self.assertNotIn("any time before then", " ".join(text))
+
+		_, body = self._add(
+			site="paid.example.com",
+			email="paid@example.com",
+			phone="9855555555",
+			paidOffline={"reference": "UTR-7", "amount": 118000, "paidOn": nowdate()},
+		)
+		until = formats.day(
+			frappe.db.get_value("GX Subscription", self._tenant(body).subscription, "current_period_end")
+		)
+		self.assertEqual(
+			self.sendmail.call_args.kwargs["subject"], "Set your GrowthX password for your ERPNext site"
+		)
+		text = _lines(self.sendmail)
+		for line in (
+			"PAID",
+			"Your payment is recorded",
+			f"We've recorded your payment, so there's nothing to pay now. Your plan runs until {until}.",
+			f"Paid until: {until}",
+			"Set your password with the button below, so you can sign in with paid@example.com.",
+			"Set password",
+		):
+			self.assertIn(line, text)
+		self.assertFalse([line for line in text if line.startswith("Total due")])
+
+		self._add(
+			site="life.example.com",
+			email="life@example.com",
+			phone="9866666666",
+			plan=LIFETIME,
+			paidOffline={"reference": "UTR-8", "amount": 150000, "paidOn": nowdate()},
+		)
+		text = _lines(self.sendmail)
+		self.assertIn(
+			"We've recorded your payment, so there's nothing to pay now. Your plan is paid for life.", text
+		)
+		self.assertIn("Plan: Direct Lifetime, one-time payment", text)
+		self.assertFalse([line for line in text if line.startswith("Paid until")])
+
+	def test_the_invite_offers_paying_when_online_payment_is_open(self):
+		frappe.db.set_single_value("GX Billing Settings", "online_payments", 1)
+		frappe.db.set_value("GX Plan", PLAN, "gst_included", 1)
+		self._add()
+		text = _lines(self.sendmail)
+		for line in (
+			"Your ERPNext site is ready for payment",
+			"Your first payment of ₹ 1,000.00 incl. GST is due today.",
+			"First set your password with the button below. Then sign in with asha@acme-traders.example.com and"
+			" pay on your billing page, securely on PayU by card, UPI or net banking.",
+			"Set password and pay",
+		):
+			self.assertIn(line, text)
+		# billing starts later: with online payment open the customer may pay before the due date
+		start = add_days(nowdate(), 20)
+		self._add(site="later.example.com", email="later@example.com", phone="9844444444", billingStart=start)
+		self.assertIn(
+			f"Your first payment of ₹ 1,000.00 incl. GST is due on {formats.day(start)}. You can pay any time"
+			" before then.",
+			_lines(self.sendmail),
+		)
+
 	def test_a_plan_without_gst_included_warns_that_online_payment_wont_work(self):
 		status, body = self._add()
 		self.assertEqual(status, 201, body)
@@ -209,6 +312,20 @@ class TestAddDirectSite(DirectCase):
 		self.assertEqual(status, 201, body)
 		self.assertFalse(body["inviteSent"])
 		self.assertIn("invite_not_sent", body["warnings"])
+
+	def test_an_invite_that_fails_to_build_does_not_fail_the_onboarding(self):
+		"""The invite can't be built (here its builder raises): the site is still added, the answer says the
+		invite wasn't sent, and the cause is in the Error Log. Nothing is sent."""
+		title = "GrowthX: could not send a billing email"
+		logged = frappe.db.count("Error Log", {"method": title})
+		with patch.object(direct.billing_emails, "core_direct_invite", side_effect=KeyError("one_week")):
+			status, body = self._add()
+		self.assertEqual(status, 201, body)
+		self.assertFalse(body["inviteSent"])
+		self.assertIn("invite_not_sent", body["warnings"])
+		self.assertTrue(frappe.db.exists("GX Tenant", {"site_url": f"https://{SITE}"}))
+		self.sendmail.assert_not_called()
+		self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 1)
 
 	def test_a_site_already_added_is_refused_for_another_customer(self):
 		self._add()
@@ -667,19 +784,145 @@ class TestDirectBilling(DirectCase):
 		client.suspend_site.assert_not_called()
 		client.archive_site.assert_not_called()
 
-	def test_a_customer_deleting_their_account_does_not_delete_the_site(self):
-		client = MagicMock()
+	def test_a_team_back_office_customer_cannot_close_their_account_themselves(self):
+		"""Accounts are closed by the team (Arun, 16 Dec 2026). A TBO account's request gets 409 needs_support
+		as before: the team gets a ticket in the TBO inbox, whose internal note says the imported ERPNext site
+		keeps running after the plan ends, and nothing is closed (the site is never archived or deleted). The
+		same account as GrowthX's (switch off) gets the same, on the same ticket. No Error Log either way."""
+		brands.ensure_brands()
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		self.assertEqual(brands.account_brand(self.account), "tbo")
+		user = frappe.db.get_value("GX Account", self.account, "user")
 		frappe.db.set_value("GX Tenant", self.tenant.name, "press_site_id", SITE)
-		self._as_customer(self.email)
+		started = now_datetime()
+		before = (
+			frappe.db.get_value("User", user, "enabled"),
+			frappe.db.get_value("GX Account", self.account, "status"),
+			frappe.db.get_value("GX Subscription", self.tenant.subscription, "status"),
+			frappe.db.get_value("GX Tenant", self.tenant.name, "status"),
+		)
+		self.sendmail.reset_mock()
+		client = MagicMock()
+
+		def delete():
+			self._as_customer(self.email)
+			try:
+				with (
+					patch.object(runner, "get_client", return_value=client),
+					patch.object(customer.tokens, "revoke_all") as revoke_all,
+					patch.object(frappe.db, "commit"),  # delete_account commits the ticket
+				):
+					return (*_call(customer.delete_account, {"confirm": self.email}), revoke_all)
+			finally:
+				frappe.set_user("Administrator")
+
+		def after():
+			return (
+				frappe.db.get_value("User", user, "enabled"),
+				frappe.db.get_value("GX Account", self.account, "status"),
+				frappe.db.get_value("GX Subscription", self.tenant.subscription, "status"),
+				frappe.db.get_value("GX Tenant", self.tenant.name, "status"),
+			)
+
+		status, body, revoke_all = delete()
+		self.assertEqual((status, body["error"]["code"]), (409, "needs_support"), body)
+		self.assertEqual(body["error"]["message"], customer.CLOSE_REQUEST_MESSAGE)
+		revoke_all.assert_not_called()
+		self.assertEqual(after(), before)
+		ticket = frappe.db.get_value(
+			"GX Support Ticket", {"account": self.account, "subject": customer.DELETION_TICKET_SUBJECT}
+		)
+		self.assertTrue(ticket)
+
+		def notes():
+			return frappe.get_all(
+				"GX Ticket Message",
+				{"ticket": ticket, "is_internal": 1},
+				pluck="body",
+				order_by="creation asc, name asc",
+			)
+
+		self.assertEqual(notes(), [f"{customer.CLOSE_REQUEST_NOTE} {customer.TBO_CLOSE_NOTE}"])
+		self.assertEqual(
+			frappe.db.get_value(
+				"GX Audit Log",
+				{"action": "customer.delete_needs_support", "reference_name": self.account},
+				"details",
+			),
+			f"The customer asked to close their account (Team Back Office) (ticket {ticket})",
+		)
+		self.assertIn(
+			["support@teambackoffice.com"], [c.kwargs.get("recipients") for c in self.sendmail.call_args_list]
+		)
+
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 0)
+		status, body, revoke_all = delete()
+		self.assertEqual((status, body["error"]["code"]), (409, "needs_support"), body)
+		revoke_all.assert_not_called()
+		self.assertEqual(after(), before)
+		self.assertEqual(
+			frappe.get_all(
+				"GX Support Ticket",
+				{"account": self.account, "subject": customer.DELETION_TICKET_SUBJECT},
+				pluck="name",
+			),
+			[ticket],
+		)
+		self.assertEqual(notes()[1:], [customer.CLOSE_REQUEST_AGAIN_NOTE])
+		client.archive_site.assert_not_called()
+		self.assertEqual(
+			frappe.db.count("Error Log", {"reference_name": self.account, "creation": (">=", started)}), 0
+		)
+
+	def test_the_team_closes_a_team_back_office_account_and_its_imported_site_keeps_running(self):
+		"""admin.close_customer has no Team Back Office case: billing is cancelled and the imported site marked
+		archived, but it is never deleted on Press (the customer's own ERPNext site keeps running)."""
+		brands.ensure_brands()
+		frappe.db.set_value("GX Brand", "tbo", "enabled", 1)
+		self.assertEqual(brands.account_brand(self.account), "tbo")
+		user = frappe.db.get_value("GX Account", self.account, "user")
+		frappe.db.set_value("GX Tenant", self.tenant.name, "press_site_id", SITE)
+		client = MagicMock()
+		self.sendmail.reset_mock()
 		with (
 			patch.object(runner, "get_client", return_value=client),
-			patch.object(customer.tokens, "revoke_all"),
 			patch.object(frappe.db, "commit"),  # runner.archive commits
 		):
-			status, body = _call(customer.delete_account, {"confirm": self.email})
-		frappe.set_user("Administrator")
+			status, body = _call(
+				admin.close_customer,
+				{"id": self.account, "reason": "Moved to another provider", "confirm": self.email},
+			)
 		self.assertEqual(status, 200, body)
 		client.archive_site.assert_not_called()
+		self.assertEqual(
+			(
+				frappe.db.get_value("GX Subscription", self.tenant.subscription, "status"),
+				frappe.db.get_value("GX Tenant", self.tenant.name, "status"),
+				frappe.db.get_value("GX Account", self.account, "status"),
+				frappe.db.get_value("User", user, "enabled"),
+			),
+			("canceled", "archived", "churned", 0),
+		)
+		self.assertEqual(
+			frappe.get_last_doc("GX Audit Log", {"action": "customer.close"}).details,
+			f"Moved to another provider (subscriptions canceled: {self.tenant.subscription};"
+			f" sites archived: {self.tenant.name})",
+		)
+		self.sendmail.assert_not_called()  # no email to the customer
+
+	def test_only_admins_close_an_account(self):
+		self._as_customer(self.email)
+		status, body = _call(
+			admin.close_customer,
+			{"id": self.account, "reason": "x", "confirm": self.email},
+			auth_patched=False,
+		)
+		frappe.set_user("Administrator")
+		self.assertEqual((status, body["error"]["code"]), (403, "forbidden"), body)
+		self.assertNotEqual(
+			frappe.db.get_value("GX Subscription", self.tenant.subscription, "status"), "canceled"
+		)
+		self.assertTrue(frappe.db.get_value("User", {"email": self.email}, "enabled"))
 
 	def test_send_payment_link_emails_the_billing_page(self):
 		self.sendmail.reset_mock()
@@ -687,8 +930,12 @@ class TestDirectBilling(DirectCase):
 		self.assertEqual((status, body), (200, {"sent": True, "to": self.email}))
 		kwargs = self.sendmail.call_args.kwargs
 		self.assertEqual(kwargs["recipients"], [self.email])
+		self.assertEqual(kwargs["subject"], f"Your GrowthX payment for {SITE}")
 		self.assertIn("/customer/billing", kwargs["message"])
 		self.assertIn("reset-password?key=", kwargs["message"])  # no password yet
+		text = _lines(self.sendmail)
+		self.assertIn(f"Due date: {formats.day(nowdate())}", text)  # day 0 of a "due now" subscription
+		self.assertIn("Open billing page", text)  # PLAN is "+ GST": not payable online
 		self.assertTrue(
 			frappe.db.exists(
 				"GX Audit Log", {"action": "tenant.send_payment_link", "reference_name": self.tenant.name}
@@ -717,6 +964,23 @@ class TestDirectBilling(DirectCase):
 		self.assertEqual(code(), "nothing_due")
 		frappe.db.set_value("GX Tenant", self.tenant.name, "status", "archived")
 		self.assertEqual(code(), "tenant_archived")
+
+	def test_a_payment_link_that_fails_to_build_is_not_sent(self):
+		"""The payment-link email can't be built (here its builder raises): the answer is the same 502 as when
+		it can't be sent, not a 500, and the cause is in the Error Log. Nothing is sent."""
+		self.sendmail.reset_mock()
+		title = "GrowthX: could not send a billing email"
+		logged = frappe.db.count("Error Log", {"method": title})
+		with patch.object(direct.billing_emails, "core_payment_link", side_effect=KeyError("one_week")):
+			status, body = _call(admin.send_payment_link, {"id": self.tenant.name})
+		self.assertEqual((status, body["error"]["code"]), (502, "email_failed"))
+		self.sendmail.assert_not_called()
+		self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 1)
+		self.assertFalse(
+			frappe.db.exists(
+				"GX Audit Log", {"action": "tenant.send_payment_link", "reference_name": self.tenant.name}
+			)
+		)
 
 
 class TestDirectHelpers(unittest.TestCase):

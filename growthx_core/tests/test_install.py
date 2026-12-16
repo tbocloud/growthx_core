@@ -25,7 +25,10 @@ class TestEmailFooter(IntegrationTestCase):
 		footer = get_footer(None)
 		self.assertNotIn("ERPNext", footer)
 		self.assertNotIn("frappe.io", footer)
-		self.assertIn("TBO GrowthX", footer)
+		# The footer line is each sending Email Account's own (patches/v1/footer_to_email_account), not
+		# System Settings', which would go under every brand's email.
+		self.assertNotIn("TBO GrowthX", footer)
+		self.assertFalse(frappe.db.get_single_value("System Settings", "email_footer_address"))
 
 	def test_a_footer_someone_set_is_kept(self):
 		self._reset(footer_address="GrowthX, Kochi")

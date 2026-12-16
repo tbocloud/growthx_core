@@ -12,9 +12,11 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, nowdate
 
-from growthx_core import accounts
+from growthx_core import accounts, brands
 from growthx_core.api.v1 import _core, admin, partner
 from growthx_core.billing import payments
+from growthx_core.emails import account as account_emails
+from growthx_core.emails import formats, layout
 from growthx_core.partners import commissions as ops
 from growthx_core.partners import program
 from growthx_core.tests.test_checkout_payu import IC
@@ -79,8 +81,11 @@ class TestPartnerCommissions(IntegrationTestCase):
 		self.customer = self._customer("one", self.partner)
 		self.mail = patch("frappe.sendmail")
 		self.sendmail = self.mail.start()
+		self.layout_patch = patch.object(layout, "send", wraps=layout.send)
+		self.layout_send = self.layout_patch.start()
 
 	def tearDown(self):
+		self.layout_patch.stop()
 		self.mail.stop()
 		frappe.set_user("Administrator")
 		frappe.db.rollback()
@@ -476,6 +481,123 @@ class TestPartnerCommissions(IntegrationTestCase):
 		self.assertIn("1,470.00", self.sendmail.call_args.kwargs["message"])  # 1500 - 2 % TDS
 		self.assertTrue(
 			frappe.db.exists("GX Audit Log", {"action": "payout.mark_paid", "reference_name": payout})
+		)
+
+	def test_the_payout_email_is_the_copy_decks(self):
+		"""partner-payout-sent: an item per commission in the payout (the referred customer and the kind), then
+		Commission, Less TDS and Paid to you; in the GrowthX layout, with replies to the support inbox."""
+		self.enterContext(patch.dict(frappe.local.conf, {"growthx_web_url": "https://tbogrowthx.com"}))
+		second = self._customer("two", self.partner)
+		first = self._commission(3000, paid_on=add_days(nowdate(), -3))
+		frappe.db.set_value("GX Commission", first, "commission_type", "first_month")
+		later = self._commission(1500, paid_on=add_days(nowdate(), -2))
+		frappe.db.set_value("GX Commission", later, "account", second)
+		pending = self._commission(999, status="pending")  # not approved: not in the payout, nor the email
+		payout = _call(admin, "create_payouts", {"period": THIS_MONTH})[1]["created"][0]["id"]
+		data = {"id": payout, "reference": "UTIB0001234567", "paidOn": nowdate(), "method": "bank_transfer"}
+		self.assertEqual(_call(admin, "mark_payout_paid", data)[0], 200)
+		self.assertIsNone(frappe.db.get_value("GX Commission", pending, "payout"))
+		brand, email, recipients = self.layout_send.call_args.args
+		self.assertEqual((brand, recipients), ("growthx", [f"{PREFIX}-a@example.com"]))
+		names = [frappe.db.get_value("GX Account", a, "account_name") for a in (self.customer, second)]
+		period = date.fromisoformat(f"{THIS_MONTH}-01").strftime("%b %Y")  # "Nov 2026", not "2026-11"
+		self.assertEqual(email.subject, f"Your GrowthX payout for {period} has been sent")
+		self.assertEqual(email.greeting_name, "Partner a")
+		self.assertEqual(email.intro, (f"We've paid ₹ 4,410.00 to you for {period}.",))
+		self.assertEqual(
+			email.details,
+			(
+				("Period", period),
+				("Paid on", formats.day(nowdate())),
+				("Method", "Bank transfer"),
+				("Reference", "UTIB0001234567"),
+			),
+		)
+		self.assertEqual(
+			email.items,
+			(
+				layout.Item(f"{names[0]} (first month)", 1, "₹ 3,000.00", "₹ 3,000.00"),
+				layout.Item(f"{names[1]} (recurring)", 1, "₹ 1,500.00", "₹ 1,500.00"),
+			),
+		)
+		self.assertEqual(email.summary_rows, (("Commission", "₹ 4,500.00"), ("Less TDS (2%)", "₹ 90.00")))
+		self.assertEqual(email.total, ("Paid to you", "₹ 4,410.00"))
+		self.assertEqual(
+			email.button, layout.Button("View payouts", "https://tbogrowthx.com/partner/payouts")
+		)
+		kwargs = self.sendmail.call_args.kwargs
+		self.assertEqual(kwargs["message"], layout.render("growthx", email))
+		self.assertEqual(kwargs["reply_to"], brands.settings("growthx").support_email)
+		self.assertIsNone(kwargs.get("sender"))
+		self.assertIs(kwargs["now"], False)  # queued, as before
+
+	def test_partner_payout_sent_builder(self):
+		"""The builder with the copy deck's sample values, and the labels its sender writes them with."""
+		self.enterContext(patch.dict(frappe.local.conf, {"growthx_web_url": "https://tbogrowthx.com"}))
+		email = account_emails.partner_payout_sent(
+			"growthx",
+			name="Meera Pillai",
+			payout_period="Nov 2026",
+			paid_on="10 Dec 2026",
+			payout_method="Bank transfer",
+			reference="UTIB0001234567",
+			commissions=(
+				("Nair Textiles Pvt Ltd", "first month", "₹ 3,000.00"),
+				("Kochi Spices LLP", "recurring", "₹ 1,500.00"),
+			),
+			gross="₹ 4,500.00",
+			tds_rate="2%",
+			tds="₹ 90.00",
+			net="₹ 4,410.00",
+		)
+		self.assertEqual(
+			(email.subject, email.label, email.tone, email.title, email.greeting_name),
+			(
+				"Your GrowthX payout for Nov 2026 has been sent",
+				"PAYOUT SENT",
+				"success",
+				"Your payout has been sent",
+				"Meera Pillai",
+			),
+		)
+		self.assertEqual(email.intro, ("We've paid ₹ 4,410.00 to you for Nov 2026.",))
+		self.assertEqual(email.details_heading, "Payout details")
+		self.assertEqual(
+			email.details,
+			(
+				("Period", "Nov 2026"),
+				("Paid on", "10 Dec 2026"),
+				("Method", "Bank transfer"),
+				("Reference", "UTIB0001234567"),
+			),
+		)
+		self.assertEqual(
+			email.items,
+			(
+				layout.Item("Nair Textiles Pvt Ltd (first month)", 1, "₹ 3,000.00", "₹ 3,000.00"),
+				layout.Item("Kochi Spices LLP (recurring)", 1, "₹ 1,500.00", "₹ 1,500.00"),
+			),
+		)
+		self.assertEqual(email.summary_rows, (("Commission", "₹ 4,500.00"), ("Less TDS (2%)", "₹ 90.00")))
+		self.assertEqual(email.total, ("Paid to you", "₹ 4,410.00"))
+		self.assertEqual(
+			email.button, layout.Button("View payouts", "https://tbogrowthx.com/partner/payouts")
+		)
+		inbox = brands.settings("growthx").support_email
+		self.assertEqual(email.closing, (f"If anything here looks wrong, write to {inbox}.",))  # S-HELP
+
+		self.assertEqual(account_emails.payout_period_label("2026-11"), "Nov 2026")
+		self.assertEqual(
+			[account_emails.payout_method_label(m) for m in ("bank_transfer", "upi", "other")],
+			["Bank transfer", "UPI", "Other"],
+		)
+		self.assertEqual(
+			[account_emails.commission_kind_label(k) for k in ("first_month", "recurring")],
+			["first month", "recurring"],
+		)
+		self.assertEqual(
+			[account_emails.tds_rate_label(r) for r in (2, 2.0, 2.5, 10, 0)],
+			["2%", "2%", "2.5%", "10%", "0%"],
 		)
 
 	def test_a_payout_cannot_be_paid_twice(self):

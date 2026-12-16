@@ -9,6 +9,9 @@ site_config:
 - `google_oauth_client_id`, `google_oauth_client_secret`: the web client (set by DevOps).
 - `google_oauth_redirect_uri`: optional; default `<growthx_web_url>/api/auth/google/callback`. It
   must be the exact URI the website sent the user to Google with.
+- The Team Back Office portal (`brand="tbo"`) has its own client: `tbo_google_oauth_client_id`,
+  `tbo_google_oauth_client_secret` and optional `tbo_google_oauth_redirect_uri` (default
+  `<portal>/api/auth/google/callback`). The GrowthX keys are never used for it.
 """
 
 import base64
@@ -32,22 +35,33 @@ def _failed():
 	return ApiError(400, "google_failed", "Google sign-in failed. Please try again.")
 
 
-def redirect_uri() -> str:
-	return frappe.conf.get("google_oauth_redirect_uri") or web_url(CALLBACK_PATH)
+def _conf(key: str, brand: str):
+	"""The brand's site_config value: `tbo_<key>` for tbo, `<key>` for growthx."""
+	return frappe.conf.get(f"tbo_{key}" if brand == "tbo" else key)
 
 
-def verified_identity(code: str, code_verifier: str | None = None) -> dict:
-	"""Exchange the code with Google. Returns {email, name, sub} for a verified email."""
-	client_id = frappe.conf.get("google_oauth_client_id")
-	client_secret = frappe.conf.get("google_oauth_client_secret")
+def redirect_uri(brand: str = "growthx") -> str:
+	return _conf("google_oauth_redirect_uri", brand) or web_url(CALLBACK_PATH, brand)
+
+
+def _config(brand: str = "growthx") -> tuple[str, str]:
+	client_id = _conf("google_oauth_client_id", brand)
+	client_secret = _conf("google_oauth_client_secret", brand)
 	if not client_id or not client_secret:
 		raise ApiError(503, "google_unavailable", "Google sign-in isn't available right now.")
+	return client_id, client_secret
+
+
+def verified_identity(code: str, code_verifier: str | None = None, brand: str = "growthx") -> dict:
+	"""Exchange the code with Google, with the brand's client. Returns {email, name, sub} for a
+	verified email."""
+	client_id, client_secret = _config(brand)
 
 	data = {
 		"code": code,
 		"client_id": client_id,
 		"client_secret": client_secret,
-		"redirect_uri": redirect_uri(),
+		"redirect_uri": redirect_uri(brand),
 		"grant_type": "authorization_code",
 	}
 	if code_verifier:

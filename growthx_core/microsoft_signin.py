@@ -19,6 +19,10 @@ site_config:
   `microsoft_oauth_tenant_id` is read when it isn't set (a GUID only; `organizations` means no staff).
 - `microsoft_oauth_redirect_uri`: optional; default `<growthx_web_url>/api/auth/microsoft/callback`.
   It must be the exact URI the website sent the user to Microsoft with.
+- The Team Back Office portal (`brand="tbo"`) has its own app registration, for customers only:
+  `tbo_microsoft_oauth_client_id`, `tbo_microsoft_oauth_client_secret` and optional
+  `tbo_microsoft_oauth_redirect_uri` (default `<portal>/api/auth/microsoft/callback`). The GrowthX keys
+  are never used for it. The staff directory is the same for both (`staff` in the identity).
 """
 
 import base64
@@ -48,8 +52,13 @@ def _unavailable():
 	return ApiError(503, "microsoft_unavailable", "Microsoft sign-in isn't available right now.")
 
 
-def redirect_uri() -> str:
-	return frappe.conf.get("microsoft_oauth_redirect_uri") or web_url(CALLBACK_PATH)
+def _conf(key: str, brand: str):
+	"""The brand's site_config value: `tbo_<key>` for tbo, `<key>` for growthx."""
+	return frappe.conf.get(f"tbo_{key}" if brand == "tbo" else key)
+
+
+def redirect_uri(brand: str = "growthx") -> str:
+	return _conf("microsoft_oauth_redirect_uri", brand) or web_url(CALLBACK_PATH, brand)
 
 
 def staff_tenant() -> str | None:
@@ -59,9 +68,9 @@ def staff_tenant() -> str | None:
 	return value.strip().lower()
 
 
-def _config() -> tuple[str, str]:
-	client_id = frappe.conf.get("microsoft_oauth_client_id")
-	client_secret = frappe.conf.get("microsoft_oauth_client_secret")
+def _config(brand: str = "growthx") -> tuple[str, str]:
+	client_id = _conf("microsoft_oauth_client_id", brand)
+	client_secret = _conf("microsoft_oauth_client_secret", brand)
 	if not client_id or not client_secret:
 		raise _unavailable()
 	return client_id, client_secret
@@ -71,15 +80,15 @@ def token_url() -> str:
 	return f"{ISSUER_PREFIX}{AUTHORITY}/oauth2/v2.0/token"
 
 
-def verified_identity(code: str, code_verifier: str | None = None) -> dict:
-	"""Exchange the code with Microsoft. Returns
+def verified_identity(code: str, code_verifier: str | None = None, brand: str = "growthx") -> dict:
+	"""Exchange the code with Microsoft, with the brand's app registration. Returns
 	`{provider, id, email, name, sub, tid, staff, emailVerified}`."""
-	client_id, client_secret = _config()
+	client_id, client_secret = _config(brand)
 	data = {
 		"code": code,
 		"client_id": client_id,
 		"client_secret": client_secret,
-		"redirect_uri": redirect_uri(),
+		"redirect_uri": redirect_uri(brand),
 		"grant_type": "authorization_code",
 		"scope": "openid profile email",
 	}

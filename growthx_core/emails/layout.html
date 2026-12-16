@@ -1,0 +1,118 @@
+{#
+  The one email layout (spec 5), rendered by layout.render: header logo, banner, status label, title, greeting,
+  intro, details box, items table (its rows, any summary rows such as a payout's Commission and Less TDS, not
+  bold, then the total), closing, one button, footer (the company link, the brand's social icon buttons when it
+  has any, Privacy policy and Contact us, the footer line). Tables and inline styles only, at most 600 px
+  wide and fluid below. Every {{ value }} is escaped and its braces encoded (layout._finalize).
+
+  Whitespace matters for the plain-text part, which Frappe makes from this HTML (block elements end a line,
+  everything else is joined): a details row or a table row is one source line, and the {%- %} tags keep the
+  rows of a table on consecutive lines.
+
+  word-break:break-word on the title and text (as on the details rows): a value with no break point, such as a
+  site address, wraps on a phone instead of widening the email past the screen.
+#}
+{% set font = "-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" %}
+{% set text_style = "margin:0 0 16px 0;font-family:" ~ font ~ ";font-size:16px;line-height:24px;color:#07202b;word-break:break-word;" %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="x-apple-disable-message-reformatting">
+</head>
+<body style="margin:0;padding:0;background-color:#eceff0;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#eceff0" style="width:100%;background-color:#eceff0;">
+<tr>
+<td align="center" style="padding:24px 8px;">
+<!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:600px;background-color:#ffffff;border-radius:12px;border-collapse:separate;">
+<tr>
+<td style="padding:24px 24px 20px 24px;">
+{% if web_url %}<a href="{{ web_url }}" target="_blank" style="text-decoration:none;">{% endif %}<img embed="{{ logo.name }}" alt="{{ display_name }}" width="{{ logo.width }}" height="{{ logo.height }}" style="display:block;border:0;width:{{ logo.width }}px;height:{{ logo.height }}px;font-family:{{ font }};font-size:18px;line-height:{{ logo.height }}px;font-weight:700;color:#17667f;">{% if web_url %}</a>{% endif %}
+
+</td>
+</tr>
+<tr>
+<td bgcolor="#1e7792" style="background-color:#1e7792;font-size:0;line-height:0;"><img embed="{{ banner.name }}" alt="" width="{{ banner.width }}" height="{{ banner.height }}" style="display:block;border:0;width:100%;max-width:{{ banner.width }}px;height:auto;background-color:#1e7792;"></td>
+</tr>
+<tr>
+<td style="padding:28px 24px 12px 24px;font-family:{{ font }};color:#07202b;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0">
+<tr><td bgcolor="{{ tone.background }}" style="background-color:{{ tone.background }};color:{{ tone.text }};border-radius:999px;padding:6px 14px;font-family:{{ font }};font-size:12px;line-height:16px;font-weight:700;letter-spacing:0.5px;">{{ email.label }}</td></tr>
+</table>
+<h1 style="margin:16px 0 20px 0;font-family:{{ font }};font-size:26px;line-height:32px;font-weight:700;color:#07202b;word-break:break-word;">{{ email.title }}</h1>
+{% if email.greeting_name %}
+<p style="{{ text_style }}">Hello {{ email.greeting_name }},</p>
+{% endif %}
+{% for line in email.intro %}
+<p style="{{ text_style }}">{{ line }}</p>
+{% endfor %}
+{% if email.details_heading or details or email.code %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{{ tone.tint }}" style="width:100%;margin:8px 0 24px 0;background-color:{{ tone.tint }};border:1px solid {{ tone.border }};border-left:4px solid {{ tone.bar }};border-radius:8px;border-collapse:separate;">
+<tr>
+<td style="padding:18px 20px;font-family:{{ font }};color:#07202b;">
+{% if email.details_heading %}
+<p style="margin:0 0 10px 0;font-family:{{ font }};font-size:18px;line-height:24px;font-weight:700;color:#07202b;">{{ email.details_heading }}</p>
+{% endif %}
+{% if email.code %}
+<p style="margin:0 0 10px 0;font-family:Menlo,Consolas,Courier New,monospace;font-size:32px;line-height:40px;font-weight:700;letter-spacing:6px;color:#07202b;">{{ email.code }}</p>
+{% endif %}
+{% if details %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+{% for label, value in details %}
+<tr><td style="padding:3px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;word-break:break-word;">{% if label %}<strong>{{ label }}:</strong> {% endif %}{{ value }}</td></tr>
+{%- endfor %}
+
+</table>
+{% endif %}
+</td>
+</tr>
+</table>
+{% endif %}
+{% if email.items %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 24px 0;border-collapse:collapse;">
+<tr><th align="left" style="padding:8px 8px 8px 0;border-bottom:2px solid #17667f;font-family:{{ font }};font-size:14px;line-height:20px;font-weight:700;color:#07202b;text-align:left;">Item</th>{% if qty_price %}<th align="right" style="padding:8px;border-bottom:2px solid #17667f;font-family:{{ font }};font-size:14px;line-height:20px;font-weight:700;color:#07202b;text-align:right;white-space:nowrap;">Qty</th><th align="right" style="padding:8px;border-bottom:2px solid #17667f;font-family:{{ font }};font-size:14px;line-height:20px;font-weight:700;color:#07202b;text-align:right;">Price</th>{% endif %}<th align="right" style="padding:8px 0 8px 8px;border-bottom:2px solid #17667f;font-family:{{ font }};font-size:14px;line-height:20px;font-weight:700;color:#07202b;text-align:right;">Total</th></tr>
+{%- for item in email.items %}
+<tr><td style="padding:10px 8px 10px 0;border-bottom:1px solid #e4f1f5;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;">{{ item.name }}</td>{% if qty_price %}<td align="right" style="padding:10px 8px;border-bottom:1px solid #e4f1f5;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;text-align:right;">{{ item.qty }}</td><td align="right" style="padding:10px 8px;border-bottom:1px solid #e4f1f5;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;text-align:right;">{{ item.price }}</td>{% endif %}<td align="right" style="padding:10px 0 10px 8px;border-bottom:1px solid #e4f1f5;font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;text-align:right;">{{ item.total }}</td></tr>
+{%- endfor %}
+{%- for label, amount in email.summary_rows %}
+<tr><td {% if qty_price %}colspan="2" {% endif %}style="padding:{% if loop.first %}12px{% else %}6px{% endif %} 8px {% if loop.last %}12px{% else %}0{% endif %} 0;{% if loop.first %}border-top:2px solid #17667f;{% endif %}font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;">{{ label }}</td><td {% if qty_price %}colspan="2" {% endif %}align="right" style="padding:{% if loop.first %}12px{% else %}6px{% endif %} 0 {% if loop.last %}12px{% else %}0{% endif %} 8px;{% if loop.first %}border-top:2px solid #17667f;{% endif %}font-family:{{ font }};font-size:15px;line-height:22px;color:#07202b;text-align:right;">{{ amount }}</td></tr>
+{%- endfor %}
+{%- if email.total %}
+<tr><td {% if qty_price %}colspan="2" {% endif %}style="padding:12px 8px 0 0;border-top:2px solid #17667f;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#07202b;">{{ email.total[0] }}</td><td {% if qty_price %}colspan="2" {% endif %}align="right" style="padding:12px 0 0 8px;border-top:2px solid #17667f;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#07202b;text-align:right;">{{ email.total[1] }}</td></tr>
+{%- endif %}
+
+</table>
+{% endif %}
+{% for line in email.closing %}
+<p style="{{ text_style }}">{{ line }}</p>
+{% endfor %}
+{% if email.button %}
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 12px 0;">
+<tr><td align="center" bgcolor="{{ button_colour }}" style="background-color:{{ button_colour }};border-radius:999px;"><a href="{{ email.button.url }}" target="_blank" style="display:inline-block;padding:14px 28px;font-family:{{ font }};font-size:16px;line-height:20px;font-weight:700;color:#ffffff;text-decoration:none;border-radius:999px;">{{ email.button.label }}</a></td></tr>
+</table>
+<p style="margin:0 0 16px 0;font-family:{{ font }};font-size:13px;line-height:20px;color:#3f4a4f;word-break:break-all;"><a href="{{ email.button.url }}" target="_blank" style="color:#1e7792;text-decoration:underline;">{{ email.button.url }}</a></p>
+{% endif %}
+</td>
+</tr>
+<tr>
+<td bgcolor="#17667f" style="background-color:#17667f;padding:28px 24px;border-radius:0 0 12px 12px;font-family:{{ font }};color:#ffffff;">
+<img embed="{{ logo_white.name }}" alt="{{ display_name }}" width="{{ logo_white.width }}" height="{{ logo_white.height }}" style="display:block;border:0;width:{{ logo_white.width }}px;height:{{ logo_white.height }}px;font-family:{{ font }};font-size:18px;line-height:{{ logo_white.height }}px;font-weight:700;color:#ffffff;">
+<p style="margin:16px 0 0 0;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#ffffff;"><a href="{{ company_url }}" target="_blank" style="color:#ffffff;text-decoration:none;">{{ company_label }}</a></p>
+{% if social %}
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>{% for icon in social %}<td style="padding:12px {% if loop.last %}0{% else %}10px{% endif %} 0 0;"><a href="{{ icon.href }}" target="_blank" style="text-decoration:none;"><img embed="{{ icon.name }}" alt="{{ icon.alt }}" width="{{ social_size }}" height="{{ social_size }}" border="0" style="display:block;border:0;width:{{ social_size }}px;height:{{ social_size }}px;font-family:{{ font }};font-size:12px;line-height:16px;color:#ffffff;"></a></td>{% endfor %}</tr></table>
+{% endif %}
+{% if footer_links %}
+<p style="margin:8px 0 0 0;font-family:{{ font }};font-size:14px;line-height:20px;color:#ffffff;">{% for text, href in footer_links %}{% if not loop.first %} &nbsp;&middot;&nbsp; {% endif %}<a href="{{ href }}" target="_blank" style="color:#ffffff;text-decoration:underline;">{{ text }}</a>{% endfor %}</p>
+{% endif %}
+<p style="margin:16px 0 0 0;font-family:{{ font }};font-size:12px;line-height:18px;color:#e4f1f5;">{{ email_footer }}</p>
+</td>
+</tr>
+</table>
+<!--[if mso]></td></tr></table><![endif]-->
+</td>
+</tr>
+</table>
+</body>
+</html>

@@ -129,7 +129,7 @@ class TestGoogleSignin(IntegrationTestCase):
 		self.assertEqual((status, body["error"]["code"]), (403, "email_not_verified"))
 
 	def test_a_deleted_accounts_email_signs_up_again(self):
-		# Deleting an account blocks signing in (auth.delete_account) but leaves the email free.
+		# Closing an account (admin.close_customer) blocks signing in but leaves the email free.
 		deleted = "gx-google-deleted@example.com"
 		accounts.create_customer_account(
 			email=deleted, full_name="Deleted Customer", company="Deleted Co", password="x" * 20

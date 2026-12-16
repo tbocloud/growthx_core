@@ -16,7 +16,7 @@ from frappe.utils import (
 	sha256_hash,
 )
 
-from growthx_core import accounts, tokens
+from growthx_core import accounts, brands, tokens
 from growthx_core.api.v1 import _ledger as ledger
 from growthx_core.api.v1 import _serializers as s
 from growthx_core.api.v1 import appointments as appts
@@ -40,12 +40,14 @@ from growthx_core.api.v1._core import (
 	validation_error,
 	web_url,
 )
-from growthx_core.billing import billing_details, manual_invoice, payments, payu
+from growthx_core.billing import billing_details, closing, manual_invoice, payments, payu
 from growthx_core.billing import renewals as renewal_jobs
 from growthx_core.billing.doctype.gx_subscription.gx_subscription import sync_account_status_after_cancel
 from growthx_core.billing.locks import lock_account
 from growthx_core.billing.payments import set_customer_status as _set_customer_status
 from growthx_core.billing.renewal_schedule import format_sent, parse_sent
+from growthx_core.emails import account as account_emails
+from growthx_core.emails import formats, layout
 from growthx_core.partners import commissions as commission_ops
 from growthx_core.provisioning import press, runner
 from growthx_core.setup.defaults import default_link
@@ -135,14 +137,19 @@ def customers():
 	partner_names = dict(frappe.get_all("GX Partner Profile", fields=["name", "partner_name"], as_list=True))
 
 	export = _export_accounts(names)
-	items = [_admin_customer(r, subs.get(r.name), plan_names, partner_names, export) for r in rows]
+	account_brands = brands.account_brands(names)
+	items = [
+		_admin_customer(r, subs.get(r.name), plan_names, partner_names, export, account_brands.get(r.name))
+		for r in rows
+	]
 	return page_meta(page, page_size, total, items)
 
 
-def _admin_customer(r, sub, plan_names, partner_names, export=frozenset()) -> dict:
+def _admin_customer(r, sub, plan_names, partner_names, export=frozenset(), brand=None) -> dict:
 	return {
 		"id": r.name,
 		"company": r.account_name,
+		"brand": brand or brands.account_brand(r.name),
 		"contactEmail": r.contact_email,
 		"status": r.status,
 		"plan": plan_names.get(sub.plan) if sub else None,
@@ -222,6 +229,8 @@ def _customer_detail(account_id: str) -> dict:
 				for sub in subs
 			],
 			"history": _history("GX Account", account_id, "customer."),
+			# Closed by the team (close_customer): sign-in disabled, nothing live, every site archived.
+			"closed": closing.is_closed(r),
 		}
 	)
 	return result
@@ -260,7 +269,8 @@ MAX_TRIAL_EXTENSION = 30
 def update_customer_status():
 	"""extend_trial {days 1-30} (trial only: from now or the trial end, whichever is later),
 	suspend {reason} (trial or active: their sites go offline), reactivate (suspended → trial if the
-	trial hasn't ended, else active: their sites come back). Returns the customer's details."""
+	trial hasn't ended, else active: their sites come back). Returns the customer's details. A closed account
+	(close_customer) can't be suspended: 409 account_closed."""
 	data = body()
 	account_id = get_str(data, "id", required=True)
 	action = get_choice(data, "action", CUSTOMER_ACTIONS, required=True)
@@ -274,6 +284,8 @@ def update_customer_status():
 		raise not_found()
 
 	account = lock_account(account_id)
+	if action == "suspend":
+		closing.refuse_if_closed(account)  # a closed account may still read "trial"
 	allowed = {"extend_trial": ("trial",), "suspend": ("trial", "active"), "reactivate": ("suspended",)}
 	if account.status not in allowed[action]:
 		what = {
@@ -305,6 +317,27 @@ def update_customer_status():
 		details += f": {reason}"
 	audit(f"customer.{action}", "GX Account", account.name, details)
 	return _customer_detail(account.name)
+
+
+@endpoint(methods=("POST",), roles=("admin",), idempotent=True)
+def close_customer():
+	"""Close a customer's account for good. Accounts are closed by the team only (Arun, 16 Dec 2026): a
+	customer's own request opens a "Close my account" support ticket (customer.delete_account), and the team
+	closes the account here. `reason` (required) goes in the account's history; `confirm` is the customer's
+	contact email, case ignored. What it does and refuses: closing.close_account (already closed: 409
+	already_closed; a payment in flight: 409 payment_in_progress; a checkout to look at first: 409
+	needs_attention). Returns the customer's details."""
+	data = body()
+	account_id = get_str(data, "id", required=True)
+	reason = get_str(data, "reason", required=True, max_length=500, label="Reason")
+	confirm = get_str(data, "confirm", max_length=140)
+	if not frappe.db.exists("GX Account", account_id):
+		raise not_found()
+	email = (frappe.db.get_value("GX Account", account_id, "contact_email") or "").strip().lower()
+	if not confirm or not email or confirm.lower() != email:
+		raise validation_error({"confirm": "Type the customer's email address to confirm."})
+	closing.close_account(account_id, reason)
+	return _customer_detail(account_id)
 
 
 def _extend_trial(account, days: int) -> str:
@@ -346,7 +379,7 @@ def record_payment():
 	refused. A one-time (lifetime) plan has no period end and can't be paid again.
 	A GST tax invoice, paid by a Payment Entry for the transfer, is made when GST invoicing and
 	site_config growthx_bank_account are set up (billing.manual_invoice); the audit line names it, or why
-	there is none."""
+	there is none. A closed account (close_customer) takes no payment: 409 account_closed."""
 	data = body()
 	account_id = get_str(data, "id", required=True)
 	plan_id = get_str(data, "plan", required=True)
@@ -363,6 +396,7 @@ def record_payment():
 
 	try:
 		account = lock_account(account_id)
+		closing.refuse_if_closed(account)  # a payment would put a plan on a closed account
 		_record_manual_payment(account, plan, reference, amount, paid_on)
 	except frappe.QueryDeadlockError:
 		# The database cancelled this request in a clash with an online payment being applied (it locks the
@@ -465,7 +499,9 @@ def tenants():
 			as_list=True,
 		)
 	)
-	return page_meta(page, page_size, total, [s.admin_tenant(r, account_names.get(r.account)) for r in rows])
+	account_brands = brands.account_brands(r.account for r in rows)
+	items = [s.admin_tenant(r, account_names.get(r.account), account_brands.get(r.account)) for r in rows]
+	return page_meta(page, page_size, total, items)
 
 
 @endpoint(methods=("GET",), roles=("admin",))
@@ -684,16 +720,17 @@ def terminate_tenant():
 		details = _stop_billing(tenant, account, "already archived; billing stopped")
 		audit("tenant.terminate", "GX Tenant", tenant.name, details)
 		return s.admin_tenant_detail(frappe.get_doc("GX Tenant", tenant.name))
-	if tenant.status in ("requested", "provisioning"):
+	blocker = runner.archive_blocker(tenant)  # the same checks as closing a whole account
+	if blocker == "setting_up":
 		raise ApiError(409, "invalid_transition", "This site is still being set up. Wait for it to finish.")
-	if tenant.origin == "imported" and tenant.status == "suspended":
+	if blocker == "suspended":
 		# Once archived it leaves the Press-side job's list, so nothing would ever switch the site back on.
 		raise ApiError(
 			409,
 			"site_suspended",
 			"Reactivate or give extra days first, so the site is running again before billing ends.",
 		)
-	if tenant.origin == "imported" and (tenant.sync_status or "").strip().lower() in SYNC_STILL_OFF:
+	if blocker == "still_off":
 		# Running again in Core (reactivated, extra days), but the Press-side job hasn't switched it back on
 		# yet (Ruling 20): archived now, it would leave the job's list and stay off. No report yet: not blocked.
 		raise ApiError(
@@ -753,8 +790,6 @@ MAX_GRACE_DAYS = 60
 # Sync states that need an admin: the Press-side job's report (the site wasn't found, was held back, or failed),
 # or Core's own matching (site_sync: no longer on the platform's list; another tenant already is that site).
 SYNC_PROBLEMS = ("Not found", "Not on platform", "held", "error", "Duplicate")
-# Sync states (lower-cased) meaning the site may still be switched off on Press: terminate waits (Ruling 20).
-SYNC_STILL_OFF = ("suspended", "held")
 
 
 def _renewal_item(sub, tenant, accounts_by_id: dict, plan_names: dict, job) -> dict:
@@ -1232,24 +1267,18 @@ def update_partner_status():
 
 
 def _email_partner_approved(doc):
-	from growthx_core.api.v1._core import web_url
-
+	"""partner-approved, queued, always GrowthX (partners are), with replies to its support inbox."""
 	email = frappe.db.get_value("User", doc.user, "email") if doc.user else None
 	if not email:
 		return
-	esc = frappe.utils.escape_html
-	login_url = web_url("/login")
 	try:
-		frappe.sendmail(
-			recipients=[email],
-			subject="Your GrowthX partner account is approved",
-			message=(
-				f"<p>Hi {esc(doc.partner_name)},</p>"
-				"<p>Your GrowthX partner account is approved.</p>"
-				f"<p>Your referral code: <b>{esc(doc.referral_code)}</b></p>"
-				f'<p><a href="{esc(login_url)}">Sign in</a> to see your referral link and the customers you refer.</p>'
-			),
+		message = account_emails.partner_approved(
+			"growthx",
+			name=(doc.partner_name or "").strip() or None,
+			referral_code=doc.referral_code,
+			email=email,
 		)
+		layout.send("growthx", message, [email])
 	except Exception:
 		# The approval stands; admins see the failure in the Error Log.
 		frappe.log_error(title=f"GrowthX: could not send partner-approved email for {doc.name}")
@@ -1788,26 +1817,25 @@ def _set_staff_role(doc, key: str | None):
 
 
 def _send_staff_invite(user: str, name: str, role: str) -> bool:
+	"""staff-invite for a new user with no password: a single-use set-password link (it works for
+	formats.link_seconds, as auth.reset_password checks), at once, always GrowthX, replies to its support
+	inbox. role: admin or content_editor."""
 	key = frappe.generate_hash()
 	frappe.db.set_value(
 		"User",
 		user,
 		{"reset_password_key": sha256_hash(key), "last_reset_password_key_generated_on": now_datetime()},
 	)
-	esc = frappe.utils.escape_html
-	link = web_url(f"/reset-password?key={key}")
 	try:
-		frappe.sendmail(
-			recipients=[user],
-			subject="You're invited to the GrowthX team",
-			now=True,
-			message=(
-				f"<p>Hi {esc(name)},</p>"
-				f"<p>You've been added to GrowthX as {esc(role)}.</p>"
-				f'<p><a href="{esc(link)}">Set your password</a>. The link works once and expires in 24 hours. '
-				'If it has expired, use "Forgot password" on the sign-in page.</p>'
-			),
+		message = account_emails.staff_invite(
+			"growthx",
+			name=formats.greeting_name(user, name),
+			role=account_emails.role_label(role),
+			email=frappe.db.get_value("User", user, "email") or user,
+			password_link=web_url(f"/reset-password?key={key}"),
+			link_lifetime=formats.link_lifetime(),
 		)
+		layout.send("growthx", message, [user], now=True)
 	except Exception:
 		frappe.log_error(title=f"GrowthX: could not send staff invite to {user}")
 		return False
@@ -1861,7 +1889,7 @@ def add_staff():
 		doc.insert(ignore_permissions=True)
 		user = doc.name
 		accounts.mark_no_password(user)
-		invited = _send_staff_invite(user, name, STAFF_ROLES[role])
+		invited = _send_staff_invite(user, name, role)
 	audit("staff.add", "User", user, f"{role}" + (", invited" if invited else ""))
 	return 201, {**_staff_member(user), "invited": invited}
 
