@@ -313,6 +313,20 @@ class TestAddDirectSite(DirectCase):
 		self.assertFalse(body["inviteSent"])
 		self.assertIn("invite_not_sent", body["warnings"])
 
+	def test_an_invite_that_fails_to_build_does_not_fail_the_onboarding(self):
+		"""The invite can't be built (here its builder raises): the site is still added, the answer says the
+		invite wasn't sent, and the cause is in the Error Log. Nothing is sent."""
+		title = "GrowthX: could not send a billing email"
+		logged = frappe.db.count("Error Log", {"method": title})
+		with patch.object(direct.billing_emails, "core_direct_invite", side_effect=KeyError("one_week")):
+			status, body = self._add()
+		self.assertEqual(status, 201, body)
+		self.assertFalse(body["inviteSent"])
+		self.assertIn("invite_not_sent", body["warnings"])
+		self.assertTrue(frappe.db.exists("GX Tenant", {"site_url": f"https://{SITE}"}))
+		self.sendmail.assert_not_called()
+		self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 1)
+
 	def test_a_site_already_added_is_refused_for_another_customer(self):
 		self._add()
 		status, body = self._add(email="other@else.example.com", company="Else Co")
@@ -883,6 +897,23 @@ class TestDirectBilling(DirectCase):
 		self.assertEqual(code(), "nothing_due")
 		frappe.db.set_value("GX Tenant", self.tenant.name, "status", "archived")
 		self.assertEqual(code(), "tenant_archived")
+
+	def test_a_payment_link_that_fails_to_build_is_not_sent(self):
+		"""The payment-link email can't be built (here its builder raises): the answer is the same 502 as when
+		it can't be sent, not a 500, and the cause is in the Error Log. Nothing is sent."""
+		self.sendmail.reset_mock()
+		title = "GrowthX: could not send a billing email"
+		logged = frappe.db.count("Error Log", {"method": title})
+		with patch.object(direct.billing_emails, "core_payment_link", side_effect=KeyError("one_week")):
+			status, body = _call(admin.send_payment_link, {"id": self.tenant.name})
+		self.assertEqual((status, body["error"]["code"]), (502, "email_failed"))
+		self.sendmail.assert_not_called()
+		self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 1)
+		self.assertFalse(
+			frappe.db.exists(
+				"GX Audit Log", {"action": "tenant.send_payment_link", "reference_name": self.tenant.name}
+			)
+		)
 
 
 class TestDirectHelpers(unittest.TestCase):

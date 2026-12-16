@@ -115,6 +115,9 @@ def issue_password_link(user: str, brand: str = "growthx") -> str:
 	return web_url(f"/reset-password?key={key}", brand)
 
 
+SEND_FAILED = "GrowthX: could not send a billing email"  # the Error Log title of a billing email not sent
+
+
 def send_email(email: str, message: layout.Email, brand: str = "growthx") -> bool:
 	"""Send a billing email now, in the brand's layout. False if it could not be sent (the Error Log has the
 	cause). A tbo email comes from Team Back Office; replies go to the brand's support inbox."""
@@ -123,7 +126,7 @@ def send_email(email: str, message: layout.Email, brand: str = "growthx") -> boo
 		return True
 	except Exception:
 		# e.g. no outgoing email account: the admin sees `emailSent: false`, the renewal job retries next run.
-		frappe.log_error(title="GrowthX: could not send a billing email")
+		frappe.log_error(title=SEND_FAILED)
 		return False
 
 
@@ -140,45 +143,55 @@ _WORDS = {
 
 def send_invite(account, site: str, plan, user: str, tenant) -> bool:
 	"""core-direct-invite for the Direct site `tenant` just added at `site`: due now, billing later, or
-	already paid offline, as its subscription says."""
-	brand = brands.account_brand(account.name)
-	sub = frappe.get_doc("GX Subscription", tenant.subscription)
-	paid = sub.status == "active"  # the admin's offline payment was applied before the invite
-	today = getdate(nowdate())
-	day0 = renewals.day0(sub, tenant)
-	due = day0 if day0 and not paid else today
-	message = billing_emails.core_direct_invite(
-		brand,
-		name=formats.greeting_name(user, account.account_name),
-		site=site,
-		**renewal_emails.plan_values(brand, plan, account),
-		due_date=formats.day(due),
-		email=account.contact_email,
-		password_link=issue_password_link(user, brand),
-		link_lifetime=formats.link_lifetime(),
-		starts_later=due > today,
-		paid_offline=paid,
-		period_end=formats.day(sub.current_period_end) if paid and sub.current_period_end else None,
-		online=renewal_emails.online_payment(plan),
-	)
+	already paid offline, as its subscription says. False if it could not be built or sent (the Error Log has
+	the cause): the site is added all the same."""
+	try:
+		brand = brands.account_brand(account.name)
+		sub = frappe.get_doc("GX Subscription", tenant.subscription)
+		paid = sub.status == "active"  # the admin's offline payment was applied before the invite
+		today = getdate(nowdate())
+		day0 = renewals.day0(sub, tenant)
+		due = day0 if day0 and not paid else today
+		message = billing_emails.core_direct_invite(
+			brand,
+			name=formats.greeting_name(user, account.account_name),
+			site=site,
+			**renewal_emails.plan_values(brand, plan, account),
+			due_date=formats.day(due),
+			email=account.contact_email,
+			password_link=issue_password_link(user, brand),
+			link_lifetime=formats.link_lifetime(),
+			starts_later=due > today,
+			paid_offline=paid,
+			period_end=formats.day(sub.current_period_end) if paid and sub.current_period_end else None,
+			online=renewal_emails.online_payment(plan),
+		)
+	except Exception:
+		frappe.log_error(title=SEND_FAILED)
+		return False
 	return send_email(account.contact_email, message, brand)
 
 
 def send_payment_link(account, site: str, plan, user: str, with_password: bool, tenant) -> bool:
 	"""core-payment-link for the site `tenant`: its billing page, its due date (day 0 of the renewal
-	timeline) and, `with_password`, a new set-password link."""
-	brand = brands.account_brand(account.name)
-	due = renewals.day0(frappe.get_doc("GX Subscription", tenant.subscription), tenant)
-	message = billing_emails.core_payment_link(
-		brand,
-		name=formats.greeting_name(user, account.account_name),
-		site=site,
-		**renewal_emails.plan_values(brand, plan, account),
-		due_date=formats.day(due) if due else None,
-		password_link=issue_password_link(user, brand) if with_password else None,
-		link_lifetime=formats.link_lifetime() if with_password else None,
-		online=renewal_emails.online_payment(plan),
-	)
+	timeline) and, `with_password`, a new set-password link. False if it could not be built or sent (the Error
+	Log has the cause)."""
+	try:
+		brand = brands.account_brand(account.name)
+		due = renewals.day0(frappe.get_doc("GX Subscription", tenant.subscription), tenant)
+		message = billing_emails.core_payment_link(
+			brand,
+			name=formats.greeting_name(user, account.account_name),
+			site=site,
+			**renewal_emails.plan_values(brand, plan, account),
+			due_date=formats.day(due) if due else None,
+			password_link=issue_password_link(user, brand) if with_password else None,
+			link_lifetime=formats.link_lifetime() if with_password else None,
+			online=renewal_emails.online_payment(plan),
+		)
+	except Exception:
+		frappe.log_error(title=SEND_FAILED)
+		return False
 	return send_email(account.contact_email, message, brand)
 
 
