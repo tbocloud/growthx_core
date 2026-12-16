@@ -77,9 +77,13 @@ tags:
       Blog and SEO for the six marketing sites. **Built:** `content.site`, `content.posts`, `content.post`,
       `content.sitemap`, `content_editor` sign-in, and the /content portal's posts, site SEO settings and page SEO
       (`admin.content_posts`/`content_post`/`save_content_post`/`delete_content_post`, `admin.content_sites`,
-      `admin.update_content_site`, `admin.content_pages`, `admin.save_content_page`, `admin.delete_content_page`).
-      Images (`admin.upload_content_image`) are built too. Still **[PROPOSED]**: redirects and revalidate. Public `content.*` calls are for the sites'
-      servers and return live content only. `admin.*content*` calls are for /admin → Website content and take the
+      `admin.update_content_site`, `admin.content_pages`, `admin.save_content_page`, `admin.delete_content_page`),
+      and product-site page text (`admin.page_texts`, `page_text`, `save_page_text_draft`, `publish_page_text`,
+      `page_text_versions`, `restore_page_text_version`, `discard_page_text_draft`, `page_text_preview_link`),
+      which the product sites read with `content.page_texts` (published) and, in preview mode,
+      `content.page_texts_draft` (drafts; only with the product server's own key, see `webKey`).
+      Images (`admin.upload_content_image`) and the revalidate call are built too. Still **[PROPOSED]**: redirects. Public `content.*` calls are for the sites'
+      servers and return live content only (except `content.page_texts_draft`, for previews). `admin.*content*` calls are for /admin → Website content and take the
       `admin` or `content_editor` role. A `content_editor` sees these endpoints and nothing else in /admin: no
       customers, partners, payments, revenue, audit log or messages (`403 forbidden` there).
 
@@ -91,20 +95,37 @@ tags:
         Editors write posts in Core desk (doctype **GX Website Post**, desk role **GrowthX Content Editor**,
         which can open only that doctype: no customers, partners, payments or revenue). Phase 1 was text-only;
         images arrived with `admin.upload_content_image` (S3 + media.tbogrowthx.com). The link rules, slug/tag formats, statuses and scheduling are as in phase 2.
-        No revalidate call: the sites' 5-minute cache picks changes up. Every site's blog is on, and sites keep
-        their built-in SEO defaults (no `content.site` yet).
+        Phase 1 had no revalidate call (the sites' 5-minute cache picked changes up). Every site's blog is on, and
+        sites keep their built-in SEO defaults (no `content.site` yet).
       - **Phase 2, everything else:** `content.site` (SEO defaults, page SEO, redirects, verification,
         `blogEnabled`, `analyticsId`), every `admin.*content*` endpoint and the /admin → Website content editor,
         the `content_editor` API role, S3 images (`admin.upload_content_image`) and the signed revalidate call.
         Phase 1 posts carry over unchanged; the response shapes don't change.
 
-      **Revalidate (Core → site, phase 2).** After a change, Core calls the affected site in the background:
-      `POST <baseUrl>/api/revalidate` with body `{"site", "paths": ["/blog", "/blog/<slug>", …], "version"}`
-      and headers `X-GrowthX-Timestamp` (Unix seconds) and `X-GrowthX-Signature: sha256=<hex>`, the HMAC-SHA256 of
-      `<timestamp>.<raw body>` with that site's own secret (Core site_config `growthx_revalidate_secrets.<site>`,
-      `GROWTHX_REVALIDATE_SECRET` on the site). The site rejects a bad signature or a timestamp more than 5 minutes
-      off, then revalidates the paths. One try, 5-second timeout. If it fails or the site has no secret, the
-      5-minute cache still picks the change up. A scheduled post going live sends the same call.
+      **Revalidate (Core → site, built).** After a change that shows on a site, Core calls that site from a
+      background job once the change is saved: `POST <baseUrl>/api/revalidate` with body
+      `{"site": "<site>", "paths": [...]}` (1–100 paths) and headers `X-GrowthX-Timestamp` (Unix seconds) and
+      `X-GrowthX-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<raw body>` with that site's own secret
+      (Core site_config `growthx_revalidate_secrets.<site>`, `GROWTHX_REVALIDATE_SECRET` on the site). The site
+      rejects a bad signature or a timestamp more than 5 minutes off, then revalidates the paths. Core sends it
+      after a page SEO save or delete (`[path]`), a site settings change (`["/"]`), a page-text publish (its path,
+      `["/"]` for `_shared`), and a save or delete of a post that was or is live (`["/blog", "/blog/<slug>"]`, plus
+      the old page when a live post's slug or site changes). A scheduled post going live sends `["/blog"]` within a
+      minute. Only changes made through the /content portal API (the `admin.*` calls above) send it, plus
+      scheduled posts going live; edits in Core desk (GX Content Page, GX Content Site, GX Website Post) send no
+      call of their own and wait for the site's normal cache. One try, 5-second timeout; a failure is logged and
+      never fails the save. A site with no secret gets no call. Either way the 5-minute cache still picks the
+      change up.
+
+      **Preview link (Core → editor → site, built in Core).** `admin.page_text_preview_link` returns
+      `<baseUrl>/api/preview?path=…&exp=…&sig=…`, where `exp` is Unix seconds 10 minutes ahead and `sig` is the
+      hex HMAC-SHA256 of `preview:<exp>:<path>` with the same per-site secret. Core signs only plain page paths
+      (`/`, or segments that each start with a letter or digit). The site's `/api/preview` first requires `exp`
+      to match `^\d{1,12}$`, `sig` `^[0-9a-f]{64}$` and `path` `^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`, then
+      compares `sig` in constant time, refuses `exp < now` or `exp > now + 660`, turns on draft mode and
+      redirects to `path`, as given, on the site's own configured origin, never a host taken from the request
+      (guide §5.17). A refresh message always starts with a digit, so neither signature can stand in for the
+      other.
 
 paths:
   # ---------------------------------------------------------------- health
@@ -4409,6 +4430,78 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
+  /growthx_core.api.v1.content.page_texts:
+    get:
+      tags: [content]
+      summary: "A product site's published page text"
+      description: |
+        Every page of the site (and `_shared`) with published text, in one call. A page that is not in `pages`
+        shows the site's built-in text. Editors publish in /admin → Website content (`admin.publish_page_text`),
+        which sends the site a revalidate call for that page. `growthx` and any other site are
+        `404 site_not_found`.
+      operationId: contentPageTexts
+      x-content-phase: 2
+      x-phase: 4
+      security: [{}, { webKey: [] }]
+      parameters:
+        - name: site
+          in: query
+          required: true
+          description: A product site. `growthx` or anything else is `404 site_not_found`.
+          schema: { $ref: "#/components/schemas/PageTextSiteValue" }
+      responses:
+        "200":
+          description: The site's published page text
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ContentPageTexts" }
+        "404":
+          description: "`site_not_found`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /growthx_core.api.v1.content.page_texts_draft:
+    get:
+      tags: [content]
+      summary: "A product site's draft page text (preview mode)"
+      description: |
+        The same shape as `content.page_texts`, built from the drafts, for a site in preview mode. Only the product
+        server's own key opens it (Core's `growthx_product_web_key`, in `X-GrowthX-Web-Key`). No key, the
+        website's key or a wrong key is `403 forbidden`. A page without a draft is left out, so the preview shows
+        the site's built-in text (what "back to original" will look like once published). `version` changes when
+        a draft is saved.
+      operationId: contentPageTextsDraft
+      x-content-phase: 2
+      x-phase: 4
+      security: [{ webKey: [] }]
+      parameters:
+        - name: site
+          in: query
+          required: true
+          description: A product site. `growthx` or anything else is `404 site_not_found`.
+          schema: { $ref: "#/components/schemas/PageTextSiteValue" }
+      responses:
+        "200":
+          description: The site's draft page text
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ContentPageTexts" }
+        "403":
+          description: "`forbidden`: not the product server's key"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: "`site_not_found`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
   /growthx_core.api.v1.content.posts:
     get:
       tags: [content]
@@ -4546,9 +4639,9 @@ paths:
       summary: "Save a site's SEO defaults"
       description: |
         Send only the fields to change; `null` clears an optional field. Sites themselves (slug, base URL) are
-        set up by Core, not created here. Audit-logged. Text fields can't contain `<` or `>`. `defaultOgImage`
-        must come from `admin.upload_content_image`. `analyticsId` is saved but reaches the sites
-        only when `analyticsActive` is true (Core's `growthx_content_analytics`, off until management decides).
+        set up by Core, not created here. Audit-logged; revalidates `/` on the site. Text fields can't contain `<`
+        or `>`. `defaultOgImage` must come from `admin.upload_content_image`. `analyticsId` is saved but reaches the
+        sites only when `analyticsActive` is true (Core's `growthx_content_analytics`, off until management decides).
       operationId: adminUpdateContentSite
       x-content-phase: 2
       x-phase: 4
@@ -4652,8 +4745,9 @@ paths:
         - `409 slug_taken` if another post on the site has the slug. Changing a published post's slug doesn't add a
           redirect by itself; add one with `admin.save_content_redirect`.
 
-        Audit-logged. Will trigger a revalidate of `/blog` and the post's path once revalidate is built; until
-        then the sites pick changes up within 5 minutes.
+        Audit-logged. If the post was live before the save or is live after it, revalidates `/blog` and the post's
+        path (and its old path when a live post's slug or site changed). A scheduled post revalidates `/blog` when
+        it goes live (checked every minute).
       operationId: adminSaveContentPost
       x-content-phase: 2
       x-phase: 4
@@ -4683,7 +4777,9 @@ paths:
     post:
       tags: [content]
       summary: "Delete a post"
-      description: Permanent. Audit-logged with the title and slug. Uploaded images are kept.
+      description: |
+        Permanent. Audit-logged with the title and slug. Uploaded images are kept. Deleting a live post
+        revalidates `/blog` and its path.
       operationId: adminDeleteContentPost
       x-content-phase: 2
       x-phase: 4
@@ -4738,7 +4834,7 @@ paths:
         Keyed by `site` + `path`: saving an existing path updates that row. `path` starts with `/`, has no query
         or fragment, and isn't under `/blog/` (posts carry their own SEO; `/blog` itself is fine). A trailing `/` is
         dropped (`/pricing/` → `/pricing`). `title`/`description` can't contain `<` or `>`. `ogImage` must come
-        from `admin.upload_content_image`. Audit-logged; will revalidate `path` once revalidate is built.
+        from `admin.upload_content_image`. Audit-logged; revalidates `path` on the site.
       operationId: adminSaveContentPage
       x-content-phase: 2
       x-phase: 4
@@ -4762,6 +4858,7 @@ paths:
     post:
       tags: [content]
       summary: "Delete a page's SEO row (the page falls back to the site defaults)"
+      description: Audit-logged; revalidates the row's `path` on the site.
       operationId: adminDeleteContentPage
       x-content-phase: 2
       x-phase: 4
@@ -4780,6 +4877,321 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+
+  /growthx_core.api.v1.admin.page_texts:
+    get:
+      tags: [content]
+      summary: "A product site's page text records"
+      description: |
+        One item per page (or `_shared`) that has been saved at least once, sorted by path. Not paged (a site has
+        a few dozen pages at most). Items have no text; `hasDraft` is true when the draft differs from the
+        published text.
+      operationId: adminPageTexts
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      parameters:
+        - $ref: "#/components/parameters/PageTextSite"
+      responses:
+        "200":
+          description: Page text records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/AdminPageTextSummary" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.page_text:
+    get:
+      tags: [content]
+      summary: "One page's draft and published text"
+      description: |
+        A page never saved answers `200` with `draft: {}`, `published: {}`, `hasDraft: false` and the times and
+        people `null`. Keep `draftUpdatedAt` and send it back as `expectedDraftUpdatedAt` on every write.
+      operationId: adminPageText
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      parameters:
+        - $ref: "#/components/parameters/PageTextSite"
+        - $ref: "#/components/parameters/PageTextPath"
+      responses:
+        "200":
+          description: The page's text
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPageText" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.save_page_text_draft:
+    post:
+      tags: [content]
+      summary: "Save a page's draft"
+      description: |
+        Replaces the whole draft with `values` (send every key). The live page doesn't change until
+        `admin.publish_page_text`. The first save of a page creates its record.
+
+        **Edit conflicts (strict).** `expectedDraftUpdatedAt` is the `draftUpdatedAt` the editor loaded. Leave it
+        out only for a page that had no draft (`draftUpdatedAt: null`): a missing value means "I saw no draft".
+        If the draft changed since, or the value is missing or unreadable while the page has a draft, the answer
+        is `409 edit_conflict` and nothing is saved. Two editors saving a never-saved page at once: the second
+        gets `409`, never a second record or an overwrite. Times compare to the second.
+
+        `values` errors (`422 fields.values`): not an object, more than 400 keys, a key that isn't letters, digits,
+        `.`, `_` or `-` (at most 100, starting with a letter or digit), a value that isn't text or a list of at
+        most 50 texts, a text over 2,000 characters or containing `<` or `>`, or over 200,000 characters in all.
+        Text is stored exactly as sent (`&`, quotes, emoji and any script come back unchanged).
+
+        Audit-logged (`content.page_text_saved`).
+      operationId: adminSavePageTextDraft
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/PageTextTarget"
+                - type: object
+                  required: [values]
+                  properties:
+                    values: { $ref: "#/components/schemas/PageTextValues" }
+      responses:
+        "200":
+          description: The page after the save
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPageText" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`edit_conflict`: someone else changed the draft; reload it"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.publish_page_text:
+    post:
+      tags: [content]
+      summary: "Publish a page's draft"
+      description: |
+        The draft becomes the published text, a version is kept (with the optional `note`, at most 200
+        characters) and the site is asked to refresh the page (`/` for `_shared`, whose text is on every page).
+        The refresh runs in the background after the save; if it fails, the site's 5-minute cache still picks the
+        change up. `draftUpdatedAt` doesn't change.
+
+        Same strict `expectedDraftUpdatedAt` check as `admin.save_page_text_draft` (`409 edit_conflict`). `404`
+        for a page never saved. Audit-logged (`content.page_text_published`, with the version id and note).
+      operationId: adminPublishPageText
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/PageTextTarget"
+                - type: object
+                  properties:
+                    note: { type: string, maxLength: 200, nullable: true, example: Hero copy }
+      responses:
+        "200":
+          description: The page after publishing, and the version kept
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [page, version]
+                properties:
+                  page: { $ref: "#/components/schemas/AdminPageText" }
+                  version: { $ref: "#/components/schemas/PageTextVersion" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`edit_conflict`: someone else changed the draft; reload it"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.page_text_versions:
+    get:
+      tags: [content]
+      summary: "A page's published versions"
+      description: Newest first. A page never published has none.
+      operationId: adminPageTextVersions
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      parameters:
+        - $ref: "#/components/parameters/PageTextSite"
+        - $ref: "#/components/parameters/PageTextPath"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+      responses:
+        "200":
+          description: Versions
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/PageMeta"
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: "#/components/schemas/PageTextVersion" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.restore_page_text_version:
+    post:
+      tags: [content]
+      summary: "Copy an earlier version into the draft"
+      description: |
+        Only the draft changes; publish to put it live (no refresh is sent). `version` must be one of this page's
+        own versions: another page's or site's version, or an unknown id, is `404`, as is a page never saved.
+        Same strict `expectedDraftUpdatedAt` check as `admin.save_page_text_draft` (`409 edit_conflict`).
+        Audit-logged (`content.page_text_restored`, with the version id).
+      operationId: adminRestorePageTextVersion
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/PageTextTarget"
+                - type: object
+                  required: [version]
+                  properties:
+                    version: { type: string, example: GXV-00012, description: "A `PageTextVersion.id`" }
+      responses:
+        "200":
+          description: The page after the restore
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPageText" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`edit_conflict`: someone else changed the draft; reload it"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.discard_page_text_draft:
+    post:
+      tags: [content]
+      summary: "Throw the draft away"
+      description: |
+        The draft goes back to the published text (empty for a page never published). The live page doesn't
+        change. `404` for a page never saved. Same strict `expectedDraftUpdatedAt` check as
+        `admin.save_page_text_draft` (`409 edit_conflict`). Audit-logged (`content.page_text_discarded`).
+      operationId: adminDiscardPageTextDraft
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PageTextTarget" }
+      responses:
+        "200":
+          description: The page after the discard
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPageText" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`edit_conflict`: someone else changed the draft; reload it"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /growthx_core.api.v1.admin.page_text_preview_link:
+    get:
+      tags: [content]
+      summary: "A signed 10-minute link that previews a page's draft on its site"
+      description: |
+        Open `url` in a new tab: the site's `/api/preview` checks the link, turns on draft mode (so the page
+        reads `content.page_texts_draft`) and redirects to `path` on the site. The link works for 10 minutes;
+        ask for a new one each time the editor clicks Preview. It previews the drafts saved so far, so save
+        first. Writes nothing (not audit-logged).
+
+        `url` is `<baseUrl>/api/preview?path=<path>&exp=<exp>&sig=<sig>`: `path` as Core keeps it (a trailing
+        `/` dropped), `exp` the expiry in Unix seconds (now + 600), and `sig` the hex HMAC-SHA256 of
+        `preview:<exp>:<path>` with the site's refresh secret (Core site_config
+        `growthx_revalidate_secrets.<site>`, `GROWTHX_REVALIDATE_SECRET` on the site). The site requires `exp`
+        to match `^\d{1,12}$`, `sig` `^[0-9a-f]{64}$` and `path` `^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`,
+        compares `sig` in constant time, refuses `exp < now` or `exp > now + 660`, and redirects to `path`, as
+        given, on the site's own configured origin (for example `new URL(path, <configured origin>)`), never a
+        host taken from the request (guide §5.17).
+
+        `path` must be a page: `_shared` (text on every page) is `422 fields.path`; preview a page that shows
+        it instead. Preview also needs a plain page path: `/`, or segments that each start with a letter or
+        digit and use only letters, digits, `.`, `_` and `-` (`^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`).
+        Anything else is `422 fields.path` ("Preview needs a plain page path, like /about."), including
+        `//host`, `/\host`, `https://…`, `/a/..//host`, `/%2e%2e/…`, `/x:/y` and `/.hidden`. Some of these can
+        hold saved page text but can't be previewed. Paths under `/blog/` are refused as on every page-text call.
+      operationId: adminPageTextPreviewLink
+      x-content-phase: 2
+      x-phase: 4
+      x-roles: [admin, content_editor]
+      parameters:
+        - $ref: "#/components/parameters/PageTextSite"
+        - $ref: "#/components/parameters/PageTextPath"
+      responses:
+        "200":
+          description: The preview link
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, expiresAt]
+                properties:
+                  url:
+                    type: string
+                    format: uri
+                    example: "https://stayvex.in/api/preview?path=%2Fpricing&exp=1765790600&sig=3f6c…"
+                  expiresAt:
+                    type: string
+                    format: date-time
+                    example: "2025-12-15T09:23:20Z"
+                    description: When the link stops working (UTC, to the second)
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`preview_unavailable`: Core has no refresh secret for this site yet"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
 
   /growthx_core.api.v1.admin.content_redirects:
     get:
@@ -5283,9 +5695,18 @@ components:
       in: header
       name: X-GrowthX-Web-Key
       description: |
-        The websites' shared server secret (Core's `growthx_web_key`, `GROWTHX_WEB_KEY` on the sites). Optional on
-        `content.*`: with the right key those calls skip the per-IP rate limit (all six sites call Core from one
-        server address). Without it they are limited to 60 per minute per IP. Never sent from a browser.
+        A server secret. Never sent from a browser. Core accepts two keys in this header, and each opens different
+        calls:
+
+        - **The website's key** (Core's `growthx_web_key`, `GROWTHX_WEB_KEY` on the sites): optional on `content.*`,
+          where it skips the per-IP rate limit (all six sites call Core from one server address). It also makes
+          Core trust the visitor IP in `X-GrowthX-Client-IP`, and it is required by `referral.record_click`. It does
+          not open `content.page_texts_draft`.
+        - **The product server's key** (Core's `growthx_product_web_key`): optional on `content.*`, where it skips
+          the per-IP rate limit, and required by `content.page_texts_draft`. Nothing else: with it, Core ignores
+          `X-GrowthX-Client-IP`, and `referral.record_click` answers `403 forbidden`.
+
+        Without a key, `content.*` calls are limited to 60 per minute per IP.
   parameters:
     Page:
       name: page
@@ -5312,6 +5733,18 @@ components:
       in: query
       required: true
       schema: { $ref: "#/components/schemas/ContentSiteSlugValue" }
+
+    PageTextSite:
+      name: site
+      in: query
+      required: true
+      description: A product site. `growthx` or anything else is `422 fields.site`.
+      schema: { $ref: "#/components/schemas/PageTextSiteValue" }
+    PageTextPath:
+      name: path
+      in: query
+      required: true
+      schema: { $ref: "#/components/schemas/PageTextPath" }
 
   responses:
     SocialSignupRequired:
@@ -6710,6 +7143,98 @@ components:
           required: [site]
           properties:
             site: { $ref: "#/components/schemas/ContentSiteSlugValue" }
+
+    PageTextSiteValue:
+      type: string
+      enum: [printagx, willpex, billax, phoebix, stayvex]
+      description: The product sites. tbogrowthx.com (`growthx`) has no page text; each call says how it refuses it.
+
+    PageTextPath:
+      type: string
+      maxLength: 200
+      example: /pricing
+      description: |
+        `_shared` (text on every page of the site), or a page path: starts with a single `/`, no query (`?`),
+        fragment (`#`), spaces or quotes, not under `/blog/`. A trailing `/` is dropped (`/pricing/` → `/pricing`).
+
+    PageTextValues:
+      type: object
+      description: |
+        The page's text by key: each value is text or a list of texts. Plain text, no `<` or `>`. At most 400 keys
+        (letters, digits, `.`, `_` or `-`, at most 100, starting with a letter or digit), 50 items in a list,
+        2,000 characters in a text and 200,000 characters in all. `{}` means the site's built-in text.
+      additionalProperties:
+        oneOf:
+          - { type: string, maxLength: 2000 }
+          - type: array
+            maxItems: 50
+            items: { type: string, maxLength: 2000 }
+      example: { home.hero.title: "Hotels & Resorts, run from one screen", home.faq.items: ["One", "Two"] }
+
+    ContentPageTexts:
+      type: object
+      description: "A product site's page text by path (`content.page_texts` and `content.page_texts_draft`)."
+      required: [site, pages, version]
+      properties:
+        site: { $ref: "#/components/schemas/PageTextSiteValue" }
+        pages:
+          type: object
+          description: |
+            Path (`_shared` or `/…`) → that page's values. Only pages with text: a missing page shows the site's
+            built-in text.
+          additionalProperties: { $ref: "#/components/schemas/PageTextValues" }
+          example: { _shared: { footer.tagline: "Run your hotel from one screen" }, /pricing: { pricing.title: "Simple pricing" } }
+        version:
+          type: string
+          pattern: "^[0-9a-f]{16}$"
+          example: 3f9c2a7d1b0e4c56
+          description: Opaque. Changes when a page is published (drafts, when a draft is saved) or a record is deleted.
+
+    PageTextTarget:
+      type: object
+      required: [site, path]
+      properties:
+        site:
+          allOf: [{ $ref: "#/components/schemas/PageTextSiteValue" }]
+          description: A product site. `growthx` or anything else is `422 fields.site`.
+        path: { $ref: "#/components/schemas/PageTextPath" }
+        expectedDraftUpdatedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            The `draftUpdatedAt` the editor loaded; leave out (or `null`) only if it was `null`. Strict: a
+            missing or unreadable value while the page has a draft is `409 edit_conflict`.
+
+    AdminPageTextSummary:
+      type: object
+      required: [path, hasDraft, draftUpdatedAt, draftUpdatedBy, publishedAt, publishedBy]
+      properties:
+        path: { $ref: "#/components/schemas/PageTextPath" }
+        hasDraft: { type: boolean, description: The draft differs from the published text }
+        draftUpdatedAt: { type: string, format: date-time, nullable: true }
+        draftUpdatedBy: { type: string, nullable: true, description: The person's name }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        publishedBy: { type: string, nullable: true, description: The person's name }
+
+    AdminPageText:
+      allOf:
+        - $ref: "#/components/schemas/AdminPageTextSummary"
+        - type: object
+          required: [site, draft, published]
+          properties:
+            site: { $ref: "#/components/schemas/PageTextSiteValue" }
+            draft: { $ref: "#/components/schemas/PageTextValues" }
+            published: { $ref: "#/components/schemas/PageTextValues" }
+
+    PageTextVersion:
+      type: object
+      required: [id, publishedAt, publishedBy, note]
+      properties:
+        id: { type: string, example: GXV-00012 }
+        publishedAt: { type: string, format: date-time }
+        publishedBy: { type: string, nullable: true, description: The person's name }
+        note: { type: string, nullable: true, maxLength: 200 }
 
     ContentRedirectRule:
       type: object

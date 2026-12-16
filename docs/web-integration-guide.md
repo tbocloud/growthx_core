@@ -696,17 +696,30 @@ The button on a site's login page (growthx_theme) goes to `<website>/login?site=
 **Phase 1 is built; phase 2 is proposed.** The full contract is the `content` tag in `openapi.yaml`. In short:
 
 **Phases.** Phase 1 is `content.posts`, `content.post` and `content.sitemap` only. Editors write posts in
-Core desk (GX Website Post, role GrowthX Content Editor), posts are text-only (image fields are `null`), there
-is no revalidate (rely on the 5-minute cache), and every site keeps its built-in SEO defaults. Everything else
-below is phase 2. Phase 2 keeps the phase 1 response shapes.
+Core desk (GX Website Post, role GrowthX Content Editor), posts are text-only (image fields are `null`), and
+every site keeps its built-in SEO defaults. Everything else below is phase 2. Phase 2 keeps the phase 1
+response shapes.
 
 - **Sites' servers:** `content.site` (phase 2), `content.posts`, `content.post` and `content.sitemap` (`?site=growthx|printagx|willpex|billax|phoebix|stayvex`). These return live content only. Send `X-GrowthX-Web-Key` to skip the per-IP limit (all six sites share one server address). Cache for 5 minutes and keep the last copy if Core is down.
 - **/admin → Website content:** the `admin.*content*` endpoints, for the `admin` and new `content_editor` roles. A `content_editor` gets `403` on every other admin endpoint, so show them only this section.
+- **Page text (built), product sites only:** `content.page_texts?site=printagx|willpex|billax|phoebix|stayvex` returns `{site, pages, version}`: the published values of every page (and of `_shared`, text on every page). A page not in `pages` shows the site's built-in text. `growthx` or any other site is `404 site_not_found`. Cache it like the calls above.
+- **Page-text drafts (built), for preview mode:** `content.page_texts_draft?site=` has the same shape, built from the drafts; a page without a draft is left out. Only the product server's key opens it: no key, the website's key or a wrong key is `403 forbidden`.
+- **The product server's key:** Core's `growthx_product_web_key` (`GROWTHX_WEB_KEY` on the product server), sent in the same `X-GrowthX-Web-Key` header. Core accepts it for `content.*` only: it skips the per-IP limit and opens `content.page_texts_draft`. It is never the website's key: with it Core ignores `X-GrowthX-Client-IP`, and `referral.record_click` answers `403 forbidden`.
+- **Page text in /admin (built):** `admin.page_texts?site=` (one summary per saved page), `admin.page_text?site&path`, `POST admin.save_page_text_draft {site, path, values, expectedDraftUpdatedAt}`, `POST admin.publish_page_text {site, path, expectedDraftUpdatedAt, note?}`, `admin.page_text_versions?site&path`, `POST admin.restore_page_text_version {site, path, version, expectedDraftUpdatedAt}` and `POST admin.discard_page_text_draft {site, path, expectedDraftUpdatedAt}`. Send back the `draftUpdatedAt` you loaded as `expectedDraftUpdatedAt` (leave it out only when it was `null`); `409 edit_conflict` means someone else changed the draft, so reload. Only publish changes the live page. `growthx` or any other site is `422 fields.site`.
 - **Images:** `admin.upload_content_image` (multipart). Core checks and re-encodes the image, stores it in S3 behind the media CDN, and returns the URL. Posts store only that URL.
 - **Markdown:** render with raw HTML switched off. Core refuses link/image targets other than `http(s)`, `mailto:` and relative paths.
 - **Redirects:** same-site paths, or `https://` on tbogrowthx.com, printagx.in, willpex.in, billax.in, phoebix.in, stayvex.in (and `www.`). Core rejects loops and chains.
-- **Revalidate:** Core POSTs a signed `/api/revalidate` to the site after each change (details in the `content` tag). Without a secret, changes show within 5 minutes.
+- **Revalidate (built):** after a page SEO save or delete, a site settings change, a page-text publish, or a save or delete of a live post, Core POSTs a signed `/api/revalidate` to that site with body `{site, paths}` (signature in the `content` tag). A scheduled post going live gets the same call within a minute. It is sent from a background job once the change is saved: one try, 5-second timeout, never failing the save. A site with no secret in Core gets no call. Only changes made through the /content portal API send it, plus scheduled posts going live; edits in Core desk (GX Content Page, GX Content Site, GX Website Post) send no call of their own and wait for the site's normal cache. The 5-minute cache is the fallback: without a secret, after a desk edit, or when a call fails, changes show within 5 minutes.
 - **Analytics:** `analyticsId` stays `null` in `content.site` until management approves tracking.
+- **Page-text preview (Core side built; the sites' `/api/preview` route is not built yet):** when an editor clicks Preview, the portal calls `admin.page_text_preview_link?site=…&path=…` and opens the returned `url` in a new tab. The link works for 10 minutes. `409 preview_unavailable` means Core has no refresh secret for that site. `422 fields.path` means `_shared` or a path that isn't a plain page path: Core previews only `/`, or segments that each start with a letter or digit and use only letters, digits, `.`, `_` and `-`. The `url` is `<baseUrl>/api/preview?path=…&exp=…&sig=…`, and the site's route, `GET /api/preview?path&exp&sig`, must check these in order and refuse the request at the first that fails:
+  1. `exp` must match `^\d{1,12}$`.
+  2. `sig` must match `^[0-9a-f]{64}$`.
+  3. `path` must fully match `^\/$|^(\/[A-Za-z0-9][A-Za-z0-9._-]*)+$`, the same rule as Core's.
+  4. Compare `sig` in constant time with the hex HMAC-SHA256 of `preview:<exp>:<path>`. Use the site's `GROWTHX_REVALIDATE_SECRET` (the same secret as revalidate), with `exp` and `path` exactly as they arrived in the query.
+  5. Refuse if `exp < now` or `exp > now + 660` (Unix seconds: the 600-second link plus 60 seconds of clock difference).
+  6. Then call `draftMode().enable()` and redirect to `path`, exactly as given, on the site's own configured origin (for example `new URL(path, <configured origin>)`). Never use a host taken from the request.
+
+  A revalidate message always starts with a digit and a preview message starts with `preview:`, so neither signature can be used as the other.
 
 ### 5.18 Support tickets
 

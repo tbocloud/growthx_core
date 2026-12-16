@@ -93,6 +93,8 @@ class RateLimit:
 	by_user: bool = False
 	# Not counted for the website's server calls (X-GrowthX-Web-Key): all its sites share one address
 	skip_with_web_key: bool = False
+	# Not counted for the product sites' server calls (the same header with the product server's key)
+	skip_with_product_key: bool = False
 
 
 # ---------------------------------------------------------------- responses
@@ -291,6 +293,10 @@ def current_user() -> str:
 # site_config, GROWTHX_WEB_KEY on the website).
 WEB_KEY_HEADER = "X-GrowthX-Web-Key"
 CLIENT_IP_HEADER = "X-GrowthX-Client-IP"
+# The product sites' server sends its own key in the same header. It opens content.* only (no
+# rate limit, and the page-text drafts for previews); it is never the website's key above, so
+# Core never trusts a forwarded IP for it.
+PRODUCT_WEB_KEY_CONF = "growthx_product_web_key"
 
 
 def has_web_key() -> bool:
@@ -298,6 +304,16 @@ def has_web_key() -> bool:
 	if getattr(frappe.local, "request", None) is None:
 		return False
 	key = frappe.conf.get("growthx_web_key")
+	sent = frappe.get_request_header(WEB_KEY_HEADER)
+	return bool(key and sent and hmac.compare_digest(sent.encode(), str(key).encode()))
+
+
+def has_product_web_key() -> bool:
+	"""The request carries the product sites' server key (`growthx_product_web_key`). Only content.*
+	checks it; it never counts as has_web_key()."""
+	if getattr(frappe.local, "request", None) is None:
+		return False
+	key = frappe.conf.get(PRODUCT_WEB_KEY_CONF)
 	sent = frappe.get_request_header(WEB_KEY_HEADER)
 	return bool(key and sent and hmac.compare_digest(sent.encode(), str(key).encode()))
 
@@ -447,6 +463,8 @@ def _check_rate_limit(name: str, limit: RateLimit):
 	if frappe.flags.in_test and not frappe.flags.gx_enforce_rate_limits:
 		return
 	if limit.skip_with_web_key and has_web_key():
+		return
+	if limit.skip_with_product_key and has_product_web_key():
 		return
 	parts = [name, client_ip()]
 	if limit.by_field:

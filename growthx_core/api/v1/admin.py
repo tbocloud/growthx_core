@@ -992,12 +992,13 @@ ENTITY_DOCTYPES = {
 	"appointment": "GX Appointment",
 	"content": "GX Website Post",
 }
-# Website content spans three doctypes; entityType=content lists them all.
-CONTENT_DOCTYPES = ("GX Website Post", "GX Content Site", "GX Content Page")
+# Website content spans four doctypes; entityType=content lists them all.
+CONTENT_DOCTYPES = ("GX Website Post", "GX Content Site", "GX Content Page", "GX Page Text")
 ENTITY_LABELS = {
 	"GX Website Post": "title",
 	"GX Content Site": "site_name",
 	"GX Content Page": "path",
+	"GX Page Text": "path",
 	"GX Account": "account_name",
 	"GX Partner Profile": "partner_name",
 	"GX Tenant": "display_name",
@@ -1694,6 +1695,16 @@ from growthx_core.api.v1.admin_content_seo import (
 	delete_content_page,
 	save_content_page,
 	update_content_site,
+)
+from growthx_core.api.v1.admin_page_text import (
+	discard_page_text_draft,
+	page_text,
+	page_text_preview_link,
+	page_text_versions,
+	page_texts,
+	publish_page_text,
+	restore_page_text_version,
+	save_page_text_draft,
 )
 from growthx_core.api.v1.admin_support import (
 	support_note,

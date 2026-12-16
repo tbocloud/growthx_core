@@ -311,8 +311,12 @@ payu_confirmation_overrides = ["growthx_core.billing.payu_brand.confirmation_ove
 
 scheduler_events = {
 	"cron": {
-		# Resume provisioning jobs that are waiting on Press, or whose worker died
-		"* * * * *": ["growthx_core.provisioning.runner.resume_pending"],
+		# Resume provisioning jobs that are waiting on Press, or whose worker died;
+		# refresh a product website's blog when a scheduled post has gone live
+		"* * * * *": [
+			"growthx_core.provisioning.runner.resume_pending",
+			"growthx_core.website_refresh.refresh_newly_live_posts",
+		],
 		# "Talk to an expert" reminders, 24 h and 1 h before each call
 		"*/5 * * * *": ["growthx_core.api.v1.appointments.send_reminders"],
 		# Custom domains waiting on the customer's DNS record or on Press's HTTPS certificate
