@@ -10,13 +10,14 @@ which escapes the value. Then Frappe's own passes over the message are kept away
 (_finalize), so customer text, such as a ticket subject or a company name, reaches the reader as typed:
 - Jinja (raw_html renders the message): braces become &#123; and &#125;, in the whole value.
 - Frappe refuses a template containing ".__": it becomes "&#46;__", in the whole value.
-- After Premailer has decoded the entities, Frappe rewrites the message's text with three patterns, all
-  case-sensitive and none caring whether they are inside a tag: embed="path" becomes an inline file read from
-  disk (frappe/email/email_body.py EMBED_PATTERN); href=x and src=x get the Core site's address put in front
-  of x (frappe/utils/data.py URLS_NOT_HTTP_TAG_PATTERN), in the HTML and in the plain-text part; ":url(x)"
-  likewise (URL_NOTATION_PATTERN). A zero-width space after "embed", "href", "src" and "url", in any case,
-  stops all three: it is not whitespace to Python's regex. It goes only into text, never into the tags of a
-  Markup fragment, whose own links must keep working.
+- Frappe rewrites the message's text with three patterns, all case-sensitive and none caring whether they are
+  inside a tag. href=x and src=x get the Core site's address put in front of x (frappe/utils/data.py
+  URLS_NOT_HTTP_TAG_PATTERN), and ":url(x)" likewise (URL_NOTATION_PATTERN): in the HTML part by scrub_urls,
+  which runs before Premailer (frappe/email/email_body.py get_formatted_html), and in the plain-text part on
+  Premailer's output, after it has decoded the entities. embed="path" becomes an inline file read from disk
+  (email_body.py EMBED_PATTERN), on Premailer's output. A zero-width space after "embed", "href", "src" and
+  "url", in any case, stops all three: it is not whitespace to Python's regex. It goes only into text, never
+  into the tags of a Markup fragment, whose own links must keep working.
 """
 
 import functools
