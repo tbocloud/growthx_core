@@ -220,7 +220,7 @@ class TestPayForSite(RenewalsCase):
 	def test_rate_limited_to_30_a_minute_per_ip(self):
 		frappe.flags.gx_enforce_rate_limits = True
 		frappe.local.request_ip = f"test-{frappe.generate_hash(length=10)}"
-		with patch.object(pay_for_site, "is_billed", return_value=False) as lookup:
+		with patch.object(pay_for_site, "billed_tenant", return_value=None) as lookup:
 			for _ in range(30):
 				self.assertEqual(self._get("unknown.example.com").status_code, 200)
 			response = self._get("unknown.example.com")

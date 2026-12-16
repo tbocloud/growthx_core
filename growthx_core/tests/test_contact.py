@@ -1,15 +1,20 @@
-"""contact.submit saves a GX Contact Request and emails it to support."""
+"""contact.submit saves a GX Contact Request and emails it to support; the email, queued through the real
+frappe.sendmail, with a message that looks like HTML or a template."""
 
 import json
 from unittest.mock import patch
 
 import frappe
+from frappe.core.utils import html_to_plain_text
 from frappe.tests import IntegrationTestCase
 
 from growthx_core import accounts
 from growthx_core.api.v1 import _core, admin, contact
+from growthx_core.emails import layout
+from growthx_core.tests.test_email_layout import LayoutCase
 
 EMAIL = "gx-contact-visitor@example.com"
+HOSTILE = "<b>bold</b> {{ 7*7 }} {% raw %}"  # Review Focus 1: text a visitor could type
 
 
 class TestContactSubmit(IntegrationTestCase):
@@ -50,6 +55,11 @@ class TestContactSubmit(IntegrationTestCase):
 		self.assertIn("Line one<br>Line two", kwargs["message"])
 		self.assertIn("Asha &lt;b&gt;Rao&lt;/b&gt;", kwargs["message"])  # escaped
 		self.assertNotIn("<b>Rao</b>", kwargs["message"])
+		# the team alert in the GrowthX layout (copy deck contact-request), from the default outgoing account
+		self.assertEqual((kwargs["raw_html"], kwargs["add_css"]), (True, False))
+		self.assertEqual(kwargs["inline_images"], layout.images("growthx"))
+		self.assertNotIn("sender", kwargs)
+		self.assertIn("Message from Asha <b>Rao</b>", html_to_plain_text(kwargs["message"]))
 
 	def test_subject_is_one_line(self):
 		_, sendmail = self.submit(name="Asha\r\nBcc: x@example.com", company="Sun\n  Co")
@@ -57,10 +67,15 @@ class TestContactSubmit(IntegrationTestCase):
 		self.assertEqual(subject, "Contact request from Asha Bcc: x@example.com (Sun Co)")
 		self.assertNotIn("\n", subject)
 		self.assertNotIn("\r", subject)
+		_, sendmail = self.submit(company="")
+		self.assertEqual(sendmail.call_args.kwargs["subject"], "Contact request from Asha <b>Rao</b>")
 
 	def test_core_link_says_it_needs_a_login(self):
 		_, sendmail = self.submit()
-		self.assertIn("(needs a Core login)", sendmail.call_args.kwargs["message"])
+		message = sendmail.call_args.kwargs["message"]
+		name = frappe.db.get_value("GX Contact Request", {"email": EMAIL}, "name")
+		self.assertIn("Opening the request in Core needs a Core login.", html_to_plain_text(message))
+		self.assertIn(f'href="{frappe.utils.get_url_to_form("GX Contact Request", name)}"', message)
 
 	def test_site_config_overrides_the_address(self):
 		with patch.dict(frappe.conf, {"growthx_support_email": "help@example.com"}):
@@ -114,6 +129,55 @@ class TestContactSubmit(IntegrationTestCase):
 		response, _ = self.submit(source="sales")
 		self.assertEqual(response.status_code, 422)
 		self.assertIn("source", json.loads(response.get_data())["error"]["fields"])
+
+
+def _shown(text: str) -> str:
+	"""Text as the reader sees it: the layout's invisible zero-width spaces left out, whitespace collapsed."""
+	return " ".join(text.replace(layout.ZWSP, "").split())
+
+
+class TestContactEmailQueued(LayoutCase):
+	"""Review Focus 1 through contact.submit and the real frappe.sendmail (queued into Email Queue, rolled back;
+	LayoutCase's test outgoing Email Account)."""
+
+	def tearDown(self):
+		frappe.local.gx_token = None
+		super().tearDown()
+
+	def test_hostile_text_is_shown_as_typed(self):
+		"""A name, company and message holding HTML and template text are shown exactly as typed: never run as
+		a template (no 49), never as markup. The HTML Core hands frappe.sendmail, the one Frappe renders with
+		Jinja, has no "{{" (see test_support_tickets.TestTicketEmailsQueued for the queued HTML's braces)."""
+		frappe.set_user("Guest")
+		frappe.local.request = None
+		frappe.local.request_ip = "203.0.113.22"
+		frappe.local.form_dict = frappe._dict(
+			{"name": HOSTILE, "email": EMAIL, "company": HOSTILE, "message": f"{HOSTILE}\nsecond line"}
+		)
+		before = self._queue_names()
+		with patch.object(frappe, "sendmail", wraps=frappe.sendmail) as sendmail:
+			response = contact.submit()
+		frappe.set_user("Administrator")
+		self.assertEqual(response.status_code, 202)
+		doc = frappe.get_doc("GX Contact Request", {"email": EMAIL})
+		self.assertEqual((doc.full_name, doc.company), (HOSTILE, HOSTILE))  # stored as typed
+		for template in ("{{", "{%", "{#"):
+			self.assertNotIn(template, sendmail.call_args.kwargs["message"])
+		[name] = self._queued(before)
+		message = self._mime(name)
+		self.assertEqual(str(message["Subject"]), f"Contact request from {HOSTILE} ({HOSTILE})")
+		self.assertEqual(str(message["Reply-To"]), EMAIL)
+		html, text, _ = self._parts(message)
+		self.assertNotIn("<b>bold</b>", html)
+		self.assertIn("&lt;b&gt;bold&lt;/b&gt;", html)
+		for where, content in (
+			("subject", str(message["Subject"])),
+			("html", html_to_plain_text(html)),
+			("text", text),
+		):
+			with self.subTest(where=where):
+				self.assertIn(HOSTILE, _shown(content))
+				self.assertNotRegex(content, r"\b49\b")
 
 
 def _admin_list(**data):

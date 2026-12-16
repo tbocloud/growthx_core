@@ -18,6 +18,8 @@ import frappe
 from frappe.utils import cint, now_datetime, sha256_hash
 
 from growthx_core.api.v1._core import ApiError, validation_error
+from growthx_core.emails import account as account_emails
+from growthx_core.emails import layout
 
 CODE_TTL = 10 * 60
 RESEND_AFTER = 60
@@ -66,15 +68,8 @@ def send(email: str) -> dict:
 	code = f"{secrets.randbelow(10**6):06d}"
 	entry = {"hash": _hash(email, code), "sent": now, "expires": now + CODE_TTL, "wrong": 0}
 	try:
-		frappe.sendmail(
-			recipients=[email],
-			subject="Your GrowthX verification code",
-			message=(
-				f"<p>Your GrowthX verification code is:</p><p style='font-size:24px'><b>{code}</b></p>"
-				"<p>It expires in 10 minutes. If you didn't ask for it, you can ignore this email.</p>"
-			),
-			now=True,
-		)
+		# core-signup-code: always GrowthX (the portal has no sign-up page); replies to its support inbox
+		layout.send("growthx", account_emails.core_signup_code("growthx", code=code), [email], now=True)
 	except Exception:
 		frappe.log_error(title="GrowthX: could not send sign-up code")
 		raise ApiError(503, "email_unavailable", "We couldn't send the email. Please try again shortly.")

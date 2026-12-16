@@ -544,10 +544,16 @@ def audit(action: str, reference_doctype=None, reference_name=None, details=None
 	).insert(ignore_permissions=True)
 
 
-def web_url(path: str = "") -> str:
-	"""URL on the GrowthX website (Next.js). Set `growthx_web_url` in site_config."""
-	base = (frappe.conf.get("growthx_web_url") or frappe.utils.get_url()).rstrip("/")
-	return base + path
+def web_url(path: str = "", brand: str = "growthx") -> str:
+	"""URL on the brand's website (Next.js). growthx: `growthx_web_url` in site_config; tbo: the portal
+	address in its GX Brand record."""
+	from growthx_core import brands  # brands imports this module
+
+	if brands.normalize(brand) == "growthx":
+		base = frappe.conf.get("growthx_web_url") or frappe.utils.get_url()
+	else:
+		base = brands.settings(brand).web_url
+	return base.rstrip("/") + path
 
 
 def now_plus(**kwargs) -> datetime:

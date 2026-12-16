@@ -3,7 +3,7 @@ from datetime import timedelta
 import frappe
 from frappe.utils import now_datetime
 
-from growthx_core import accounts, support, tokens
+from growthx_core import accounts, brands, support, tokens
 from growthx_core.api.v1 import _serializers as s
 from growthx_core.api.v1 import auth
 from growthx_core.api.v1._core import (
@@ -28,6 +28,7 @@ from growthx_core.billing import payu, site_usage, tax_invoice
 from growthx_core.billing.doctype.gx_subscription.gx_subscription import sync_account_status
 from growthx_core.billing.locks import lock_account
 from growthx_core.provisioning import apps, custom_domains, runner, site_login
+from growthx_core.support import DELETION_TICKET_SUBJECT, open_closure_ticket
 
 SITE_FIELDS = [
 	"name",
@@ -41,21 +42,24 @@ SITE_FIELDS = [
 	"ready_at",
 	"platform_site",
 ]
-# A clash with a payment being applied or the renewal job, which clears in minutes: a deadlock, a lock wait
-# that timed out (QueryTimeoutError: the job holds the account lock through its Press calls), or a document
-# the payment saved (TimestampMismatchError) or locked (DocumentLockedError) meanwhile. Those last two are
-# ValidationErrors, which otherwise mean ERPNext refused to cancel (needs_support).
-CLASHES = (
-	frappe.QueryDeadlockError,
-	frappe.QueryTimeoutError,
-	frappe.TimestampMismatchError,
-	frappe.DocumentLockedError,
-)
-# The support ticket a refused deletion opens (one open per account). The customer sees its message.
-DELETION_TICKET_SUBJECT = "Close my account"
+# Accounts are closed by our support team only (Arun, 16 Dec 2026): a customer's request to close theirs
+# (delete_account) opens a support ticket (support.DELETION_TICKET_SUBJECT), one open per account. The customer
+# sees its message.
 DELETION_TICKET_MESSAGE = (
-	"We couldn't close your account automatically because a payment or invoice needs our attention."
-	" Our team will contact you."
+	"You asked to close your account. Accounts are closed by our support team. We've let them know, and they'll"
+	" contact you."
+)
+# What delete_account answers the customer (409 needs_support), for every account of both brands.
+CLOSE_REQUEST_MESSAGE = (
+	"Accounts are closed by our support team. We've let them know, and they'll contact you."
+)
+# The team's internal note on the ticket: the first request, a later one, and a Team Back Office account's.
+CLOSE_REQUEST_NOTE = (
+	"The customer asked to close their account. Accounts are closed by the team, not by the customer."
+)
+CLOSE_REQUEST_AGAIN_NOTE = "The customer asked again to close their account."
+TBO_CLOSE_NOTE = (
+	"This is a Team Back Office account: its imported ERPNext site keeps running after the plan ends."
 )
 
 
@@ -148,19 +152,18 @@ def add_site():
 	methods=("POST",), roles=("customer",), idempotent=True, rate_limit=RateLimit(5, 3600, by_user=True)
 )
 def delete_account():
-	"""Close the customer's account: cancel its open checkouts, its subscriptions, archive its sites (Press
-	backs each one up first) and block signing in. Paid tax invoices are kept: GST needs them, and they
-	carry the name. An open checkout's unpaid invoice is cancelled with it, so no payment can land on a
-	closed account.
-	- A PayU attempt that may still go through in minutes (Queued), or a clash with a payment being
-	  applied or the renewal job (a deadlock, a lock wait timeout, a document changed or locked meanwhile):
-	  409 payment_in_progress, try again.
-	- A checkout someone must look at (part-paid invoice, a payment PayU authorized) or one ERPNext refuses
-	  to cancel (closed period, frozen accounts): 409 needs_support. The team gets a support ticket (one
-	  open per account; support@ is emailed; the reason in an internal note), with an Error Log and an audit
-	  line on the account; nothing of the deletion is kept.
-	- Each clash (payment_in_progress) is logged too (a deferred Error Log), so one that keeps coming back
-	  shows."""
+	"""A customer's request to close their account. Accounts are closed by our support team only (Arun, 16 Dec
+	2026), so nothing is closed here: no checkout or subscription is cancelled, no site archived, and the user
+	stays enabled and signed in. Every account, of either brand, gets 409 needs_support (CLOSE_REQUEST_MESSAGE);
+	the team gets a support ticket "Close my account" (one open per account: support@ is emailed when it opens,
+	and a later request adds a note to it), and the account's history an audit line (`delete_needs_support`,
+	naming the ticket). A request is the normal path, not a failure: no Error Log. The team closes the
+	account from the admin (admin.close_customer, billing/closing.py). A lock wait timeout or deadlock while
+	taking the account lock (a payment being applied, or the renewal job): 409 payment_in_progress, try again,
+	with a deferred Error Log.
+
+	The endpoint, its route, rate limit and request stay as they were (a page still open may call it): `confirm`
+	is the account's email address, else 422."""
 	account = current_account(["name", "contact_email", "user"])
 	confirm = get_str(body(), "confirm", required=True, max_length=140)
 	if confirm.strip().lower() != (account.contact_email or "").lower():
@@ -168,96 +171,38 @@ def delete_account():
 		raise validation_error({"confirm": message})
 
 	try:
-		# Before any write: a payment being applied, or the renewal job, finishes first, and what is read
-		# after the lock is current.
-		lock_account(account.name)
-		open_checkouts = frappe.get_all(
-			"GX Checkout",
-			{"account": account.name, "status": "pending"},
-			["name", "product", "sales_invoice", "payment_request"],
-		)
-		for row in open_checkouts:
-			if why := payu.needs_support(row):
-				raise _deletion_needs_support(account, why)
-		for product in sorted({row.product for row in open_checkouts}):
-			try:
-				payu.cancel_open_checkouts(account.name, product)
-			except CLASHES:
-				raise
-			except frappe.ValidationError as e:
-				raise _deletion_needs_support(
-					account,
-					f"ERPNext refused to cancel the open checkout for {product}: {e}\n\n{frappe.get_traceback()}",
-				) from e
-	except CLASHES as e:
-		# Cancelled in a clash with a payment being applied (it locks the invoice and Payment Request before
-		# the account, and saves them), or the lock waited too long (the renewal job holds it through its Press
-		# calls): that work goes on; the customer tries again. Logged, deferred so it survives the rollback: a
-		# clash that keeps coming back ("try again" for ever) shows in the Error Log.
+		lock_account(account.name)  # before any write: two requests at once open one ticket
+	except (frappe.QueryTimeoutError, frappe.QueryDeadlockError) as e:
+		# A payment being applied, or the renewal job (it holds the lock through its Press calls), has the
+		# account: try again in a few minutes. Logged, deferred so it survives the rollback: a clash that keeps
+		# coming back shows.
 		frappe.db.rollback()
 		frappe.log_error(
-			title=f"GrowthX: account {account.name} not closed: {type(e).__name__}",
+			title=f"GrowthX: close request for account {account.name} not recorded: {type(e).__name__}",
 			message=frappe.get_traceback(),
 			reference_doctype="GX Account",
 			reference_name=account.name,
 			defer_insert=True,
 		)
-		raise payu._payment_in_progress()
-
-	for name in frappe.get_all(
-		"GX Subscription",
-		filters={"account": account.name, "status": ("in", ("trialing", "active", "past_due", "suspended"))},
-		pluck="name",
-	):
-		frappe.db.set_value("GX Subscription", name, "status", "canceled")
-	sync_account_status(account.name)
-	for name in frappe.get_all(
-		"GX Tenant", filters={"account": account.name, "status": ("!=", "archived")}, pluck="name"
-	):
-		runner.archive(name)
-
-	tokens.revoke_all(account.user)
-	frappe.db.set_value("User", account.user, "enabled", 0)
-	audit("delete_account", "GX Account", account.name)
-	return {"ok": True}
+		raise payu._payment_in_progress() from None
+	tbo = brands.account_brand(account.name) == "tbo"
+	ticket = _closure_ticket(account, tbo)
+	details = "The customer asked to close their account" + (" (Team Back Office)" if tbo else "")
+	audit("customer.delete_needs_support", "GX Account", account.name, f"{details} (ticket {ticket})")
+	frappe.db.commit()  # so the error response's rollback keeps them (tests patch frappe.db.commit)
+	raise ApiError(409, "needs_support", CLOSE_REQUEST_MESSAGE)
 
 
-def _deletion_needs_support(account, why: str) -> ApiError:
-	"""The account can't be closed without someone: nothing of the deletion is kept. The team gets a support
-	ticket (_deletion_ticket), and the reason goes to the Error Log and the account's audit history. All are
-	committed, so the error response's rollback keeps them (tests patch frappe.db.commit)."""
-	frappe.db.rollback()
-	lock_account(account.name)  # again (the rollback released it): two attempts at once open one ticket
-	reason = why.split("\n", 1)[0][:500]
-	title = f"GrowthX: account {account.name} can't be closed without support"
-	frappe.log_error(title=title, message=why, reference_doctype="GX Account", reference_name=account.name)
-	ticket = _deletion_ticket(account, reason, title)
-	audit("customer.delete_needs_support", "GX Account", account.name, f"{reason} (ticket {ticket})")
-	frappe.db.commit()
-	return ApiError(
-		409,
-		"needs_support",
-		"Your account can't be closed automatically right now. Our team has been told and will contact you.",
-	)
-
-
-def _deletion_ticket(account, reason: str, error_title: str) -> str:
+def _closure_ticket(account, tbo: bool) -> str:
 	"""The account's open support ticket for closing it: a high-priority billing ticket, opened (support@ is
-	emailed) unless one is still open, however often the customer tries. The customer sees the ticket, so its
-	message is generic; the reason goes in an internal note only the team sees (the Error Log has the
-	traceback, the audit line the reason). Each later attempt adds a note to the same ticket."""
-	open_ticket = frappe.db.get_value(
-		"GX Support Ticket",
-		{
-			"account": account.name,
-			"category": "billing",
-			"subject": DELETION_TICKET_SUBJECT,
-			"status": ("in", ("open", "pending_customer")),
-		},
-	)
+	emailed) unless one is still open, however often the customer asks. The customer sees the ticket and its
+	message (DELETION_TICKET_MESSAGE); the team's note goes in an internal note only the team sees, with, for a
+	Team Back Office account, that its imported ERPNext site keeps running after the plan ends. Each later
+	request adds a note to the same ticket."""
+	open_ticket = open_closure_ticket(account.name)
 	if open_ticket:
 		ticket = support.locked(open_ticket)
-		note = f"The customer tried again to close the account. Refused: {reason}"
+		note = CLOSE_REQUEST_AGAIN_NOTE
 	else:
 		ticket = support.create_ticket(
 			account=account.name,
@@ -266,9 +211,10 @@ def _deletion_ticket(account, reason: str, error_title: str) -> str:
 			body=DELETION_TICKET_MESSAGE,
 			category="billing",
 			priority="high",
+			account_closure=True,  # the team's alert says why Core opened it
 		)
-		note = f"The customer asked to close the account. Refused: {reason}"
-	support.internal_note(ticket, f"{note}\n\nError Log: {error_title}", "Administrator")
+		note = CLOSE_REQUEST_NOTE
+	support.internal_note(ticket, f"{note} {TBO_CLOSE_NOTE}" if tbo else note, "Administrator")
 	return ticket.name
 
 

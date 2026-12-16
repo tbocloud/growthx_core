@@ -1,13 +1,14 @@
 """/pay_for_site?site=<host>: where the Pay now button on Press's suspended page lands (renewals design 6.3).
 
 Our proxy fork serves Press's "suspended" page for every suspended site, and its Pay now links here with the
-host the visitor used. A site GrowthX bills, and hasn't archived, goes to the website's sign-in and then the
-Billing page. Anything else (empty, malformed, unknown, archived, Core's own sites) gets the same neutral page,
-byte for byte: it never says whether a customer exists and never shows the input.
+host the visitor used. A site GrowthX bills, and hasn't archived, goes to the sign-in and then the Billing
+page of its account's brand: the GrowthX website, or the Team Back Office portal for a tbo account. Anything
+else (empty, malformed, unknown, archived, Core's own sites) gets the same neutral page, byte for byte: it
+never says whether a customer exists and never shows the input.
 
 Guest, read-only (GET or HEAD), 30 requests a minute per IP address. The only place it ever redirects to is
-web_url(). It is a page renderer (hooks.py `page_renderer`), so it answers with a bare redirect or page and none
-of the website's templates. Not `/site_payment`: frappe_payu owns that route.
+web_url() of a brand. It is a page renderer (hooks.py `page_renderer`), so it answers with a bare redirect or
+page and none of the website's templates. Not `/site_payment`: frappe_payu owns that route.
 `/api/method/growthx_core.api.v1.site_payment.go` answers the same way under the API.
 """
 
@@ -17,6 +18,7 @@ import frappe
 from frappe.website.page_renderers.base_renderer import BaseRenderer
 from werkzeug.wrappers import Response
 
+from growthx_core import brands
 from growthx_core.api.v1._core import ApiError, RateLimit, _check_rate_limit, web_url
 from growthx_core.billing import site_sync
 
@@ -71,22 +73,24 @@ def check_rate_limit():
 
 
 def response(site) -> Response:
-	"""The redirect to sign-in and Billing when GrowthX bills the site at `site`; the neutral page otherwise.
-	Never a redirect without site_config `growthx_web_url`: web_url() would fall back to this site's own URL,
-	which can follow the request's Host."""
+	"""The redirect to sign-in and Billing, on the website of the account's brand, when GrowthX bills the site
+	at `site`; the neutral page otherwise. Never a redirect without site_config `growthx_web_url`: web_url()
+	would fall back to this site's own URL, which can follow the request's Host."""
 	host = parse_host(site)
 	if not (frappe.conf.get("growthx_web_url") or "").strip():
 		return _page(200, "Site payment", NEUTRAL_TEXT)
 	try:
-		billed = bool(host) and is_billed(host)
+		tenant = billed_tenant(host) if host else None
+		account = tenant and frappe.db.get_value("GX Tenant", tenant, "account")
+		location = tenant and web_url(BILLING_PATH, brands.account_brand(account))
 	except Exception:
 		# Fail closed: the visitor gets the neutral page, the team an Error Log (kept past the GET's rollback).
 		frappe.log_error(title="GrowthX: /pay_for_site could not check a site", defer_insert=True)
-		billed = False
-	if not billed:
+		location = None
+	if not location:
 		return _page(200, "Site payment", NEUTRAL_TEXT)
 	redirect = Response("", status=302)
-	redirect.headers["Location"] = web_url(BILLING_PATH)
+	redirect.headers["Location"] = location
 	redirect.headers.update(_HEADERS)
 	return redirect
 
@@ -102,28 +106,28 @@ def parse_host(value) -> str | None:
 	return host if _HOST.match(host) else None
 
 
-def is_billed(host: str) -> bool:
-	"""GrowthX bills the site at `host` (from parse_host): a tenant that isn't archived has it as its Press site,
-	address or active custom domain, or the platform's list says it is the Press site of an imported tenant.
-	Never one of Core's own sites."""
+def billed_tenant(host: str) -> str | None:
+	"""The GX Tenant GrowthX bills for the site at `host` (from parse_host), or None: a tenant that isn't
+	archived has it as its Press site, address or active custom domain, or the platform's list says it is the
+	Press site of an imported tenant. Never one of Core's own sites."""
 	denied = site_sync.core_sites()
 	if host in denied:
-		return False
-	if _tenant_with_host(host):
-		return True
+		return None
+	tenant = _tenant_with_host(host)
+	if tenant:
+		return tenant
 	press_site = site_sync.match_platform_site(host)
-	return bool(
-		press_site
-		and press_site.strip().lower().rstrip(".") not in denied
-		and site_sync.imported_tenant_on(press_site)
-	)
+	if press_site and press_site.strip().lower().rstrip(".") not in denied:
+		return site_sync.imported_tenant_on(press_site)
+	return None
 
 
-def _tenant_with_host(host: str) -> bool:
+def _tenant_with_host(host: str) -> str | None:
 	tenant = frappe.qb.DocType("GX Tenant")
 	rows = (
 		frappe.qb.from_(tenant)
 		.select(
+			tenant.name,
 			tenant.origin,
 			tenant.site_url,
 			tenant.press_site_id,
@@ -139,18 +143,19 @@ def _tenant_with_host(host: str) -> bool:
 			# host is only [a-z0-9.-] (parse_host): no LIKE wildcards in it
 			| tenant.site_url.like(f"%://{host}%")
 		)
+		.orderby(tenant.creation)
 		.limit(50)
 		.run(as_dict=True)
 	)
 	for row in rows:
 		if site_sync.host_of(row.site_url) == host or _same(row.press_site_id, host):
-			return True
+			return row.name
 		if row.origin == "imported" and _same(row.platform_site, host):
-			return True
+			return row.name
 		# A custom domain counts once it is verified: until then it is only what someone typed.
 		if row.custom_domain_status == "active" and _same(row.custom_domain, host):
-			return True
-	return False
+			return row.name
+	return None
 
 
 def _same(value: str | None, host: str) -> bool:

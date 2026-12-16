@@ -5,8 +5,10 @@
 2. PayU sends the customer back through frappe_payu's payment_response. The app checks the payment
    with PayU's verify API, marks the Payment Request paid (a Payment Entry against the invoice) and
    sends the customer to the website's billing page with `?payu_txnid=…` (PayU Settings: "After-payment
-   Link" + "Return Customers Straight to the After-payment Link"). If the customer never comes back,
-   the PayU webhook and the app's 15-minute check do the same.
+   Link" + "Return Customers Straight to the After-payment Link"). A tbo account's payment goes back to the
+   portal's billing page instead (set_return_url on its payment link). If the customer never comes back,
+   the PayU webhook and the app's 15-minute check do the same. The app's receipt is Core's email, in the
+   brand the invoice was issued under (billing.payu_brand, the payu_confirmation_overrides hook).
 3. `on_payment_entry_submit` (doc_events): the invoice of a GX Checkout is settled, so the customer's
    subscription becomes active, exactly as with admin.record_payment.
 4. `billing.checkout_status`: the billing page asks for the result.
@@ -23,7 +25,8 @@ from urllib.parse import parse_qs, urlsplit
 import frappe
 from frappe.utils import add_to_date, flt, get_datetime, getdate, now_datetime, nowdate
 
-from growthx_core.api.v1._core import ApiError, audit
+from growthx_core import brands
+from growthx_core.api.v1._core import ApiError, audit, web_url
 from growthx_core.billing import payments, tax_invoice
 from growthx_core.partners import commissions
 
@@ -93,6 +96,8 @@ def create_checkout(account, plan):
 			# PayU already has the money for this checkout; a new attempt would let them pay twice.
 			# (A recent Queued attempt is fine: that's the customer retrying on PayU's page.)
 			raise _payment_in_progress()
+		if brands.account_brand(account_name) == "tbo":
+			_return_to_portal(checkout.payment_request)
 		return checkout, start_attempt(checkout.payment_request)
 	except (frappe.ValidationError, frappe.PermissionError) as e:
 		# ERPNext or PayU set-up problems (no price list, no fiscal year, a refused link...): not
@@ -102,9 +107,9 @@ def create_checkout(account, plan):
 
 def _open_checkout(account_name: str, plan, buyer: tuple):
 	"""The pending checkout for this plan if it can still be paid; older pending checkouts for the
-	product (another plan, an old price, an invoice for other billing details or from before GST
-	invoicing) are cancelled. Locks the account first, so two checkouts started at the same time
-	don't make two invoices."""
+	product (another plan, an old price, an invoice for other billing details, from before GST
+	invoicing or issued under another brand) are cancelled. Locks the account first, so two checkouts
+	started at the same time don't make two invoices."""
 	frappe.db.get_value("GX Account", account_name, "name", for_update=True)
 	found = None
 	for row in frappe.get_all(
@@ -113,7 +118,7 @@ def _open_checkout(account_name: str, plan, buyer: tuple):
 		["name", "plan", "sales_invoice", "payment_request"],
 		order_by="creation desc",
 	):
-		if not found and row.plan == plan.name and _still_payable(row, plan, buyer):
+		if not found and row.plan == plan.name and _still_payable(row, plan, buyer, account_name):
 			found = row.name
 		else:
 			_cancel(row)
@@ -135,7 +140,7 @@ def _open_checkout(account_name: str, plan, buyer: tuple):
 	).insert(ignore_permissions=True)
 
 
-def _still_payable(row, plan, buyer: tuple) -> bool:
+def _still_payable(row, plan, buyer: tuple, account_name: str) -> bool:
 	if not row.sales_invoice:
 		return True
 	si = frappe.db.get_value(
@@ -148,6 +153,10 @@ def _still_payable(row, plan, buyer: tuple) -> bool:
 		return False  # the plan's price changed since
 	if tax_invoice.invoice_snapshot(row.sales_invoice) != buyer:
 		return False  # pre-GST, or the billing name, address, state or GSTIN changed since
+	if tax_invoice.issued_brand(row.sales_invoice) != brands.account_brand(account_name):
+		# The account's brand changed since (the tbo switch, or a site added or archived). A new invoice under
+		# today's brand, so the return address (create_checkout), invoice and receipt (payu_brand) agree.
+		return False
 	if row.payment_request:
 		status = frappe.db.get_value("Payment Request", row.payment_request, ["docstatus", "status"])
 		if not status or status[0] != 1 or status[1] not in PAYABLE_PR_STATUSES:
@@ -250,9 +259,42 @@ def cancel_open_checkouts(account_name: str, product: str):
 		_cancel(row)
 
 
+def invoice_line(brand: str, plan) -> frappe._dict:
+	"""What an invoice issued under `brand` says it sells: `row`, the text of its line, and `remarks`, how its
+	remarks start (each path adds how it was paid).
+
+	growthx, as before: the GX Product's name in the line's description (its item_name is the Item's) and
+	"GrowthX {product} {plan}". tbo: the brand's product name (TBO Cloud), never the GX Product (ERPNext Direct),
+	in the description, the item_name and the remarks. The Item is shared with growthx invoices and isn't
+	changed: the tbo line carries its own text."""
+	if brand == "growthx":
+		product = frappe.db.get_value("GX Product", plan.product, "product_name")
+		return frappe._dict(
+			row={"description": f"{product}, {plan.plan_name} plan"},
+			remarks=f"GrowthX {product} {plan.plan_name}",
+		)
+	product = brands.settings(brand).product_name
+	return frappe._dict(
+		row={
+			"description": f"{product}, {plan.plan_name} plan",
+			"item_name": f"{product} {plan.plan_name}"[:140],  # Sales Invoice Item's item_name holds 140
+		},
+		remarks=f"{product} {plan.plan_name}",
+	)
+
+
 def _make_invoice(account, plan, buyer, remarks: str | None = None):
-	"""The plan's GST tax invoice (submitted), for the buyer from tax_invoice.buyer()."""
-	product_name = frappe.db.get_value("GX Product", plan.product, "product_name")
+	"""The plan's GST tax invoice (submitted), for the buyer from tax_invoice.buyer(). Its line and remarks name
+	what it sells as invoice_line() does for the brand; `remarks`, if given, replaces the remarks (Record
+	payment's, from manual_invoice).
+
+	The account's brand now is stored on the invoice (gx_brand), so its print format never changes, even if
+	the account's brand does. A brand with an invoice series (tbo's) names it with that series; otherwise
+	(growthx) the Sales Invoice default, GX/.GXFY./.####, names it."""
+	brand = brands.account_brand(account.name)
+	look = brands.settings(brand)
+	line = invoice_line(brand, plan)
+	remarks = remarks or f"{line.remarks}, paid online (PayU)"
 	customer = ensure_customer(account)
 	seller = company()
 	tax_invoice.sync_customer_name(customer, buyer)
@@ -262,19 +304,15 @@ def _make_invoice(account, plan, buyer, remarks: str | None = None):
 				"doctype": "Sales Invoice",
 				"customer": customer,
 				"company": seller,
+				"gx_brand": brand,
 				"posting_date": nowdate(),
 				"due_date": nowdate(),
-				"items": [
-					{
-						"item_code": plan.item,
-						"qty": 1,
-						"rate": plan.price,
-						"description": f"{product_name}, {plan.plan_name} plan",
-					}
-				],
-				"remarks": remarks or f"GrowthX {product_name} {plan.plan_name}, paid online (PayU)",
+				"items": [{"item_code": plan.item, "qty": 1, "rate": plan.price, **line.row}],
+				"remarks": remarks,
 			}
 		)
+		if look.invoice_series:
+			si.naming_series = look.invoice_series
 		tax_invoice.apply(si, buyer, plan, seller)
 		si.insert(ignore_permissions=True)
 		tax_invoice.check(si, buyer, plan)
@@ -337,11 +375,27 @@ def start_attempt(payment_request: str) -> dict:
 	website server's address. billing.create_checkout has its own per-user limit."""
 	from frappe_payu import gateway as payu_gateway
 
+	return inspect.unwrap(payu_gateway.start_payment)(_link_token(payment_request))
+
+
+def _return_to_portal(payment_request: str):
+	"""A tbo customer comes back from PayU to the portal's billing page, not the After-payment Link (the GrowthX
+	website's): frappe_payu's set_return_url on this Payment Request's payment link, before the attempt starts
+	(each attempt copies the link's data then). It counts while PayU Settings' "Return Customers Straight to the
+	After-payment Link" is ticked. If frappe_payu refuses it (frappe.ValidationError), the checkout fails like
+	any other PayU set-up problem rather than send the customer to GrowthX's page."""
+	from frappe_payu import gateway as payu_gateway
+
+	payu_gateway.set_return_url(_link_token(payment_request), web_url("/customer/billing", "tbo"))
+
+
+def _link_token(payment_request: str) -> str:
+	"""The token of the Payment Request's PayU payment link (frappe_payu's /payu_checkout?token=…)."""
 	url = frappe.db.get_value("Payment Request", payment_request, "payment_url") or ""
 	token = (parse_qs(urlsplit(url).query).get("token") or [None])[0]
 	if not token:
 		raise Unavailable(f"Payment Request {payment_request} has no PayU payment link")
-	return inspect.unwrap(payu_gateway.start_payment)(token)
+	return token
 
 
 # ---------------------------------------------------------------- status

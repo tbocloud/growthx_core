@@ -10,11 +10,14 @@ import re
 from urllib.parse import urlsplit
 
 import frappe
-from frappe.utils import sha256_hash
+from frappe.utils import getdate, nowdate, sha256_hash
 
-from growthx_core import accounts
+from growthx_core import accounts, brands
 from growthx_core.api.v1._core import ApiError, validation_error, web_url
+from growthx_core.billing import renewal_emails, renewals
 from growthx_core.billing.site_sync import core_sites
+from growthx_core.emails import billing as billing_emails
+from growthx_core.emails import formats, layout
 from growthx_core.provisioning import press, runner
 
 PRODUCT_PREFIX = "erpnext-direct"
@@ -81,12 +84,14 @@ def require_assigned_plan(account_name: str, plan):
 	if not sub:
 		raise validation_error({"planId": "You have no subscription for this plan."})
 	if sub.status == "canceled":
-		raise ApiError(409, "invalid_transition", "Your billing has ended. Please contact GrowthX.")
+		name = _WORDS[brands.account_brand(account_name)]["name"]  # a tbo customer is told Team Back Office
+		raise ApiError(409, "invalid_transition", f"Your billing has ended. Please contact {name}.")
 	if sub.plan != plan.name:
+		name = _WORDS[brands.account_brand(account_name)]["name"]
 		raise ApiError(
 			422,
 			"invalid_plan",
-			"Your plan is set by GrowthX. Please contact us to change it.",
+			f"Your plan is set by {name}. Please contact us to change it.",
 			fields={"planId": "Not your plan."},
 		)
 
@@ -94,9 +99,10 @@ def require_assigned_plan(account_name: str, plan):
 # ---------------------------------------------------------------- emails
 
 
-def issue_password_link(user: str) -> str:
-	"""A set-password link, through the same single-use key `auth.forgot_password` makes (stored hashed;
-	`auth.reset_password` consumes it, 24 hours)."""
+def issue_password_link(user: str, brand: str = "growthx") -> str:
+	"""A set-password link on the brand's website, through the same single-use key `auth.forgot_password`
+	makes (stored hashed; `auth.reset_password` consumes it within the System Settings lifetime,
+	formats.link_lifetime)."""
 	key = frappe.generate_hash()
 	frappe.db.set_value(
 		"User",
@@ -106,54 +112,87 @@ def issue_password_link(user: str) -> str:
 			"last_reset_password_key_generated_on": frappe.utils.now_datetime(),
 		},
 	)
-	return web_url(f"/reset-password?key={key}")
+	return web_url(f"/reset-password?key={key}", brand)
 
 
-def send_email(email: str, subject: str, html: str) -> bool:
-	"""Send a billing email now. False if it could not be sent (the Error Log has the cause)."""
+SEND_FAILED = "GrowthX: could not send a billing email"  # the Error Log title of a billing email not sent
+
+
+def send_email(email: str, message: layout.Email, brand: str = "growthx") -> bool:
+	"""Send a billing email now, in the brand's layout. False if it could not be sent (the Error Log has the
+	cause). A tbo email comes from Team Back Office; replies go to the brand's support inbox."""
 	try:
-		frappe.sendmail(recipients=[email], subject=subject, message=html, now=True)
+		layout.send(brand, message, [email], now=True)
 		return True
 	except Exception:
 		# e.g. no outgoing email account: the admin sees `emailSent: false`, the renewal job retries next run.
-		frappe.log_error(title="GrowthX: could not send a billing email")
+		frappe.log_error(title=SEND_FAILED)
 		return False
 
 
 _send = send_email  # the earlier name
 
 
-def send_invite(account, site: str, plan, user: str) -> bool:
-	esc = frappe.utils.escape_html
-	link = issue_password_link(user)
-	return send_email(
-		account.contact_email,
-		"Pay for your ERPNext site on GrowthX",
-		f"<p>Hello {esc(account.account_name)},</p>"
-		f"<p>Your ERPNext site <b>{esc(site)}</b> is now billed through GrowthX"
-		f" ({esc(plan.plan_name)}).</p>"
-		f'<p><a href="{esc(link)}">Set your password</a> to sign in to your GrowthX dashboard and pay securely'
-		" with PayU. The link works once and expires in 24 hours; after that, use"
-		f' <a href="{esc(web_url("/forgot-password"))}">Forgot password</a>.</p>'
-		f"<p>Sign in at {esc(web_url('/login'))} with {esc(account.contact_email)}.</p>",
-	)
+# The words of the plan errors above that differ by the account's brand (growthx's are today's): for tbo
+# they name the company, Team Back Office. The emails' words are emails/billing.py's.
+_WORDS = {
+	"growthx": {"name": "GrowthX"},
+	"tbo": {"name": "Team Back Office"},
+}
 
 
-def send_payment_link(account, site: str, plan, user: str, with_password: bool) -> bool:
-	esc = frappe.utils.escape_html
-	billing = web_url("/customer/billing")
-	html = (
-		f"<p>Hello {esc(account.account_name)},</p>"
-		f"<p>Your payment for <b>{esc(site)}</b> ({esc(plan.plan_name)}) is due.</p>"
-		f'<p><a href="{esc(billing)}">Open your billing page</a>, sign in and press <b>Pay now</b>.'
-		" You pay securely on PayU with a card, UPI or net banking.</p>"
-	)
-	if with_password:
-		html += (
-			f'<p>You have not set a password yet: <a href="{esc(issue_password_link(user))}">set it here</a>'
-			" (the link works once and expires in 24 hours).</p>"
+def send_invite(account, site: str, plan, user: str, tenant) -> bool:
+	"""core-direct-invite for the Direct site `tenant` just added at `site`: due now, billing later, or
+	already paid offline, as its subscription says. False if it could not be built or sent (the Error Log has
+	the cause): the site is added all the same."""
+	try:
+		brand = brands.account_brand(account.name)
+		sub = frappe.get_doc("GX Subscription", tenant.subscription)
+		paid = sub.status == "active"  # the admin's offline payment was applied before the invite
+		today = getdate(nowdate())
+		day0 = renewals.day0(sub, tenant)
+		due = day0 if day0 and not paid else today
+		message = billing_emails.core_direct_invite(
+			brand,
+			name=formats.greeting_name(user, account.account_name),
+			site=site,
+			**renewal_emails.plan_values(brand, plan, account),
+			due_date=formats.day(due),
+			email=account.contact_email,
+			password_link=issue_password_link(user, brand),
+			link_lifetime=formats.link_lifetime(),
+			starts_later=due > today,
+			paid_offline=paid,
+			period_end=formats.day(sub.current_period_end) if paid and sub.current_period_end else None,
+			online=renewal_emails.online_payment(plan),
 		)
-	return send_email(account.contact_email, "Your GrowthX payment link", html)
+	except Exception:
+		frappe.log_error(title=SEND_FAILED)
+		return False
+	return send_email(account.contact_email, message, brand)
+
+
+def send_payment_link(account, site: str, plan, user: str, with_password: bool, tenant) -> bool:
+	"""core-payment-link for the site `tenant`: its billing page, its due date (day 0 of the renewal
+	timeline) and, `with_password`, a new set-password link. False if it could not be built or sent (the Error
+	Log has the cause)."""
+	try:
+		brand = brands.account_brand(account.name)
+		due = renewals.day0(frappe.get_doc("GX Subscription", tenant.subscription), tenant)
+		message = billing_emails.core_payment_link(
+			brand,
+			name=formats.greeting_name(user, account.account_name),
+			site=site,
+			**renewal_emails.plan_values(brand, plan, account),
+			due_date=formats.day(due) if due else None,
+			password_link=issue_password_link(user, brand) if with_password else None,
+			link_lifetime=formats.link_lifetime() if with_password else None,
+			online=renewal_emails.online_payment(plan),
+		)
+	except Exception:
+		frappe.log_error(title=SEND_FAILED)
+		return False
+	return send_email(account.contact_email, message, brand)
 
 
 def random_password() -> str:

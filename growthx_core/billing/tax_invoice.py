@@ -31,12 +31,36 @@ supplier's address (it expects a letterhead to), shows the company logo even whe
 puts its heading in the page header, which wkhtmltopdf repeats on every page. Ours has one heading in
 the page: the company with its address, state, state code and GSTIN, "Tax Invoice", the number and
 the date. No letterhead.
+
+The print format follows the brand stored on the invoice when it was issued (Sales Invoice gx_brand,
+print_format_for), never the account's brand now: an invoice issued under tbo is always "Team Back Office
+Tax Invoice", the same invoice with the Team Back Office logo, and one issued under growthx (or before
+brands) always GrowthX's. The logo is in the page as a data: URI (tbo_invoice_logo), since wkhtmltopdf
+fetches any other image from the site's own address, and a failed fetch fails the whole PDF.
+
+A Team Back Office invoice's PDF page refers to nothing outside itself (self_contained): Frappe's PDF step
+writes the site's address into every relative link (frappe.utils.pdf.get_pdf, scrub_urls), and Core's
+address names GrowthX. So the print view's stylesheet is put in the page, its script and its "Get PDF"
+banner (neither printed) are left out, and its CSS loads no fonts or images. A GrowthX invoice's page goes
+to wkhtmltopdf exactly as before.
 """
+
+import base64
+import os
+import re
+from urllib.parse import urlsplit
 
 import frappe
 from frappe.utils import cint, flt, nowdate
 
-PRINT_FORMAT = "GrowthX Tax Invoice"
+from growthx_core import brands
+
+# GrowthX's print format: growthx invoices' (brands.settings), and the Sales Invoice default in the desk.
+PRINT_FORMAT = brands.GROWTHX_PRINT_FORMAT
+TBO_LOGO = ("public", "images", "tbo-logo.png")
+# A url(...) in CSS that wkhtmltopdf would load from somewhere (a font, an image); data: URIs and #fragments
+# are part of the page.
+CSS_EXTERNAL_URL = re.compile(r"""url\(\s*(['"]?)(?!data:|#)[^'")]*\1\s*\)""", re.IGNORECASE)
 # GST on each line is rounded to the paisa, so the computed tax may differ from the exact split by a
 # paisa or two.
 TAX_TOLERANCE = 0.05
@@ -269,14 +293,79 @@ def check(si, details, plan):
 		raise _unavailable(f"invoice for plan {plan.name}: " + "; ".join(problems))
 
 
+def issued_brand(invoice: str) -> str:
+	"""The brand stored on the invoice when it was issued (gx_brand). Empty, on invoices from before brands,
+	is growthx."""
+	return frappe.db.get_value("Sales Invoice", invoice, "gx_brand") or "growthx"
+
+
+def print_format_for(invoice: str) -> str:
+	"""The invoice's print format: that of the brand it was issued under."""
+	return brands.settings(issued_brand(invoice)).print_format
+
+
+def tbo_invoice_logo() -> str:
+	"""Jinja method (hooks.py) for the Team Back Office Tax Invoice: its logo, as a data: URI."""
+	with open(frappe.get_app_path("growthx_core", *TBO_LOGO), "rb") as f:
+		return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+
+
 def pdf(invoice: str) -> bytes:
-	"""What frappe.get_print(as_pdf=True) does for wkhtmltopdf, with no letterhead."""
+	"""What frappe.get_print(as_pdf=True) does for wkhtmltopdf, with no letterhead, in the invoice's own
+	print format (print_format_for). A tbo invoice's page is made self-contained first; a growthx one goes
+	as Frappe renders it, as before."""
 	from frappe.utils.pdf import get_pdf
 
 	from growthx_core.billing.payu import _as_administrator
 
+	brand = issued_brand(invoice)
+	print_format = brands.settings(brand).print_format
 	with _as_administrator():
-		return get_pdf(frappe.get_print("Sales Invoice", invoice, PRINT_FORMAT, no_letterhead=1))
+		html = frappe.get_print("Sales Invoice", invoice, print_format, no_letterhead=1)
+		if brand != "growthx":
+			html = self_contained(html)
+		return get_pdf(html)
+
+
+def self_contained(html: str) -> str:
+	"""Frappe's print view page with nothing that points outside it, so that no site address is written in
+	(get_pdf's scrub_urls) and wkhtmltopdf fetches nothing: the "Get PDF" banner and the linked scripts go
+	(neither is printed; get_pdf turns JavaScript off), each linked stylesheet is put in the page, and no
+	CSS url() loads a font or an image. A stylesheet that can't be read is an error, never left out."""
+	from bs4 import BeautifulSoup
+	from bs4.element import Stylesheet
+
+	soup = BeautifulSoup(html, "html.parser")
+	for tag in soup.select(".action-banner"):
+		tag.decompose()
+	for tag in soup.find_all("script", src=True):
+		tag.decompose()
+	for link in soup.find_all("link", rel="stylesheet"):
+		style = soup.new_tag("style")
+		style.string = Stylesheet(_asset_text(link.get("href")))
+		link.replace_with(style)
+	for style in soup.find_all("style"):
+		if style.string:
+			style.string = Stylesheet(CSS_EXTERNAL_URL.sub("none", style.string))
+	return str(soup)
+
+
+def _asset_text(href: str | None) -> str:
+	"""A built asset the print view links (/assets/…, from assets.json), read from where the web server serves
+	/assets/: the bench's sites/assets."""
+	path = urlsplit(href or "").path
+	file = os.path.join(_assets_dir(), path.removeprefix("/assets/"))
+	if not path.startswith("/assets/") or not os.path.isfile(file):
+		raise FileNotFoundError(
+			f"Team Back Office invoice PDF: the print view's stylesheet {href!r} isn't a built asset in"
+			f" {_assets_dir()} (bench build)"
+		)
+	with open(file, encoding="utf-8") as f:
+		return f.read()
+
+
+def _assets_dir() -> str:
+	return os.path.join(frappe.local.sites_path, "assets")
 
 
 def filename(invoice: str) -> str:
