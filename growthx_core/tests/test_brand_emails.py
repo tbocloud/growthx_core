@@ -32,7 +32,7 @@ from growthx_core.api.v1 import _core, auth, contact
 from growthx_core.api.v1 import customer as customer_api
 from growthx_core.billing import pay_for_site, site_sync
 from growthx_core.emails import account as account_emails
-from growthx_core.emails import billing, formats, layout
+from growthx_core.emails import billing, formats, gallery, layout
 from growthx_core.emails import support as support_emails
 from growthx_core.emails.layout import Email
 from growthx_core.setup import install
@@ -1345,6 +1345,128 @@ class TestDirectEmailBuilders(BuilderCase):
 			],
 		)
 		self.assertEqual([billing.in_days(n) for n in (1, 3, 7)], ["1 day", "3 days", "7 days"])
+
+
+# The gallery's money emails with their realistic sample (each gets an online-payment-off variant, "-online-off")
+ONLINE_OFF_PARENTS = (
+	"core-payment-link",
+	"renewal-paid-reminder",
+	"renewal-paid-reminder-first-payment",
+	"renewal-paid-expired",
+	"renewal-first-due",
+	"renewal-paid-warning",
+	"renewal-paid-final",
+	"renewal-suspended",
+)
+
+
+class TestGalleryVariants(BuilderCase):
+	"""The gallery shows Arun each variant that has its own copy (copy deck): the Direct invite paid offline,
+	with online payment off and with billing starting later, and each realistic money email with online payment
+	off. Each variant is its parent sample with only the deck's differences, in the same brands as its
+	parent."""
+
+	def setUp(self):
+		super().setUp()
+		gallery.load()
+
+	def sample(self, email_id: str, brand: str) -> dict:
+		builder, _ = gallery.SAMPLES[email_id]
+		return deck(builder(brand))
+
+	def assertSameBrands(self, variant: str, parent: str):
+		self.assertIn(variant, gallery.SAMPLES)
+		self.assertIs(gallery.SAMPLES[variant][1], gallery.SAMPLES[parent][1], variant)
+
+	def test_direct_invite_variants(self):
+		email = "priya@nairtextiles.in"
+		for variant in ("paid-offline", "online-off", "starts-later"):
+			self.assertSameBrands(f"core-direct-invite-{variant}", "core-direct-invite")
+		for brand in brands.BRANDS:
+			portal = brand == "tbo"
+			password = "your Team Back Office portal password" if portal else "your password"
+			parent = self.sample("core-direct-invite", brand)
+			link = parent["button"][1]
+			billed, after = parent["intro"][0], parent["closing"][1]
+			self.assertEqual(
+				parent["button"], ("Set password and pay", link, True)
+			)  # online payment on, due today
+			self.assertEqual(
+				self.sample("core-direct-invite-starts-later", brand),
+				{
+					**parent,
+					"intro": [
+						billed,
+						"Your first payment of ₹ 2,950.00 incl. GST is due on 26 Dec 2026. You can pay any time"
+						" before then.",
+					],
+				},
+				brand,
+			)
+			self.assertEqual(
+				self.sample("core-direct-invite-online-off", brand),
+				{
+					**parent,
+					"title": "Your ERPNext site is awaiting payment",
+					"button": ("Set password", link, False),
+					"closing": [
+						f"First set {password} with the button below, so you can sign in with {email}. {pay_off(brand)}",
+						after,
+					],
+				},
+				brand,
+			)
+			self.assertEqual(
+				self.sample("core-direct-invite-paid-offline", brand),
+				{
+					**parent,
+					"subject": "Set your Team Back Office portal password"
+					if portal
+					else "Set your GrowthX password for your ERPNext site",
+					"label": "PAID",
+					"tone": "success",
+					"title": "Your payment is recorded",
+					"intro": [
+						billed,
+						"We've recorded your payment, so there's nothing to pay now. Your plan runs until 25 Jan 2027.",
+					],
+					"details": [
+						"Site: erp.nairtextiles.in",
+						"Plan: Standard, billed monthly",
+						"Paid until: 25 Jan 2027",
+						f"Sign-in email: {email}",
+					],
+					"items": [],
+					"total": None,
+					"button": ("Set password", link, False),
+					"closing": [
+						f"Set {password} with the button below, so you can sign in with {email}.",
+						after,
+					],
+				},
+				brand,
+			)
+
+	def test_money_emails_with_online_payment_off(self):
+		"""Open billing page (teal) instead of the pay button, and S-PAY-OFF instead of S-PAY-ON (after the
+		password line, if any); the payment link's title also changes."""
+		for parent_id in ONLINE_OFF_PARENTS:
+			variant_id = f"{parent_id}-online-off"
+			self.assertSameBrands(variant_id, parent_id)
+			for brand in brands.BRANDS:
+				with self.subTest(email=variant_id, brand=brand):
+					parent = self.sample(parent_id, brand)
+					_, url, pay = parent["button"]
+					self.assertIs(pay, True)  # the parent has online payment on
+					self.assertEqual(parent["closing"][-1], PAY_ON)
+					expected = {
+						**parent,
+						"button": ("Open billing page", url, False),
+						"closing": [*parent["closing"][:-1], pay_off(brand)],
+					}
+					if parent_id == "core-payment-link":
+						expected["title"] = "Your plan is awaiting payment"
+					self.assertEqual(self.sample(variant_id, brand), expected)
 
 
 TICKET = "TKT-00042"

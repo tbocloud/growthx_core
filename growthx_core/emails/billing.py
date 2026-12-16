@@ -864,8 +864,8 @@ def _trial_sample(brand: str) -> dict:
 	return {**values, "due_date": "18 Dec 2026"}
 
 
-@sample("core-direct-invite")
-def _core_direct_invite(brand: str) -> Email:
+def _invite(brand: str, **variant) -> Email:
+	"""core-direct-invite's sample: due today with online payment on, unless `variant` says otherwise."""
 	line = "ERPNext Direct" if brand == "growthx" else _product(brand)
 	return core_direct_invite(
 		brand,
@@ -879,13 +879,33 @@ def _core_direct_invite(brand: str) -> Email:
 		email="priya@nairtextiles.in",
 		password_link=web_url(f"/reset-password?key={_KEY}", brand),
 		link_lifetime="24 hours",
-		online=True,
+		**{"online": True, **variant},
 	)
 
 
+@sample("core-direct-invite")
+def _core_direct_invite(brand: str) -> Email:
+	return _invite(brand)
+
+
+@sample("core-direct-invite-paid-offline")
+def _core_direct_invite_paid_offline(brand: str) -> Email:
+	return _invite(brand, paid_offline=True, period_end="25 Jan 2027")
+
+
+@sample("core-direct-invite-online-off")
+def _core_direct_invite_online_off(brand: str) -> Email:
+	return _invite(brand, online=False)
+
+
+@sample("core-direct-invite-starts-later")
+def _core_direct_invite_starts_later(brand: str) -> Email:
+	return _invite(brand, starts_later=True)
+
+
 @sample("core-payment-link")
-def _core_payment_link(brand: str) -> Email:
-	return core_payment_link(brand, **_realistic(brand), due_date="26 Dec 2026", online=True)
+def _core_payment_link(brand: str, *, online: bool = True) -> Email:
+	return core_payment_link(brand, **_realistic(brand), due_date="26 Dec 2026", online=online)
 
 
 @sample("core-payment-link-worst-case")
@@ -901,26 +921,26 @@ def _core_payment_link_worst(brand: str) -> Email:
 
 
 @sample("renewal-paid-reminder")
-def _renewal_paid_reminder(brand: str) -> Email:
-	return renewal_paid_reminder(brand, **_realistic(brand), due_date="26 Dec 2026", n=3, online=True)
+def _renewal_paid_reminder(brand: str, *, online: bool = True) -> Email:
+	return renewal_paid_reminder(brand, **_realistic(brand), due_date="26 Dec 2026", n=3, online=online)
 
 
 @sample("renewal-paid-reminder-first-payment")
-def _renewal_paid_reminder_first(brand: str) -> Email:
+def _renewal_paid_reminder_first(brand: str, *, online: bool = True) -> Email:
 	return renewal_paid_reminder(
-		brand, **_realistic(brand), due_date="26 Dec 2026", n=7, first_payment=True, online=True
+		brand, **_realistic(brand), due_date="26 Dec 2026", n=7, first_payment=True, online=online
 	)
 
 
 @sample("renewal-paid-expired")
-def _renewal_paid_expired(brand: str) -> Email:
+def _renewal_paid_expired(brand: str, *, online: bool = True) -> Email:
 	return renewal_paid_expired(
-		brand, **_realistic(brand), due_date="26 Dec 2026", suspend_date="2 Jan 2027", online=True
+		brand, **_realistic(brand), due_date="26 Dec 2026", suspend_date="2 Jan 2027", online=online
 	)
 
 
 @sample("renewal-first-due")
-def _renewal_first_due(brand: str) -> Email:
+def _renewal_first_due(brand: str, *, online: bool = True) -> Email:
 	return renewal_first_due(
 		brand,
 		**_realistic(brand),
@@ -929,29 +949,73 @@ def _renewal_first_due(brand: str) -> Email:
 		suspend_date="2 Jan 2027",
 		password_link=web_url(f"/reset-password?key={_KEY}", brand),
 		link_lifetime="24 hours",
-		online=True,
+		online=online,
 	)
 
 
 @sample("renewal-paid-warning")
-def _renewal_paid_warning(brand: str) -> Email:
+def _renewal_paid_warning(brand: str, *, online: bool = True) -> Email:
 	return renewal_paid_warning(
-		brand, **_realistic(brand), due_date="26 Dec 2026", suspend_date="2 Jan 2027", online=True
+		brand, **_realistic(brand), due_date="26 Dec 2026", suspend_date="2 Jan 2027", online=online
 	)
 
 
 @sample("renewal-paid-final")
-def _renewal_paid_final(brand: str) -> Email:
+def _renewal_paid_final(brand: str, *, online: bool = True) -> Email:
 	return renewal_paid_final(
-		brand, **_realistic(brand), due_date="26 Dec 2026", suspend_date="2 Jan 2027", online=True
+		brand, **_realistic(brand), due_date="26 Dec 2026", suspend_date="2 Jan 2027", online=online
 	)
 
 
 @sample("renewal-suspended")
-def _renewal_suspended(brand: str) -> Email:
+def _renewal_suspended(brand: str, *, online: bool = True) -> Email:
 	return renewal_suspended(
-		brand, **_realistic(brand), due_date="26 Dec 2026", today="2 Jan 2027", online=True
+		brand, **_realistic(brand), due_date="26 Dec 2026", today="2 Jan 2027", online=online
 	)
+
+
+# The realistic money emails with online payment off (copy deck F-ONLINE): Open billing page and S-PAY-OFF; the
+# payment link's title is its own.
+
+
+@sample("core-payment-link-online-off")
+def _core_payment_link_online_off(brand: str) -> Email:
+	return _core_payment_link(brand, online=False)
+
+
+@sample("renewal-paid-reminder-online-off")
+def _renewal_paid_reminder_online_off(brand: str) -> Email:
+	return _renewal_paid_reminder(brand, online=False)
+
+
+@sample("renewal-paid-reminder-first-payment-online-off")
+def _renewal_paid_reminder_first_online_off(brand: str) -> Email:
+	return _renewal_paid_reminder_first(brand, online=False)
+
+
+@sample("renewal-paid-expired-online-off")
+def _renewal_paid_expired_online_off(brand: str) -> Email:
+	return _renewal_paid_expired(brand, online=False)
+
+
+@sample("renewal-first-due-online-off")
+def _renewal_first_due_online_off(brand: str) -> Email:
+	return _renewal_first_due(brand, online=False)
+
+
+@sample("renewal-paid-warning-online-off")
+def _renewal_paid_warning_online_off(brand: str) -> Email:
+	return _renewal_paid_warning(brand, online=False)
+
+
+@sample("renewal-paid-final-online-off")
+def _renewal_paid_final_online_off(brand: str) -> Email:
+	return _renewal_paid_final(brand, online=False)
+
+
+@sample("renewal-suspended-online-off")
+def _renewal_suspended_online_off(brand: str) -> Email:
+	return _renewal_suspended(brand, online=False)
 
 
 @sample("renewal-suspended-worst-case")
