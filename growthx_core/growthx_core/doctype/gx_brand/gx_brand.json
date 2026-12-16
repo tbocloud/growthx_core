@@ -124,11 +124,29 @@
    "fieldname": "refund_url",
    "fieldtype": "Data",
    "label": "Refund Policy URL"
+  },
+  {
+   "fieldname": "facebook_url",
+   "fieldtype": "Data",
+   "label": "Facebook page",
+   "description": "Shown as a Facebook link in the footer of the brand's emails, before Instagram and LinkedIn. Empty: no Facebook link (with all three empty, no row of social links)."
+  },
+  {
+   "fieldname": "instagram_url",
+   "fieldtype": "Data",
+   "label": "Instagram page",
+   "description": "Shown as an Instagram link in the footer of the brand's emails. Empty: no Instagram link."
+  },
+  {
+   "fieldname": "linkedin_url",
+   "fieldtype": "Data",
+   "label": "LinkedIn page",
+   "description": "Shown as a LinkedIn link in the footer of the brand's emails. Empty: no LinkedIn link."
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-15 22:00:00.000000",
+ "modified": "2026-12-16 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "GrowthX Core",
  "name": "GX Brand",
@@ -169,6 +187,9 @@
   "company_url",
   "email_footer",
   "terms_url",
-  "refund_url"
+  "refund_url",
+  "facebook_url",
+  "instagram_url",
+  "linkedin_url"
  ]
 }

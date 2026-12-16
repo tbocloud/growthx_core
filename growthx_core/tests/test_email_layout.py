@@ -470,6 +470,59 @@ class TestEmailLayout(LayoutCase):
 			web_url = brands.settings(brand).web_url
 			self.assertRegex(html, rf'<a\b[^>]*href="{re.escape(web_url)}"[^>]*>\s*<img\b[^>]*logo', brand)
 
+	def _social_row(self, html: str) -> str:
+		"""What the footer has between the company link and the Privacy policy / Contact us row."""
+		footer = html[html.index('bgcolor="#17667f" style="background-color:#17667f;padding:28px') :]
+		start = footer.index("</a></p>") + len("</a></p>")  # the end of the company link
+		end = footer.rindex("<p ", 0, footer.index("Contact us"))
+		return footer[start:end].strip()
+
+	def test_social_links(self):
+		"""The footer's social links (Arun, 16 Dec: Team Back Office only): one row of text links, Facebook ·
+		Instagram · LinkedIn, styled as the footer's other links. Only those set show; with none set (GrowthX)
+		there is no row at all."""
+		urls = {
+			"facebook_url": "https://www.facebook.com/teambackofficeinternational",
+			"instagram_url": "https://www.instagram.com/team.backoffice/",
+			"linkedin_url": "https://www.linkedin.com/company/81356413/",
+		}
+		self.assertEqual({field: brands.SEEDS["tbo"][field] for field in urls}, urls)  # a new tbo record
+		for field in urls:
+			self.assertNotIn(field, brands.SEEDS["growthx"])
+		frappe.db.set_value("GX Brand", "tbo", urls)
+		frappe.db.set_value("GX Brand", "growthx", dict.fromkeys(urls))
+
+		html = layout.render("tbo", _demo())
+		style = 'target="_blank" style="color:#ffffff;text-decoration:underline;"'
+		self.assertEqual(
+			self._social_row(html),
+			'<p style="margin:8px 0 0 0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,'
+			'Arial,sans-serif;font-size:14px;line-height:20px;color:#ffffff;">'
+			f'<a href="{urls["facebook_url"]}" {style}>Facebook</a> &nbsp;&middot;&nbsp; '
+			f'<a href="{urls["instagram_url"]}" {style}>Instagram</a> &nbsp;&middot;&nbsp; '
+			f'<a href="{urls["linkedin_url"]}" {style}>LinkedIn</a></p>',
+		)
+		self.assertIn("Facebook · Instagram · LinkedIn", _lines(html))
+		# its links look like the Privacy policy / Contact us links
+		self.assertIn(f'<a href="mailto:{TBO_INBOX}" {style}>Contact us</a>', html)
+
+		html = layout.render("growthx", _demo())
+		self.assertEqual(self._social_row(html), "")  # no row, no empty cell or spacer
+		for text in ("Facebook", "Instagram", "LinkedIn", "facebook.com", "instagram.com", "linkedin.com"):
+			self.assertNotIn(text, html)
+
+		# Only the ones set appear, without a separator before the first.
+		frappe.db.set_value("GX Brand", "tbo", {"facebook_url": "", "instagram_url": None})
+		row = self._social_row(layout.render("tbo", _demo()))
+		self.assertIn(f'<a href="{urls["linkedin_url"]}" {style}>LinkedIn</a></p>', row)
+		self.assertNotIn("&middot;", row)
+		for text in ("Facebook", "Instagram"):
+			self.assertNotIn(text, row)
+		frappe.db.set_value("GX Brand", "growthx", "instagram_url", "https://www.instagram.com/example/")
+		row = self._social_row(layout.render("growthx", _demo()))
+		self.assertIn('<a href="https://www.instagram.com/example/"', row)
+		self.assertNotIn("Facebook", row)
+
 	def test_tones(self):
 		for tone in layout.TONES:
 			(text, background), tint, bar = TONE_COLOURS[tone]

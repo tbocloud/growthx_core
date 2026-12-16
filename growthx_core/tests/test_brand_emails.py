@@ -52,10 +52,13 @@ CONTACT = "Asha Nair"
 SITE = "acme-erp.example.com"
 STAFF = "gx-brand-mail-staff@example.com"
 VISITOR = "asha@sun.example.com"
-# The tbo layout's own links besides the portal (its logo links to PORTAL): the footer's company, privacy
-# policy and Contact us (the global constraints' footer).
+# The tbo layout's own links besides the portal (its logo links to PORTAL): the footer's company, its social
+# pages (16 Dec), privacy policy and Contact us (the global constraints' footer).
 TBO_FOOTER_LINKS = {
 	"https://teambackoffice.com",
+	"https://www.facebook.com/teambackofficeinternational",
+	"https://www.instagram.com/team.backoffice/",
+	"https://www.linkedin.com/company/81356413/",
 	"https://teambackoffice.com/privacy-policy",
 	f"mailto:{TBO_INBOX}",
 }

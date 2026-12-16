@@ -17,7 +17,16 @@ REQUIRED_WHEN_ENABLED = ("web_url", "sender_email", "invoice_series", "logo_url"
 # relative link in every email (expand_relative_urls), so "teambackoffice.com" would reach customers as
 # https://<Core site>/teambackoffice.com, a broken link that also shows Core's address. http is allowed for
 # local and dev hosts.
-LINK_FIELDS = ("web_url", "company_url", "privacy_url", "terms_url", "refund_url")
+LINK_FIELDS = (
+	"web_url",
+	"company_url",
+	"privacy_url",
+	"terms_url",
+	"refund_url",
+	"facebook_url",
+	"instagram_url",
+	"linkedin_url",
+)
 
 
 def is_web_address(value: str) -> bool:

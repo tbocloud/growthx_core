@@ -252,11 +252,26 @@ class TestBrands(IntegrationTestCase):
 		self.assertEqual(tbo.sender_email, "noreply@teambackoffice.com")
 		self.assertEqual(tbo.print_format, "Team Back Office Tax Invoice")  # filled in while empty
 		self.assertEqual(tbo.product_name, "TBO Cloud")
+		# the footer's social links (16 Dec): Team Back Office's pages; GrowthX has none
+		self.assertEqual(
+			(tbo.facebook_url, tbo.instagram_url, tbo.linkedin_url),
+			(
+				"https://www.facebook.com/teambackofficeinternational",
+				"https://www.instagram.com/team.backoffice/",
+				"https://www.linkedin.com/company/81356413/",
+			),
+		)
+		self.assertEqual(
+			(brands.settings("tbo").facebook_url, brands.settings("tbo").linkedin_url),
+			(tbo.facebook_url, tbo.linkedin_url),
+		)
 		growthx = frappe.get_doc("GX Brand", "growthx")
 		self.assertEqual(growthx.enabled, 1)
 		self.assertEqual(growthx.print_format, "GrowthX Tax Invoice")
 		self.assertFalse(growthx.web_url)
 		self.assertFalse(growthx.product_name)
+		self.assertFalse(growthx.facebook_url or growthx.instagram_url or growthx.linkedin_url)
+		self.assertIsNone(brands.settings("growthx").instagram_url)
 
 		tbo.display_name = "TBO Edited"
 		tbo.product_name = ""  # an emptied product name stays empty: settings() falls back to TBO Cloud
@@ -345,6 +360,9 @@ class TestBrands(IntegrationTestCase):
 			"privacy_url": "Privacy Policy URL",
 			"terms_url": "Terms URL",
 			"refund_url": "Refund Policy URL",
+			"facebook_url": "Facebook page",
+			"instagram_url": "Instagram page",
+			"linkedin_url": "LinkedIn page",
 		}
 		refused = (
 			"teambackoffice.com",

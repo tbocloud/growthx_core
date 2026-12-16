@@ -1,7 +1,8 @@
 {#
   The one email layout (spec 5), rendered by layout.render: header logo, banner, status label, title, greeting,
   intro, details box, items table (its rows, any summary rows such as a payout's Commission and Less TDS, not
-  bold, then the total), closing, one button, footer. Tables and inline styles only, at most 600 px
+  bold, then the total), closing, one button, footer (the company link, the brand's social links when it has
+  any, Privacy policy and Contact us, the footer line). Tables and inline styles only, at most 600 px
   wide and fluid below. Every {{ value }} is escaped and its braces encoded (layout._finalize).
 
   Whitespace matters for the plain-text part, which Frappe makes from this HTML (block elements end a line,
@@ -99,6 +100,9 @@
 <td bgcolor="#17667f" style="background-color:#17667f;padding:28px 24px;border-radius:0 0 12px 12px;font-family:{{ font }};color:#ffffff;">
 <img embed="{{ logo_white.name }}" alt="{{ display_name }}" width="{{ logo_white.width }}" height="{{ logo_white.height }}" style="display:block;border:0;width:{{ logo_white.width }}px;height:{{ logo_white.height }}px;font-family:{{ font }};font-size:18px;line-height:{{ logo_white.height }}px;font-weight:700;color:#ffffff;">
 <p style="margin:16px 0 0 0;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#ffffff;"><a href="{{ company_url }}" target="_blank" style="color:#ffffff;text-decoration:none;">{{ company_label }}</a></p>
+{% if social_links %}
+<p style="margin:8px 0 0 0;font-family:{{ font }};font-size:14px;line-height:20px;color:#ffffff;">{% for text, href in social_links %}{% if not loop.first %} &nbsp;&middot;&nbsp; {% endif %}<a href="{{ href }}" target="_blank" style="color:#ffffff;text-decoration:underline;">{{ text }}</a>{% endfor %}</p>
+{% endif %}
 {% if footer_links %}
 <p style="margin:8px 0 0 0;font-family:{{ font }};font-size:14px;line-height:20px;color:#ffffff;">{% for text, href in footer_links %}{% if not loop.first %} &nbsp;&middot;&nbsp; {% endif %}<a href="{{ href }}" target="_blank" style="color:#ffffff;text-decoration:underline;">{{ text }}</a>{% endfor %}</p>
 {% endif %}

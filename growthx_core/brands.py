@@ -51,8 +51,19 @@ SEEDS = {
 		# Placeholders until the pages exist on teambackoffice.com.
 		"terms_url": "https://teambackoffice.com/terms",
 		"refund_url": "https://teambackoffice.com/refund-policy",
+		# The email footer's social links (Arun, 16 Dec: Team Back Office only; GrowthX has none).
+		"facebook_url": "https://www.facebook.com/teambackofficeinternational",
+		"instagram_url": "https://www.instagram.com/team.backoffice/",
+		"linkedin_url": "https://www.linkedin.com/company/81356413/",
 	},
 }
+
+# The email footer's row of social links, in this order: (GX Brand field, the link's text). Only those set show.
+SOCIAL_LINKS = (
+	("facebook_url", "Facebook"),
+	("instagram_url", "Instagram"),
+	("linkedin_url", "LinkedIn"),
+)
 
 _TEXT_FIELDS = (
 	"display_name",
@@ -69,6 +80,9 @@ _TEXT_FIELDS = (
 	"email_footer",
 	"terms_url",
 	"refund_url",
+	"facebook_url",
+	"instagram_url",
+	"linkedin_url",
 )
 
 
@@ -132,7 +146,9 @@ def user_brand(user: str) -> str:
 
 
 def settings(brand: str) -> frappe._dict:
-	"""The brand's GX Brand record with its fallbacks resolved. Empty fields are None."""
+	"""The brand's GX Brand record with its fallbacks resolved. Empty fields are None. The social links
+	(SOCIAL_LINKS) are the record's own for both brands, with no fallback: tbo is seeded with them, GrowthX has
+	none."""
 	brand = normalize(brand)
 	row = frappe.db.get_value("GX Brand", brand, ["enabled", *_TEXT_FIELDS], as_dict=True) or frappe._dict()
 	values = frappe._dict({field: (row.get(field) or "").strip() or None for field in _TEXT_FIELDS})

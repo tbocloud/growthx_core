@@ -179,6 +179,8 @@ def render(brand: str, email: Email) -> str:
 	footer_links = [("Privacy policy", privacy_url)] if privacy_url else []
 	if values.support_email:
 		footer_links.append(("Contact us", f"mailto:{values.support_email}"))
+	# The brand's social pages, as text links (16 Dec ruling: icons would add three inline images to every email).
+	social_links = [(text, values[field]) for field, text in brands.SOCIAL_LINKS if values[field]]
 	return _ENV.get_template("layout.html").render(
 		email=email,
 		tone=_TONE_STYLES[email.tone],
@@ -194,6 +196,7 @@ def render(brand: str, email: Email) -> str:
 		company_url=values.company_url,
 		company_label=values.company_url.removeprefix("https://").removeprefix("http://").rstrip("/"),
 		footer_links=footer_links,
+		social_links=social_links,
 		email_footer=values.email_footer,
 		logo=_logo(logo),
 		logo_white=_logo(logo_white),
