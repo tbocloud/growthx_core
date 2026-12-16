@@ -7,7 +7,8 @@ no response ever carries the secret, a provisioning URI or a QR link). `auth.log
 calls `verify` with the ticket and the code.
 
 A ticket lives 600 seconds and works once. Only its SHA-256 is kept, in the cache under
-`gx_login_code:<hash>`, holding {user, attempts}. Five wrong codes delete it.
+`gx_login_code:<hash>` (holding the user), with its tries counted under
+`gx_login_code_attempts:<hash>`. A ticket checks at most five codes; the fifth wrong one ends it.
 """
 
 import re
@@ -30,6 +31,11 @@ def _key(ticket: str) -> str:
 	return f"gx_login_code:{sha256_hash(ticket)}"
 
 
+def _attempts_key(ticket: str) -> str:
+	"""The ticket's try counter: a plain Redis integer, so INCR counts each try atomically."""
+	return frappe.cache.make_key(f"gx_login_code_attempts:{sha256_hash(ticket)}")
+
+
 def _expired() -> ApiError:
 	return ApiError(401, "code_expired", "Your sign-in timed out. Please log in again.")
 
@@ -39,12 +45,11 @@ def start(user: str) -> dict:
 	secret = twofactor.get_otpsecret_for_(user)  # creates (and commits) one if the user has none
 	enrolled = bool(twofactor.get_default(user + "_otplogin"))
 	if not enrolled:
-		issuer = frappe.get_system_settings("otp_issuer_name")
-		token = int(pyotp.TOTP(secret).now())
-		twofactor.process_2fa_for_email(user, token, secret, issuer, method="OTP App")
+		_send_setup_email(user, secret)
 
-	ticket = secrets.token_urlsafe(32)
-	frappe.cache.set_value(_key(ticket), {"user": user, "attempts": 0}, expires_in_sec=TICKET_SECONDS)
+	ticket = secrets.token_urlsafe(32)  # only once the setup email has gone
+	frappe.cache.set(_attempts_key(ticket), 0, ex=TICKET_SECONDS)
+	frappe.cache.set_value(_key(ticket), {"user": user}, expires_in_sec=TICKET_SECONDS)
 	return {
 		"codeRequired": True,
 		"ticket": ticket,
@@ -53,30 +58,58 @@ def start(user: str) -> dict:
 	}
 
 
+def _send_setup_email(user: str, secret: str):
+	"""Frappe's authenticator setup email, with the link to the QR code. A failure logs only the
+	exception's name: Frappe's usual traceback keeps every frame's variables, and Frappe's frame here
+	holds the secret's otpauth:// URI and the QR page link."""
+	issuer = frappe.get_system_settings("otp_issuer_name")
+	failure = None
+	try:
+		twofactor.process_2fa_for_email(user, int(pyotp.TOTP(secret).now()), secret, issuer, method="OTP App")
+	except Exception as e:
+		failure = type(e).__name__
+	if failure:
+		# Outside the except block: error reporting finds no exception (and no frames) to attach, and
+		# the ApiError carries none. Deferred, so the log survives the rollback after the error.
+		frappe.log_error(title="GrowthX: editor setup email failed", message=failure, defer_insert=True)
+		raise ApiError(
+			503,
+			"email_unavailable",
+			"We couldn't send the setup email just now. Please try again in a few minutes.",
+		)
+
+
 def verify(ticket: str, code: str) -> str:
 	"""The ticket's user, once `code` is right; the ticket is then used up and the user enrolled.
-	A malformed code is `422 fields.code` and costs no attempt."""
+	A malformed code is `422 fields.code` and costs no try."""
 	if not isinstance(code, str) or not CODE.fullmatch(code):
 		raise validation_error({"code": "Enter the 6-digit code from your authenticator app."})
 
-	key = _key(ticket)
-	entry = frappe.cache.get_value(key, expires=True, use_local_cache=False)
+	entry = frappe.cache.get_value(_key(ticket), expires=True, use_local_cache=False)
 	if not entry:
 		raise _expired()
-	user = entry["user"]
 
+	# Count the try before checking the code: however many requests arrive at once, a ticket checks
+	# at most MAX_ATTEMPTS codes.
+	attempts_key = _attempts_key(ticket)
+	attempt = frappe.cache.incrby(attempts_key, 1)
+	if frappe.cache.ttl(attempts_key) < 0:
+		# The ticket ended since it was read, and INCR made a new counter: remove it.
+		_forget(ticket)
+		raise _expired()
+	if attempt > MAX_ATTEMPTS:
+		raise _expired()
+
+	user = entry["user"]
 	# valid_window=1: ±30 s of phone clock drift (desk allows none).
 	if not pyotp.TOTP(twofactor.get_otpsecret_for_(user)).verify(code, valid_window=1):
-		entry["attempts"] += 1
-		if entry["attempts"] >= MAX_ATTEMPTS:
-			frappe.cache.delete_value(key)
-		else:
-			_keep(key, entry)
+		if attempt == MAX_ATTEMPTS:
+			_forget(ticket)
 		raise ApiError(
 			401, "invalid_code", "That code isn't right. Check your authenticator app and try again."
 		)
 
-	if not _claim(key):
+	if not _claim(ticket):
 		raise _expired()
 
 	if not twofactor.get_default(user + "_otplogin"):
@@ -86,16 +119,16 @@ def verify(ticket: str, code: str) -> str:
 	return user
 
 
-def _claim(key: str) -> bool:
+def _claim(ticket: str) -> bool:
 	"""Delete the ticket; False if it was already gone. Of two requests with the same ticket, only
 	one deletes it."""
-	raw_key = frappe.cache.make_key(key)
+	raw_key = frappe.cache.make_key(_key(ticket))
 	frappe.local.cache.pop(raw_key, None)
-	return bool(frappe.cache.delete(raw_key))
+	claimed = bool(frappe.cache.delete(raw_key))
+	frappe.cache.delete(_attempts_key(ticket))
+	return claimed
 
 
-def _keep(key: str, entry: dict):
-	"""Write the entry back with the ticket's remaining lifetime (none left: it's gone)."""
-	remaining = frappe.cache.ttl(frappe.cache.make_key(key))
-	if remaining and remaining > 0:
-		frappe.cache.set_value(key, entry, expires_in_sec=remaining)
+def _forget(ticket: str):
+	frappe.cache.delete_value(_key(ticket))
+	frappe.cache.delete(_attempts_key(ticket))

@@ -188,6 +188,7 @@ POST {GROWTHX_API_URL}.auth.login_code
 - `401 invalid_code` "That code isn't right. Check your authenticator app and try again.": stay on the code step. The ticket survives four wrong codes; the fifth ends it.
 - `401 code_expired` "Your sign-in timed out. Please log in again.": the ticket is unknown, expired, used or ended by five wrong codes, or the account was disabled or portal sign-in switched off since the password step. Go back to the password step.
 - `422` with `fields.code`: the code isn't 6 digits (0-9). It doesn't count as a wrong code.
+- `503 email_unavailable` from `auth.login` "We couldn't send the setup email just now. Please try again in a few minutes.": an editor who hasn't set up the app, and Core couldn't send the setup email. There is no ticket; they log in again later.
 
 ```http
 POST {GROWTHX_API_URL}.auth.refresh
@@ -789,7 +790,7 @@ Emails (best effort, text escaped, subject `[TKT-00001] ...`): new ticket -> sup
 | 503 | `microsoft_unavailable` | Microsoft sign-in not configured or Microsoft unreachable |
 | 503 | `github_unavailable` | GitHub sign-in not configured or GitHub unreachable |
 | 503 | `apple_unavailable` | Apple sign-in not configured or Apple unreachable |
-| 503 | `email_unavailable` | The sign-up code email couldn't be sent |
+| 503 | `email_unavailable` | The sign-up code email couldn't be sent (§5.4), or a content editor's authenticator setup email (§5.1) |
 | 503 | `hosting_unavailable` | Press couldn't be reached to remove a custom domain (§5.15) |
 
 ## 7. What the web app needs to add

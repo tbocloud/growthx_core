@@ -564,6 +564,14 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
         "429": { $ref: "#/components/responses/RateLimited" }
+        "503":
+          description: |
+            `email_unavailable` ("We couldn't send the setup email just now. Please try again in a few minutes."): a content
+            editor who hasn't set up their authenticator app yet, and Core couldn't send the setup email. No ticket is
+            issued; they log in again later.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /growthx_core.api.v1.auth.login_code:
     post:
@@ -579,7 +587,8 @@ paths:
           ("One Time Password (OTP) Registration Code") with a link to the QR code. The QR code comes **by email only**:
           no response contains the secret, a setup URI or a QR link. The first right code completes the setup, for
           the portal and desk.
-        - A ticket lasts 10 minutes and works once. Five wrong codes end it.
+        - A ticket lasts 10 minutes and works once. It checks at most five codes: the fifth wrong code ends it, and
+          tries beyond five (for example, sent at the same moment) are refused unchecked.
         - Before issuing the session Core checks again that the account is enabled and portal sign-in is on.
 
         Rate-limited per IP address.
@@ -5785,7 +5794,7 @@ components:
                 slot_taken, expert_busy, not_changeable, not_started,
                 idempotency_conflict, rate_limited, bad_request, method_not_allowed, invalid_tenant_key,
                 invalid_login_token, internal_error, no_account, site_not_found, not_linked, site_unavailable,
-                payment_in_progress, billing_details_required, invalid_code, code_expired.
+                payment_in_progress, billing_details_required, invalid_code, code_expired, email_unavailable.
                 Proposed: duplicate_lead, invalid_otp.
               example: email_taken
             message: { type: string, example: An account with this email already exists. }

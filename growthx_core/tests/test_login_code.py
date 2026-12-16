@@ -58,6 +58,11 @@ def _ticket_key(ticket: str) -> str:
 	return "gx_login_code:" + hashlib.sha256(ticket.encode()).hexdigest()
 
 
+def _counter_key(ticket: str) -> bytes:
+	"""The ticket's try counter, a raw Redis key."""
+	return frappe.cache.make_key("gx_login_code_attempts:" + hashlib.sha256(ticket.encode()).hexdigest())
+
+
 def sign_in(email: str, password: str = PASSWORD) -> tuple[int, dict]:
 	"""Sign in as the portal does: the password, then the authenticator code when Core asks for one."""
 	frappe.set_user("Guest")
@@ -154,6 +159,31 @@ class TestLoginCode(IntegrationTestCase):
 		for secret_part in ("otpauth://", "/qrcode", frappe.twofactor.get_otpsecret_for_(self.email)):
 			self.assertNotIn(secret_part, text)
 
+	def test_setup_email_failure_keeps_the_secret_out_of_logs(self):
+		started = frappe.utils.now_datetime()
+		tickets_before = len(frappe.cache.get_keys("gx_login_code"))
+		self.sendmail.side_effect = frappe.OutgoingEmailError("Please setup default outgoing Email Account")
+		with patch.object(frappe, "log_error") as log_error:
+			result = self._login()
+		self._assert_error(
+			result,
+			503,
+			"email_unavailable",
+			"We couldn't send the setup email just now. Please try again in a few minutes.",
+		)
+		# Logged once, by name only: with a message Frappe stores no traceback of frame variables.
+		log_error.assert_called_once()
+		self.assertEqual(log_error.call_args.kwargs["message"], "OutgoingEmailError")
+		self.assertIs(log_error.call_args.kwargs["defer_insert"], True)  # survives the rollback
+		secret = frappe.twofactor.get_otpsecret_for_(self.email)
+		new_logs = frappe.get_all("Error Log", {"creation": (">=", started)}, ["method", "error"])
+		for text in (json.dumps(result[1]), str(log_error.call_args_list), json.dumps(new_logs, default=str)):
+			for secret_part in ("otpauth://", "/qrcode", secret):
+				self.assertNotIn(secret_part, text)
+		# No ticket was made, and no tokens.
+		self.assertEqual(len(frappe.cache.get_keys("gx_login_code")), tickets_before)
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+
 	def test_enrolled_editor_gets_no_email(self):
 		frappe.twofactor.get_otpsecret_for_(self.email)
 		frappe.twofactor.set_default(self.email + "_otplogin", 1)
@@ -194,8 +224,28 @@ class TestLoginCode(IntegrationTestCase):
 		ticket = self._ticket()
 		for _ in range(5):
 			self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
+		self.assertIsNone(frappe.cache.get_value(_ticket_key(ticket), use_local_cache=False))
+		self.assertEqual(frappe.cache.exists(_counter_key(ticket)), 0)  # neither key is left
 		result = self._send_code(ticket, _code(self.email))
 		self._assert_error(result, 401, "code_expired", EXPIRED_MESSAGE)
+
+	def test_tries_are_counted_before_the_code_is_checked(self):
+		# Five tries already counted (in flight at once, say) while the ticket still exists: a sixth
+		# isn't checked at all, even with the right code.
+		ticket = self._ticket()
+		frappe.cache.incrby(_counter_key(ticket), 5)
+		result = self._send_code(ticket, _code(self.email))
+		self._assert_error(result, 401, "code_expired", EXPIRED_MESSAGE)
+		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+
+	def test_a_lost_counter_ends_the_ticket(self):
+		# The ticket ended between reading it and counting the try: counting made a new counter with
+		# no expiry, which must not live on (or count from zero again).
+		ticket = self._ticket()
+		frappe.cache.delete(_counter_key(ticket))
+		self._assert_error(self._send_code(ticket, _code(self.email)), 401, "code_expired", EXPIRED_MESSAGE)
+		self.assertEqual(frappe.cache.exists(_counter_key(ticket)), 0)
+		self.assertIsNone(frappe.cache.get_value(_ticket_key(ticket), use_local_cache=False))
 
 	def test_ticket_is_single_use(self):
 		ticket = self._ticket()
@@ -211,9 +261,12 @@ class TestLoginCode(IntegrationTestCase):
 		ticket = self._ticket()
 		key = _ticket_key(ticket)
 		self.assertIsNone(frappe.cache.get_value("gx_login_code:" + ticket))  # stored as its hash only
-		self.assertEqual(frappe.cache.get_value(key), {"user": self.email, "attempts": 0})
+		self.assertEqual(frappe.cache.get_value(key), {"user": self.email})
 		self.assertAlmostEqual(frappe.cache.ttl(frappe.cache.make_key(key)), 600, delta=10)
+		self.assertEqual(frappe.cache.get(_counter_key(ticket)), b"0")
+		self.assertAlmostEqual(frappe.cache.ttl(_counter_key(ticket)), 600, delta=10)
 		frappe.cache.delete_value(key)  # what Redis does after 600 s
+		frappe.cache.delete(_counter_key(ticket))
 		self._assert_error(self._send_code(ticket, _code(self.email)), 401, "code_expired", EXPIRED_MESSAGE)
 
 	def test_disabled_or_switched_off_between_steps(self):
@@ -234,8 +287,8 @@ class TestLoginCode(IntegrationTestCase):
 			status, body = self._send_code(ticket, code)
 			self.assertEqual(status, 422, (code, _shown(body)))
 			self.assertIn("code", body["error"]["fields"], code)
-		# A malformed code never uses up an attempt.
-		self.assertEqual(frappe.cache.get_value(_ticket_key(ticket))["attempts"], 0)
+		# A malformed code never uses up a try.
+		self.assertEqual(frappe.cache.get(_counter_key(ticket)), b"0")
 		self.assertEqual(self._send_code(ticket, _code(self.email))[0], 200)
 
 	# ---------------------------------------------------------------- go-live
