@@ -8,7 +8,7 @@ Payment Entry are real ERPNext documents.
 import json
 import unittest
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -19,6 +19,7 @@ from growthx_core import accounts, support
 from growthx_core.api.v1 import _core, billing
 from growthx_core.api.v1 import customer as customer_api
 from growthx_core.billing import billing_details, closing, payments, payu, tax_invoice
+from growthx_core.billing.payu import start_attempt as real_start_attempt  # setUp mocks payu.start_attempt
 from growthx_core.provisioning import press, runner
 from growthx_core.setup import seed
 from growthx_core.tests import test_locks
@@ -288,10 +289,10 @@ class TestCheckoutPayU(IntegrationTestCase):
 	def _customer(self, email, company):
 		return make_customer(email, company)
 
-	def _checkout(self, user=None, **data):
+	def _checkout(self, user=None, real_rollback=False, **data):
 		frappe.set_user(user or self.user)
 		try:
-			return _call(billing.create_checkout, {"planId": PLAN, **data})
+			return _call(billing.create_checkout, {"planId": PLAN, **data}, real_rollback=real_rollback)
 		finally:
 			frappe.set_user("Administrator")
 
@@ -461,6 +462,56 @@ class TestCheckoutPayU(IntegrationTestCase):
 			status, body = self._checkout()
 		self.assertEqual((status, body["error"]["code"]), (409, "payment_in_progress"), body)
 		self.assertEqual(payu.start_attempt.call_count, attempts)
+
+	def test_a_payment_request_left_a_draft_by_a_failed_checkout_is_submitted_on_the_next(self):
+		"""A checkout that fails after frappe_payu's commit (here PayU refuses the attempt) is rolled back to
+		that commit: its Payment Request stays a draft without a PayU link, and the checkout doesn't record it.
+		ERPNext's make_payment_request hands that draft back unsubmitted, so the next checkout submits it and
+		pays with it, rather than answer 503 until someone deletes the draft by hand."""
+		from erpnext.accounts.doctype.payment_request.payment_request import PaymentRequest
+
+		# here, not at the top: test_brand_payu imports this module
+		from growthx_core.tests.test_brand_payu import TOKEN, fake_payu
+
+		link = frappe.utils.get_url(f"/payu_checkout?token={TOKEN}")
+
+		def payu_link(pr):
+			# frappe_payu, asked for the link in before_submit: create_request_log commits, then the link is set
+			frappe.db.commit()
+			pr.payment_url = link
+
+		with (
+			fake_payu() as gateway,
+			patch.object(payu, "start_attempt", real_start_attempt),
+			patch.object(PaymentRequest, "set_payment_request_url", payu_link),
+		):
+			gateway.start_payment.side_effect = frappe.ValidationError("PayU refused the attempt")
+			status, body = self._checkout(real_rollback=True)
+			self.assertEqual((status, body["error"]["code"]), (503, "payment_unavailable"), body)
+			row = frappe.db.get_value(
+				"GX Checkout",
+				{"account": self.account, "status": "pending"},
+				["name", "sales_invoice", "payment_request"],
+				as_dict=True,
+			)
+			invoice = {"reference_doctype": "Sales Invoice", "reference_name": row.sales_invoice}
+			draft = frappe.db.get_value(
+				"Payment Request", invoice, ["name", "docstatus", "payment_url"], as_dict=True
+			)
+			self.assertIsNone(row.payment_request)
+			self.assertEqual((draft.docstatus, draft.payment_url), (0, None))
+
+			gateway.start_payment.side_effect = None
+			gateway.reset_mock()
+			status, body = self._checkout(real_rollback=True)
+
+		self.assertEqual(status, 201, body)
+		self.assertEqual(body["reference"], row.name)
+		self.assertEqual(frappe.db.get_value("GX Checkout", row.name, "payment_request"), draft.name)
+		pr = frappe.db.get_value("Payment Request", draft.name, ["docstatus", "status", "payment_url"])
+		self.assertEqual(tuple(pr), (1, "Requested", link))
+		self.assertEqual(frappe.db.count("Payment Request", {**invoice, "docstatus": ("!=", 2)}), 1)
+		self.assertEqual(gateway.mock_calls, [call.start_payment(TOKEN)])
 
 	def test_replacing_a_checkout_cancels_a_payment_request_made_in_the_desk(self):
 		"""A Payment Request the checkout doesn't know about (made for its invoice in the desk) is found
