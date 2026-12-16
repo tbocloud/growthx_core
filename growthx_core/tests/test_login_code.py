@@ -225,7 +225,7 @@ class TestLoginCode(IntegrationTestCase):
 		for _ in range(5):
 			self._assert_error(self._send_code(ticket, _wrong_code(self.email)), 401, "invalid_code")
 		self.assertIsNone(frappe.cache.get_value(_ticket_key(ticket), use_local_cache=False))
-		self.assertEqual(frappe.cache.exists(_counter_key(ticket)), 0)  # neither key is left
+		self.assertIsNone(frappe.cache.get(_counter_key(ticket)))  # neither key is left
 		result = self._send_code(ticket, _code(self.email))
 		self._assert_error(result, 401, "code_expired", EXPIRED_MESSAGE)
 
@@ -244,7 +244,7 @@ class TestLoginCode(IntegrationTestCase):
 		ticket = self._ticket()
 		frappe.cache.delete(_counter_key(ticket))
 		self._assert_error(self._send_code(ticket, _code(self.email)), 401, "code_expired", EXPIRED_MESSAGE)
-		self.assertEqual(frappe.cache.exists(_counter_key(ticket)), 0)
+		self.assertIsNone(frappe.cache.get(_counter_key(ticket)))
 		self.assertIsNone(frappe.cache.get_value(_ticket_key(ticket), use_local_cache=False))
 
 	def test_ticket_is_single_use(self):
@@ -280,6 +280,18 @@ class TestLoginCode(IntegrationTestCase):
 			result = self._send_code(ticket, _code(self.email))
 		self._assert_error(result, 401, "code_expired", EXPIRED_MESSAGE)
 		self.assertEqual(frappe.db.count("GX Auth Token", {"user": self.email}), 0)
+
+	def test_refused_recheck_leaves_the_editor_unenrolled(self):
+		# `<user>_otplogin` is desk's too: a right code that ends in code_expired (portal sign-in switched
+		# off since the password step) must not mark the app as set up.
+		ticket = self._ticket()
+		with patch.dict(frappe.conf, {"growthx_content_portal_login": 0}):
+			result = self._send_code(ticket, _code(self.email))
+		self._assert_error(result, 401, "code_expired", EXPIRED_MESSAGE)
+		self.assertFalse(frappe.twofactor.get_default(self.email + "_otplogin"))
+		self.assertFalse(
+			frappe.db.exists("DefaultValue", {"parent": "__2fa", "defkey": self.email + "_otplogin"})
+		)
 
 	def test_malformed_code(self):
 		ticket = self._ticket()
