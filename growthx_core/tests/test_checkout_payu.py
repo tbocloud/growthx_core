@@ -496,22 +496,18 @@ class TestCheckoutPayU(IntegrationTestCase):
 		finally:
 			frappe.set_user("Administrator")
 
-	def test_deleting_the_account_cancels_its_open_checkout_first(self):
-		"""No payment can land on a closed account: its unpaid checkout and invoice are cancelled."""
-		_, body = self._checkout()
+	def _not_closed(self, body, res):
+		"""Accounts are closed by the team (Arun, 16 Dec 2026): the customer's request is 409 needs_support and
+		closes nothing (the open checkout and its invoice stay, the account isn't churned, the user can still
+		sign in)."""
+		self.assertEqual(
+			(res["error"]["code"], res["error"]["message"]),
+			("needs_support", customer_api.CLOSE_REQUEST_MESSAGE),
+			res,
+		)
 		row = self._checkout_docs(body["reference"])
-		writes = frappe.db.transaction_writes
-		with test_locks.lock_spy(customer_api) as calls:
-			status, res = self._delete_account()
-		self.assertEqual(status, 200, res)
-		self.assertEqual(calls, [(self.account, writes)])  # locked before any write
-		self.assertEqual(frappe.db.get_value("GX Checkout", body["reference"], "status"), "cancelled")
-		self.assertEqual(frappe.db.get_value("Sales Invoice", row.sales_invoice, "docstatus"), 2)
-		self.assertEqual(frappe.db.get_value("GX Account", self.account, "status"), "churned")
-
-	def _not_deleted(self, body, res, code):
-		self.assertEqual(res["error"]["code"], code, res)
 		self.assertEqual(frappe.db.get_value("GX Checkout", body["reference"], "status"), "pending")
+		self.assertEqual(frappe.db.get_value("Sales Invoice", row.sales_invoice, "docstatus"), 1)
 		self.assertTrue(frappe.db.get_value("User", self.user, "enabled"))
 		self.assertNotEqual(frappe.db.get_value("GX Account", self.account, "status"), "churned")
 
@@ -522,16 +518,11 @@ class TestCheckoutPayU(IntegrationTestCase):
 			"details",
 		)
 
-	def _support_errors(self) -> int:
-		"""This test's Error Logs for the account's refused closure. Error Log is MyISAM (a rollback keeps
-		its rows) and account names come round again after a rollback: older rows are left out."""
+	def _account_errors(self) -> int:
+		"""This test's Error Logs on the account. Error Log is MyISAM (a rollback keeps its rows) and account
+		names come round again after a rollback: older rows are left out."""
 		return frappe.db.count(
-			"Error Log",
-			{
-				"method": f"GrowthX: account {self.account} can't be closed without support",
-				"reference_name": self.account,
-				"creation": (">=", self.started),
-			},
+			"Error Log", {"reference_name": self.account, "creation": (">=", self.started)}
 		)
 
 	def _support_tickets(self) -> list:
@@ -551,165 +542,64 @@ class TestCheckoutPayU(IntegrationTestCase):
 			order_by="creation asc, name asc",
 		)
 
-	def _assert_nothing_internal(self, message: str, *names: str):
-		"""The customer's message names no checkout, invoice or Payment Request, and no gateway or ERPNext
-		detail: those are for the team (the internal note, the Error Log, the audit line)."""
-		for text in (*names, "PayU", "ERPNext", "Traceback", "checkout", "Payment Request", "ACC-"):
-			self.assertNotIn(text, message)
-
-	def _cancelled_then(self, error):
-		"""A cancel_open_checkouts that cancels the account's open checkouts, as the real one does, then
-		raises `error` (as for a later product, or ERPNext at the end): the request's rollback must undo the
-		cancel."""
-
-		def cancel(account, product):
-			for name in frappe.get_all(
-				"GX Checkout", {"account": account, "status": "pending"}, pluck="name"
-			):
-				frappe.db.set_value("GX Checkout", name, "status", "cancelled")
-			raise error
-
-		return cancel
-
-	def test_an_account_waits_for_a_payment_still_on_payus_page(self):
-		"""A Queued attempt under 30 minutes old is a matter of minutes: try again (no support line)."""
+	def test_asking_to_close_the_account_opens_a_ticket_and_closes_nothing(self):
+		"""A customer's request to close their account is the normal path to the team, not a failure: a
+		high-priority billing ticket, emailed to support@ and kept through the error response's rollback, an
+		audit line, and no Error Log. Nothing is cancelled, even an open checkout."""
 		_, body = self._checkout()
-		self._payu_records(self._with_payment_request(body), "PAYUdelete0", "Queued")
-		status, res = self._delete_account()
-		self.assertEqual(status, 409)
-		self._not_deleted(body, res, "payment_in_progress")
-		self.assertIsNone(self._support_line())
-		self.assertEqual(self._support_tickets(), [])
-
-	def test_an_authorized_payment_needs_support_before_deleting(self):
-		"""PayU has the money and frappe_payu keeps trying to apply it: "try again" could go on for ever."""
-		_, body = self._checkout()
-		pr = self._with_payment_request(body)
-		self._payu_records(pr, "PAYUdelete1", "Authorized")
-		status, res = self._delete_account()
-		self.assertEqual(status, 409)
-		self._not_deleted(body, res, "needs_support")
-		self.assertIn(f"PayU has authorized a payment on Payment Request {pr}", self._support_line())
-		self.assertEqual(self._support_errors(), 1)
-
-	def test_a_deletion_that_needs_support_opens_one_ticket(self):
-		"""The customer is told "Our team has been told": a high-priority billing ticket, emailed to support@
-		and kept through the error response's rollback. Trying again while it is open opens no other."""
-		_, body = self._checkout()
-		pr = self._with_payment_request(body)
-		self._payu_records(pr, "PAYUdelete2", "Authorized")
-		status, res = self._delete_account()
-		self.assertEqual(status, 409)
-		self._not_deleted(body, res, "needs_support")
-		tickets = self._support_tickets()
-		self.assertEqual(len(tickets), 1, tickets)
-		ticket = tickets[0]
+		writes = frappe.db.transaction_writes
+		with (
+			test_locks.lock_spy(customer_api) as calls,
+			patch.object(payu, "cancel_open_checkouts") as cancel,
+			patch.object(runner, "archive") as archive,
+			patch.object(customer_api.tokens, "revoke_all") as revoke_all,
+		):
+			status, res = self._delete_account()
+		self.assertEqual(status, 409, res)
+		self.assertEqual(calls, [(self.account, writes)])  # locked before any write
+		self._not_closed(body, res)
+		for closing in (cancel, archive, revoke_all):
+			closing.assert_not_called()
+		[ticket] = self._support_tickets()
 		self.assertEqual(
 			(ticket.category, ticket.priority, ticket.status, ticket.customer_user),
 			("billing", "high", "open", self.user),
 		)
-		row = self._checkout_docs(body["reference"])
-		[message] = self._ticket_messages(ticket.name, internal=0)
-		self._assert_nothing_internal(message, pr, row.sales_invoice, body["reference"])
-		self.assertIn("Our team will contact you", message)
-		[note] = self._ticket_messages(ticket.name, internal=1)
-		self.assertIn(f"PayU has authorized a payment on Payment Request {pr}", note)
+		self.assertEqual(
+			self._ticket_messages(ticket.name, internal=0), [customer_api.DELETION_TICKET_MESSAGE]
+		)
+		self.assertEqual(self._ticket_messages(ticket.name, internal=1), [customer_api.CLOSE_REQUEST_NOTE])
 		mail = self.sendmail.call_args.kwargs
 		self.assertEqual(
 			(mail["recipients"], mail["reference_name"]), ([support.support_inbox()], ticket.name)
 		)
-		self.assertIn(ticket.name, self._support_line())
+		self.assertEqual(
+			self._support_line(), f"The customer asked to close their account (ticket {ticket.name})"
+		)
+		self.assertEqual(self._account_errors(), 0)
+
+	def test_asking_again_adds_a_note_to_the_same_ticket(self):
+		"""While the ticket is open, asking again opens no other and emails no one: the team sees a note on
+		the same ticket. A closed ticket isn't reused."""
+		_, body = self._checkout()
+		self._delete_account()
+		[ticket] = self._support_tickets()
 
 		status, res = self._delete_account()
-		self.assertEqual(status, 409)
-		self._not_deleted(body, res, "needs_support")
+		self.assertEqual(status, 409, res)
+		self._not_closed(body, res)
 		self.assertEqual([t.name for t in self._support_tickets()], [ticket.name])
 		self.sendmail.assert_not_called()
-		self.assertEqual(self._support_errors(), 2)  # each attempt is logged
-		notes = self._ticket_messages(ticket.name, internal=1)
-		self.assertEqual(len(notes), 2, notes)  # the team sees the second attempt on the same ticket
-		self.assertIn(f"Payment Request {pr}", notes[1])
+		self.assertEqual(
+			self._ticket_messages(ticket.name, internal=1),
+			[customer_api.CLOSE_REQUEST_NOTE, customer_api.CLOSE_REQUEST_AGAIN_NOTE],
+		)
 		self.assertEqual(len(self._ticket_messages(ticket.name, internal=0)), 1)
+		self.assertEqual(self._account_errors(), 0)
 
 		frappe.db.set_value("GX Support Ticket", ticket.name, "status", "closed")
 		self._delete_account()
-		self.assertEqual(len(self._support_tickets()), 2)  # a closed one isn't reused
-
-	def test_a_part_paid_invoice_needs_support_before_deleting(self):
-		_, body = self._checkout()
-		invoice = self._checkout_docs(body["reference"]).sales_invoice
-		self._pay(invoice, amount=50000)
-		status, res = self._delete_account()
-		self.assertEqual(status, 409)
-		self._not_deleted(body, res, "needs_support")
-		self.assertIn(f"invoice {invoice} is part-paid", self._support_line())
-		self.assertEqual(len(self._support_tickets()), 1)
-
-	def test_an_invoice_erpnext_wont_cancel_needs_support(self):
-		"""e.g. a closed accounting period or frozen accounts: not ERPNext's raw 422 to the customer. What was
-		cancelled before the refusal is rolled back; the traceback goes to the Error Log, not the ticket."""
-		_, body = self._checkout()
-		refused = frappe.ValidationError("Cannot cancel: the accounting period is closed")
-		with patch.object(payu, "cancel_open_checkouts", side_effect=self._cancelled_then(refused)):
-			status, res = self._delete_account()
-		self.assertEqual(status, 409)
-		self._not_deleted(body, res, "needs_support")
-		self.assertIn("ERPNext refused to cancel the open checkout", self._support_line())
-		self.assertIn("accounting period is closed", self._support_line())
-		self.assertEqual(self._support_errors(), 1)
-		ticket = self._support_tickets()[0].name
-		[message] = self._ticket_messages(ticket, internal=0)
-		self._assert_nothing_internal(message, "accounting period", body["reference"])
-		[note] = self._ticket_messages(ticket, internal=1)
-		self.assertIn("accounting period is closed", note)
-		self.assertNotIn("Traceback", note)  # the traceback is in the Error Log
-
-	def _clash_while_deleting(self, error, where="cancel"):
-		"""Cancelling (or, `where="lock"`, locking the account) clashed with a payment being applied or the
-		renewal job, which clears in minutes: 409 payment_in_progress, what was cancelled first is rolled back,
-		and no support line or ticket. A deferred Error Log (it survives the rollback) shows a clash that keeps
-		coming back."""
-		_, body = self._checkout()
-		if where == "lock":
-			clash = patch.object(customer_api, "lock_account", side_effect=error)
-		else:
-			clash = patch.object(payu, "cancel_open_checkouts", side_effect=self._cancelled_then(error))
-		with clash, patch.object(frappe, "log_error") as log_error:
-			status, res = self._delete_account()
-		self.assertEqual(status, 409, res)
-		self._not_deleted(body, res, "payment_in_progress")
-		self.assertIsNone(self._support_line())
-		self.assertEqual(self._support_tickets(), [])
-		log_error.assert_called_once()
-		logged = log_error.call_args.kwargs
-		self.assertEqual(
-			(logged["title"], logged["reference_name"], logged["defer_insert"]),
-			(f"GrowthX: account {self.account} not closed: {type(error).__name__}", self.account, True),
-		)
-		self.assertIn(type(error).__name__, logged["message"])  # the traceback
-
-	def test_deleting_the_account_in_a_clash_with_a_payment_is_payment_in_progress(self):
-		self._clash_while_deleting(frappe.QueryDeadlockError("Deadlock found when trying to get lock"))
-
-	def test_a_document_changed_while_deleting_is_payment_in_progress(self):
-		"""The invoice or Payment Request was saved by a payment meanwhile (TimestampMismatchError, a
-		ValidationError): not something the team must look at."""
-		self._clash_while_deleting(
-			frappe.TimestampMismatchError("Document has been modified after you have opened it")
-		)
-
-	def test_a_document_locked_while_deleting_is_payment_in_progress(self):
-		self._clash_while_deleting(
-			frappe.DocumentLockedError("This document is currently locked and queued for execution")
-		)
-
-	def test_a_lock_wait_timeout_while_deleting_is_payment_in_progress(self):
-		"""innodb_lock_wait_timeout ran out (frappe.QueryTimeoutError): the renewal job holds the account lock
-		through its Press calls, or a payment holds a row. Try again, not a 500."""
-		timeout = frappe.QueryTimeoutError("Lock wait timeout exceeded; try restarting transaction")
-		for where in ("lock", "cancel"):
-			with self.subTest(where):
-				self._clash_while_deleting(timeout, where)
+		self.assertEqual(len(self._support_tickets()), 2)
 
 	def test_status_follows_the_payment_and_is_private(self):
 		_, body = self._checkout()

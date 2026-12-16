@@ -1533,27 +1533,18 @@ paths:
   /growthx_core.api.v1.customer.delete_account:
     post:
       tags: [customer]
-      summary: Close the account (delete it)
+      summary: Ask to close the account (our support team closes it)
       description: |
-        Cancels the account's open checkouts (their unpaid invoices too) and subscriptions, archives its sites
-        (Press backs each one up before deleting it) and blocks signing in; every session is revoked. Paid tax
-        invoices are kept — GST keeps them, and they carry the customer's name. `422 validation_failed` with
-        `fields.confirm` when the typed confirmation isn't the account's email address. On a 409 the account
-        isn't closed: none of the deletion is kept (its checkouts, subscriptions, sites and sign-in are as
-        they were).
-        - `payment_in_progress`: an online payment may still go through in minutes (a PayU attempt Queued
-          under 30 minutes old), or the request clashed with a payment being applied or the renewal job (a
-          deadlock, a lock wait that timed out, or an invoice or Payment Request the payment changed or locked
-          meanwhile). Only an Error Log is written (so a clash that keeps coming back shows). Try again in a
-          few minutes.
-        - `needs_support`: someone at GrowthX must look first: an open invoice is part-paid, PayU has
-          authorized a payment that isn't applied yet, or ERPNext refused to cancel an open invoice (a
-          closed accounting period, frozen accounts). Core records it: a high-priority `billing` support
-          ticket "Close my account" on the account (support@ is emailed; while one is open, trying again
-          opens no other and adds a note to it), a line in the account's history in Admin
-          (`delete_needs_support`, naming the ticket) and an Error Log. The ticket shows in the customer's own
-          tickets with a generic message ("a payment or invoice needs our attention"); the reason is in an
-          internal note only the team sees. Tell the customer the team will contact them.
+        Accounts are closed by our support team only: this records the customer's request and closes nothing.
+        No checkout or subscription is cancelled, no site is archived, and the customer stays signed in.
+        `422 validation_failed` with `fields.confirm` when the typed confirmation isn't the account's email
+        address. Otherwise every account, of either brand, gets 409:
+        - `needs_support`, with the message "Accounts are closed by our support team. We've let them know,
+          and they'll contact you." Core records the request: a high-priority `billing` support ticket "Close
+          my account" on the account (support@ is emailed; while one is open, asking again opens no other and
+          adds a note to it) and a line in the account's history in Admin (`delete_needs_support`, naming the
+          ticket). The ticket shows in the customer's own tickets; the team's note is internal. No Error Log:
+          a request is the normal path. The team closes the account.
         - `idempotency_conflict`: the Idempotency-Key was used with a different body. Nothing is recorded.
       operationId: deleteCustomerAccount
       x-phase: 2
@@ -1574,7 +1565,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "409":
-          description: "`payment_in_progress` (try again in a few minutes), `needs_support` (the team must look first: a support ticket, an audit line and an Error Log are recorded; see above) or `idempotency_conflict`; the account isn't closed"
+          description: "`needs_support` (always: the request is recorded as a support ticket and an audit line; see above) or `idempotency_conflict`; the account isn't closed"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }

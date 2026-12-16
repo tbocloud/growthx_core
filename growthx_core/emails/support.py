@@ -71,13 +71,12 @@ def support_new_ticket(
 	account_closure: bool = False,
 ) -> Email:
 	"""support-new-ticket: the team's alert for a ticket a customer opened. account_closure: Core opened it,
-	as the "Close my account" ticket, because it couldn't close the account; the message is then the text the
-	customer was shown, so it is left out."""
+	as the "Close my account" ticket, because the customer asked to close their account and accounts are
+	closed by the team; the message is then the text the customer was shown, so it is left out."""
 	if account_closure:
 		intro = (
-			f"{account_name} asked to close their account, and Core couldn't do it automatically because a payment"
-			" or invoice needs attention. Core opened this ticket for the team. The reason is in the ticket's"
-			" internal note and in the Error Log.",
+			f"{account_name} asked to close their account. Accounts are closed by our team, not by the customer,"
+			" so Core opened this ticket for the team. Notes for the team are in the ticket's internal note.",
 			"The customer was told that our team will contact them.",
 		)
 	else:

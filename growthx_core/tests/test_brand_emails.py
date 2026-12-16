@@ -513,13 +513,10 @@ class BrandEmailCase(IntegrationTestCase):
 		return self._sent()
 
 	def _account_closure_ticket(self, user, account):
-		"""(ticket, the new-ticket alert) of the ticket Core opens when it can't close the account."""
+		"""(ticket, the new-ticket alert) of the ticket Core opens when the customer asks to close the account."""
 		self.sendmail.reset_mock()
-		ticket = customer_api._deletion_ticket(
-			frappe.get_doc("GX Account", account.name),
-			"PayU has authorized a payment",
-			f"GrowthX: account {account.name} can't be closed without support",
-		)
+		tbo = brands.account_brand(account.name) == "tbo"
+		ticket = customer_api._closure_ticket(frappe.get_doc("GX Account", account.name), tbo)
 		return frappe.get_doc("GX Support Ticket", ticket), self._sent()
 
 	# ------------------------------------------------------------ assertions
@@ -735,8 +732,8 @@ class TestGrowthXEmailsUnchanged(BrandEmailCase):
 		self.assertEqual(kwargs["reference_name"], ticket.name)
 
 	def test_growthx_email_account_closure_ticket_golden(self):
-		"""The ticket Core opens when it can't close an account: the deck's team-facing text, no Message row
-		(the message is the customer-facing text)."""
+		"""The ticket Core opens when a customer asks to close their account (accounts are closed by the team):
+		the deck's team-facing text, no Message row (the message is the customer-facing text)."""
 		ticket, kwargs = self._account_closure_ticket(self.user, self.account)
 		self.assertEqual(ticket.subject, customer_api.DELETION_TICKET_SUBJECT)
 		expected = gx_new_ticket(ticket.name, self.email)
@@ -744,9 +741,8 @@ class TestGrowthXEmailsUnchanged(BrandEmailCase):
 			subject=f"New ticket [{ticket.name}] Close my account",
 			title="Close my account",
 			intro=[
-				f"{COMPANY} asked to close their account, and Core couldn't do it automatically because a payment"
-				" or invoice needs attention. Core opened this ticket for the team. The reason is in the ticket's"
-				" internal note and in the Error Log.",
+				f"{COMPANY} asked to close their account. Accounts are closed by our team, not by the customer, so"
+				" Core opened this ticket for the team. Notes for the team are in the ticket's internal note.",
 				"The customer was told that our team will contact them.",
 			],
 			details=[
@@ -1514,7 +1510,7 @@ class TestSupportEmailBuilders(BuilderCase):
 		}
 		self.assertDeck(email, expected)
 
-		# The ticket Core opens when it can't close an account (copy deck variant): no Message row.
+		# The ticket Core opens when a customer asks to close their account (copy deck variant): no Message row.
 		email = support_emails.support_new_ticket(
 			"growthx",
 			ticket_id=TICKET,
@@ -1530,9 +1526,9 @@ class TestSupportEmailBuilders(BuilderCase):
 			subject=f"New ticket [{TICKET}] Close my account",
 			title="Close my account",
 			intro=[
-				"Nair Textiles Pvt Ltd asked to close their account, and Core couldn't do it automatically because a"
-				" payment or invoice needs attention. Core opened this ticket for the team. The reason is in the"
-				" ticket's internal note and in the Error Log.",
+				"Nair Textiles Pvt Ltd asked to close their account. Accounts are closed by our team, not by the"
+				" customer, so Core opened this ticket for the team. Notes for the team are in the ticket's internal"
+				" note.",
 				"The customer was told that our team will contact them.",
 			],
 			details=[

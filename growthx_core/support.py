@@ -71,8 +71,8 @@ def _add_message(ticket, body: str, author: str, *, staff: bool, internal: bool 
 def create_ticket(
 	*, account, user, subject, body, category, priority, tenant=None, ip_address=None, account_closure=False
 ):
-	"""account_closure: Core opens the ticket for the customer because it couldn't close their account
-	(api/v1/customer.py); the team's alert then says so."""
+	"""account_closure: Core opens the ticket for the customer when they ask to close their account
+	(api/v1/customer.py, accounts are closed by the team); the team's alert then says so."""
 	ticket = frappe.get_doc(
 		{
 			"doctype": "GX Support Ticket",
@@ -218,7 +218,7 @@ def _brand(ticket) -> str:
 
 @_best_effort
 def email_new_ticket(ticket, message, *, account_closure: bool = False):
-	"""support-new-ticket. account_closure: Core opened the ticket because it couldn't close the account."""
+	"""support-new-ticket. account_closure: Core opened the ticket because the customer asked to close the account."""
 	email = frappe.db.get_value("User", ticket.customer_user, "email")
 	_send(
 		ticket,
