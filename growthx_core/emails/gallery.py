@@ -59,7 +59,7 @@ def _cases():
 
 def build(out: str) -> str:
 	"""Write the gallery into `out`: one page per sample per brand, exactly the HTML Frappe would send but with
-	the images as files beside it (src instead of embed), the five images, and index.html. Returns index.html's
+	the images as files beside it (src instead of embed), the brands' images (layout.images), and index.html. Returns index.html's
 	path."""
 	load()
 	os.makedirs(out, exist_ok=True)

@@ -285,7 +285,7 @@ class TestBrandPayU(IntegrationTestCase):
 
 	def assertReceipt(self, result: dict, brand: str, invoice: str):
 		"""The hook supplies the whole receipt for the invoice in the brand's layout: its subject, the HTML with
-		the brand's three images (each named in an embed=, which is how Frappe matches an inline image), and
+		the brand's images (each named in an embed=, which is how Frappe matches an inline image), and
 		replies to the brand's support inbox. tbo also keeps today's Team Back Office keys; growthx sets no
 		sender (the default outgoing Email Account) and no print format (the attachment as today)."""
 		self.assertEqual(set(result), EMAIL_KEYS | (set(TBO_RECEIPT) if brand == "tbo" else set()))
@@ -321,7 +321,8 @@ class TestBrandPayU(IntegrationTestCase):
 		for where, content in contents.items():
 			self.assertNotIn("growthx", content.lower(), where)
 			self.assertNotIn("tbogrowthx", content.lower(), where)
-		self.assertEqual(set(re.findall(r'\balt="([^"]*)"', html)), {"Team Back Office", ""})
+		social = {text for field, text in brands.SOCIAL_LINKS if brands.settings("tbo")[field]}  # icon alts
+		self.assertEqual(set(re.findall(r'\balt="([^"]*)"', html)), {"Team Back Office", "", *social})
 		hrefs = re.findall(r'href="([^"]*)"', html)
 		self.assertIn(f"{PORTAL}/customer/invoices", hrefs)
 		for href in hrefs:

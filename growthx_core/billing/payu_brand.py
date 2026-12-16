@@ -3,8 +3,8 @@
 frappe_payu mails the customer a receipt when a payment completes (with the invoice attached, if PayU Settings
 say so). It calls confirmation_overrides() first. For a payment on a Core Sales Invoice (the reference of the
 attempt's Payment Request), Core supplies the whole email, the copy deck's payu-payment-receipt: `subject`,
-`message_html` (layout.render of emails.billing.payu_payment_receipt) and `inline_images` (the layout's three
-images), with replies to the brand's support inbox. frappe_payu sends that HTML as it is (raw_html, no frame)
+`message_html` (layout.render of emails.billing.payu_payment_receipt) and `inline_images` (the layout's
+images, layout.images), with replies to the brand's support inbox. frappe_payu sends that HTML as it is (raw_html, no frame)
 and still attaches the invoice itself.
 
 The brand is the invoice's, fixed when it was issued (its stored gx_brand, tax_invoice.issued_brand), never the

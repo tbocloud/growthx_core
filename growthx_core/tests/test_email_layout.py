@@ -1,4 +1,4 @@
-"""The shared email layout (emails/layout.py): its parts in order, escaping of every value, the three images
+"""The shared email layout (emails/layout.py): its parts in order, escaping of every value, the images
 carried inline (sent now or queued), Reply-To, the date and name formats (emails/formats.py), and the preview
 gallery (emails/gallery.py), whose registry check covers every email builder that registers a sample.
 
@@ -9,6 +9,7 @@ import dataclasses
 import email as email_lib
 import os
 import re
+import struct
 import tempfile
 from datetime import date, datetime
 from email import policy
@@ -47,7 +48,19 @@ IMAGE_NAMES = {
 	"gx-email-logo-growthx-white.png",
 	"gx-email-logo-tbo.png",
 	"gx-email-logo-tbo-white.png",
+	# the footer's social icon buttons, for a brand whose link is set (tbo)
+	"gx-email-social-facebook.png",
+	"gx-email-social-instagram.png",
+	"gx-email-social-linkedin.png",
 }
+SOCIAL_ALTS = {"Facebook", "Instagram", "LinkedIn"}
+
+
+def _images_used() -> set[str]:
+	"""Every image an email of either brand carries (layout.images): the gallery copies exactly these."""
+	return {f["filename"] for brand in brands.BRANDS for f in layout.images(brand)}
+
+
 # Global Constraints: tone -> ((label text, label background), details tint, details bar)
 TONE_COLOURS = {
 	"success": (("#1f8f5f", "#e3f4ec"), "#e4f1f5", "#17667f"),
@@ -331,7 +344,8 @@ class TestEmailLayout(LayoutCase):
 		for brand in brands.BRANDS:
 			html = layout.render(brand, _demo())
 			tags = IMG.findall(html)
-			self.assertEqual(len(tags), 3, brand)
+			social = [field for field, _ in brands.SOCIAL_LINKS if brands.settings(brand)[field]]
+			self.assertEqual(len(tags), 3 + len(social), brand)  # logo, banner, footer logo, social icons
 			embeds = []
 			for tag in tags:
 				found = re.search(r'\bembed="(gx-email-[a-z-]+\.(?:png|jpg))"', tag)
@@ -343,12 +357,14 @@ class TestEmailLayout(LayoutCase):
 			for tag in tags:
 				if "logo" in tag:
 					self.assertIn(f'alt="{display_name}"', tag)
+				elif "gx-email-social-" in tag:  # the network's name, for when images are off
+					self.assertIn(re.search(r'alt="([^"]*)"', tag).group(1), SOCIAL_ALTS)
 				else:  # the banner: decorative, teal behind it for when images are off
 					self.assertIn('alt=""', tag)
 					self.assertIn("#1e7792", tag)
 
 			files = layout.images(brand)
-			self.assertEqual(len(files), 3, brand)
+			self.assertEqual(len(files), 3 + len(social), brand)
 			self.assertEqual(sorted(f["filename"] for f in files), sorted(embeds), brand)
 			for f in files:
 				self.assertIsInstance(f["filecontent"], bytes)
@@ -478,9 +494,10 @@ class TestEmailLayout(LayoutCase):
 		return footer[start:end].strip()
 
 	def test_social_links(self):
-		"""The footer's social links (Arun, 16 Dec: Team Back Office only): one row of text links, Facebook ·
-		Instagram · LinkedIn, styled as the footer's other links. Only those set show; with none set (GrowthX)
-		there is no row at all."""
+		"""The footer's social links (Arun, 16 Dec: Team Back Office only, as icon buttons): a row of round
+		icons, Facebook, Instagram, LinkedIn, each an inline image (cid) linked to the page, alt the network's
+		name, 32 x 32. Only those set show, and images() carries exactly their icons; with none set (GrowthX)
+		there is no row and no extra image."""
 		urls = {
 			"facebook_url": "https://www.facebook.com/teambackofficeinternational",
 			"instagram_url": "https://www.instagram.com/team.backoffice/",
@@ -491,37 +508,74 @@ class TestEmailLayout(LayoutCase):
 			self.assertNotIn(field, brands.SEEDS["growthx"])
 		frappe.db.set_value("GX Brand", "tbo", urls)
 		frappe.db.set_value("GX Brand", "growthx", dict.fromkeys(urls))
+		icons = {
+			"facebook_url": ("gx-email-social-facebook.png", "Facebook"),
+			"instagram_url": ("gx-email-social-instagram.png", "Instagram"),
+			"linkedin_url": ("gx-email-social-linkedin.png", "LinkedIn"),
+		}
+		font = "-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif"
 
+		def cell(field, last=False):
+			name, alt = icons[field]
+			return (
+				f'<td style="padding:12px {"0" if last else "10px"} 0 0;"><a href="{urls[field]}" target="_blank"'
+				f' style="text-decoration:none;"><img embed="{name}" alt="{alt}" width="32" height="32" border="0"'
+				f' style="display:block;border:0;width:32px;height:32px;font-family:{font};font-size:12px;'
+				'line-height:16px;color:#ffffff;"></a></td>'
+			)
+
+		def row(*cells):
+			return (
+				'<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>'
+				+ "".join(cells)
+				+ "</tr></table>"
+			)
+
+		base = {brand: set(layout._image_names(brand)) for brand in brands.BRANDS}
 		html = layout.render("tbo", _demo())
-		style = 'target="_blank" style="color:#ffffff;text-decoration:underline;"'
 		self.assertEqual(
 			self._social_row(html),
-			'<p style="margin:8px 0 0 0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,'
-			'Arial,sans-serif;font-size:14px;line-height:20px;color:#ffffff;">'
-			f'<a href="{urls["facebook_url"]}" {style}>Facebook</a> &nbsp;&middot;&nbsp; '
-			f'<a href="{urls["instagram_url"]}" {style}>Instagram</a> &nbsp;&middot;&nbsp; '
-			f'<a href="{urls["linkedin_url"]}" {style}>LinkedIn</a></p>',
+			row(cell("facebook_url"), cell("instagram_url"), cell("linkedin_url", last=True)),
 		)
-		self.assertIn("Facebook · Instagram · LinkedIn", _lines(html))
-		# its links look like the Privacy policy / Contact us links
-		self.assertIn(f'<a href="mailto:{TBO_INBOX}" {style}>Contact us</a>', html)
+		self.assertEqual(
+			{f["filename"] for f in layout.images("tbo")},
+			base["tbo"] | {name for name, _ in icons.values()},
+		)
+		for f in layout.images("tbo"):
+			if f["filename"].startswith("gx-email-social-"):  # 64 x 64 PNGs, shown at 32 x 32
+				self.assertEqual(struct.unpack(">II", f["filecontent"][16:24]), (64, 64))
+				self.assertLess(len(f["filecontent"]), 2048)
 
 		html = layout.render("growthx", _demo())
 		self.assertEqual(self._social_row(html), "")  # no row, no empty cell or spacer
-		for text in ("Facebook", "Instagram", "LinkedIn", "facebook.com", "instagram.com", "linkedin.com"):
+		for text in (
+			"Facebook",
+			"Instagram",
+			"LinkedIn",
+			"facebook.com",
+			"instagram.com",
+			"gx-email-social-",
+		):
 			self.assertNotIn(text, html)
+		self.assertEqual(
+			[f["filename"] for f in layout.images("growthx")], list(layout._image_names("growthx"))
+		)
 
-		# Only the ones set appear, without a separator before the first.
+		# Only the ones set appear, and images() carries only their icons.
 		frappe.db.set_value("GX Brand", "tbo", {"facebook_url": "", "instagram_url": None})
-		row = self._social_row(layout.render("tbo", _demo()))
-		self.assertIn(f'<a href="{urls["linkedin_url"]}" {style}>LinkedIn</a></p>', row)
-		self.assertNotIn("&middot;", row)
-		for text in ("Facebook", "Instagram"):
-			self.assertNotIn(text, row)
+		html = layout.render("tbo", _demo())
+		self.assertEqual(self._social_row(html), row(cell("linkedin_url", last=True)))
+		self.assertEqual(
+			{f["filename"] for f in layout.images("tbo")}, base["tbo"] | {"gx-email-social-linkedin.png"}
+		)
 		frappe.db.set_value("GX Brand", "growthx", "instagram_url", "https://www.instagram.com/example/")
-		row = self._social_row(layout.render("growthx", _demo()))
-		self.assertIn('<a href="https://www.instagram.com/example/"', row)
-		self.assertNotIn("Facebook", row)
+		html = layout.render("growthx", _demo())
+		self.assertIn('<a href="https://www.instagram.com/example/"', self._social_row(html))
+		self.assertIn('alt="Instagram"', self._social_row(html))
+		self.assertEqual(
+			{f["filename"] for f in layout.images("growthx")},
+			base["growthx"] | {"gx-email-social-instagram.png"},
+		)
 
 	def test_tones(self):
 		for tone in layout.TONES:
@@ -583,7 +637,8 @@ class TestEmailLayout(LayoutCase):
 	def test_send_queued_carries_inline_images(self):
 		message = self._send_one("tbo", _demo(), now=False)
 		html, text, images = self._parts(message)
-		self.assertEqual(len(images), 3)
+		self.assertEqual(len(images), len(layout.images("tbo")))  # its social icons too
+		self.assertGreater(len(images), 3)
 		for part in images:
 			self.assertEqual(part.get_content_maintype(), "image")
 			self.assertIn(f"cid:{part['Content-ID'].strip('<>')}", html)
@@ -695,7 +750,8 @@ class TestEmailLayout(LayoutCase):
 				for email_id, (builder, growthx_only) in gallery.SAMPLES.items()
 				for brand in _brands_of(growthx_only)
 			}
-			self.assertEqual(set(os.listdir(out)), {"index.html", *pages, *IMAGE_NAMES})
+			self.assertLessEqual(_images_used(), IMAGE_NAMES)
+			self.assertEqual(set(os.listdir(out)), {"index.html", *pages, *_images_used()})
 			with open(index, encoding="utf-8") as f:
 				listing = f.read()
 			for name, (builder, brand) in pages.items():
@@ -709,7 +765,7 @@ class TestEmailLayout(LayoutCase):
 				self.assertEqual(page, sent.replace('embed="', 'src="'), name)
 				self.assertNotIn("embed=", page)
 				self.assertRegex(page, r'src="gx-email-')
-			for name in IMAGE_NAMES:
+			for name in _images_used():
 				with open(os.path.join(out, name), "rb") as f:
 					on_disk = f.read()
 				path = frappe.get_app_path("growthx_core", "public", "images", "email", name)

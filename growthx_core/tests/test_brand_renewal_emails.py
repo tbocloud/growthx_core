@@ -805,12 +805,12 @@ class TestRenewalEmailsQueued(RenewalEmailCase):
 					self.assertEqual(
 						message["From"].addresses[0].addr_spec, "noreply@renewal-test.example.com", case
 					)
-				# the layout: its label, title and footer line, with the three images inline
+				# the layout: its label, title and footer line, with the brand's images inline
 				seen = " ".join(text.split())
 				for part in (expected["label"], expected["title"], values.email_footer):
 					self.assertIn(part, html_lib.unescape(html), f"{case}: {part}")
 					self.assertIn(part, seen, f"{case}: {part}")
-				self.assertEqual(images, 3, case)
+				self.assertEqual(images, len(layout.images(brand)), case)  # tbo's social icons too
 				if brand == "tbo":
 					for content in (str(message["Subject"]), html, text):
 						self.assertNotIn("growthx", content.lower(), case)

@@ -2,7 +2,7 @@
 
 An email is an `Email`: its words and figures. `render` puts it into layout.html with the brand's logo, links and
 footer (brands.settings); `send` sends that as the whole message (Frappe's raw_html: no Frappe frame, no Email
-Account footer), with the three images carried inside it as inline parts referenced by cid:, whether the email
+Account footer), with its images (images()) carried inside it as inline parts referenced by cid:, whether the email
 is sent at once or queued.
 
 Every value is HTML-escaped. A `Markup` value is a trusted fragment built with Markup("...{}...").format(value),
@@ -83,6 +83,14 @@ _LOGOS = {  # brand -> (colour logo for the header, white logo for the footer)
 	"growthx": ("gx-email-logo-growthx.png", "gx-email-logo-growthx-white.png"),
 	"tbo": ("gx-email-logo-tbo.png", "gx-email-logo-tbo-white.png"),
 }
+# The footer's social icon buttons (Arun, 16 Dec: icon buttons, Team Back Office's links only): the network's
+# Simple Icons glyph (CC0) in white on a body-text (#07202b) circle, 64 x 64 files shown at SOCIAL_ICON_SIZE.
+SOCIAL_ICONS = {  # GX Brand field (brands.SOCIAL_LINKS) -> image
+	"facebook_url": "gx-email-social-facebook.png",
+	"instagram_url": "gx-email-social-instagram.png",
+	"linkedin_url": "gx-email-social-linkedin.png",
+}
+SOCIAL_ICON_SIZE = 32  # px
 
 
 @dataclass(frozen=True)
@@ -163,9 +171,22 @@ def _logo(name: str) -> dict:
 	return {"name": name, "width": round(width * LOGO_HEIGHT / height), "height": LOGO_HEIGHT}
 
 
+def _social(values) -> list[dict]:
+	"""The brand's social icon buttons, one for each link that is set, in brands.SOCIAL_LINKS order: image,
+	alt text (the network's name, shown with images off) and link. None for GrowthX, which has no links."""
+	return [
+		{"name": SOCIAL_ICONS[field], "alt": text, "href": values[field]}
+		for field, text in brands.SOCIAL_LINKS
+		if values[field]
+	]
+
+
 def images(brand: str) -> list[dict]:
-	"""The brand's three images, as frappe.sendmail's inline_images; layout.html names each in <img embed>."""
-	return [{"filename": name, "filecontent": _image(name)} for name in _image_names(brands.normalize(brand))]
+	"""The brand's images, as frappe.sendmail's inline_images; layout.html names each in <img embed>: the header
+	logo, the banner, the footer logo, and a social icon for each social link the brand has (none for GrowthX)."""
+	brand = brands.normalize(brand)
+	names = [*_image_names(brand), *(icon["name"] for icon in _social(brands.settings(brand)))]
+	return [{"filename": name, "filecontent": _image(name)} for name in names]
 
 
 def render(brand: str, email: Email) -> str:
@@ -179,8 +200,6 @@ def render(brand: str, email: Email) -> str:
 	footer_links = [("Privacy policy", privacy_url)] if privacy_url else []
 	if values.support_email:
 		footer_links.append(("Contact us", f"mailto:{values.support_email}"))
-	# The brand's social pages, as text links (16 Dec ruling: icons would add three inline images to every email).
-	social_links = [(text, values[field]) for field, text in brands.SOCIAL_LINKS if values[field]]
 	return _ENV.get_template("layout.html").render(
 		email=email,
 		tone=_TONE_STYLES[email.tone],
@@ -196,7 +215,8 @@ def render(brand: str, email: Email) -> str:
 		company_url=values.company_url,
 		company_label=values.company_url.removeprefix("https://").removeprefix("http://").rstrip("/"),
 		footer_links=footer_links,
-		social_links=social_links,
+		social=_social(values),  # the icons images() carries
+		social_size=SOCIAL_ICON_SIZE,
 		email_footer=values.email_footer,
 		logo=_logo(logo),
 		logo_white=_logo(logo_white),
