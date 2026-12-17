@@ -5990,8 +5990,8 @@ components:
         and their own account (`auth.me`, `auth.logout`, `auth.logout_others`, `auth.change_password`); everything
         else, including `auth.site_login` and every other admin endpoint, returns `403`, and Frappe's own API
         doesn't accept the token. A user who is also an admin gets `admin`. An account with no other GrowthX role
-        can't sign in to Core desk; one that also has another role can, with two-factor login from the same
-        authenticator secret.
+        can't sign in to Core desk, unless it is a System Manager; one that also has another role can, with
+        two-factor login from the same authenticator secret.
 
     Brand:
       type: string

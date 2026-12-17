@@ -1,5 +1,7 @@
-"""Accounts whose only GrowthX role is Content Editor (`tokens.content_editor_only`) never get a Frappe
+"""Accounts whose only GrowthX role is Content Editor never get a Frappe
 session: they work in the /content portal only, through Core's v1 API with GrowthX tokens (Arun, 17 Dec).
+A System Manager is the exception (`_portal_only`): locking one out of desk would be worse. They keep desk,
+with the role's two-factor, and sign in to the portal like any editor.
 The Content Editor role keeps desk access and two-factor: its authenticator secret is the portal's too.
 
 - `before_login` (hooks.py): Frappe's password sign-in (`/api/method/login`, the desk login page, a
@@ -49,7 +51,13 @@ def editor_only(user: str | None) -> bool:
 	if not user or user in frappe.STANDARD_USERS:
 		return False
 	name = frappe.db.get_value("User", user, "name")  # the stored name
-	return bool(name) and tokens.content_editor_only(name)
+	return bool(name) and _portal_only(name)
+
+
+def _portal_only(user: str) -> bool:
+	"""`tokens.content_editor_only`, but never a System Manager. One (cached) role lookup."""
+	roles = set(frappe.get_roles(user))
+	return tokens.CONTENT_EDITOR_ROLE in roles and not (roles & {*tokens.FULL_ROLES, "System Manager"})
 
 
 def before_login(login_manager):
@@ -108,7 +116,7 @@ def refuse_frappe_access():
 	user = frappe.session.user
 	if not user or user in frappe.STANDARD_USERS or getattr(frappe.local, "gx_token", None):
 		return
-	if tokens.content_editor_only(user) and not _logging_out():
+	if _portal_only(user) and not _logging_out():
 		raise frappe.AuthenticationError
 
 

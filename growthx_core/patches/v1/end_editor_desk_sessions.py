@@ -1,6 +1,6 @@
 """Content editors no longer sign in to Core desk (growthx_core.desk_access). End the desk sessions they
 opened before: every Frappe session of every content-editor-only user, enabled or disabled. Anyone who
-also has an admin, partner or customer role keeps theirs."""
+also has an admin, partner or customer role, or is a System Manager, keeps theirs."""
 
 import frappe
 

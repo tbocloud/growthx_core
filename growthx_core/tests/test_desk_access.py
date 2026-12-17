@@ -29,6 +29,7 @@ from werkzeug.test import Client
 from growthx_core import tokens
 from growthx_core.api.v1 import _core, auth
 from growthx_core.api.v1 import admin as admin_api
+from growthx_core.desk_access import end_sessions as end_editor_sessions
 from growthx_core.tests.test_login_code import _call, remove_users
 
 EDITOR_ROLE = "GrowthX Content Editor"
@@ -325,7 +326,22 @@ class TestOthersSignInToDesk(DeskAccessTestCase):
 		return status, sorted(step)
 
 	def test_admin_who_also_edits_signs_in_with_two_factor(self):
-		admin = self._user(ADMIN_ROLE, EDITOR_ROLE)  # the editor role brings desk two-factor
+		self._signs_in_with_two_factor(ADMIN_ROLE, EDITOR_ROLE)
+
+	def test_a_system_manager_who_edits_keeps_desk(self):
+		# Locking a system manager out of desk is worse than the gap. The portal still asks for a code.
+		user = self._signs_in_with_two_factor("System Manager", EDITOR_ROLE)
+		self.assertEqual(end_editor_sessions(user), 0)
+		self._headers = {"Cookie": f"sid={_session_ids(user)[0]}"}
+		path = "/api/method/frappe.auth.get_logged_user"
+		self.assertEqual(_desk(path, ip=self._ip(), method="GET", send_headers=self._headers)[0], 200)
+		frappe.set_user("Guest")
+		status, body = _call(auth.login, email=user, password=PASSWORD)
+		self.assertEqual((status, body.get("codeRequired")), (202, True), sorted(body))
+
+	def _signs_in_with_two_factor(self, *roles) -> str:
+		"""A user with these roles (the editor role brings desk two-factor) signs in to desk in two steps."""
+		admin = self._user(*roles)
 		ip = self._ip()
 		status, keys = self._first_step(admin, ip)
 		self.assertEqual(status, 200)
@@ -336,6 +352,7 @@ class TestOthersSignInToDesk(DeskAccessTestCase):
 			_desk(ip=ip, usr=admin, pwd=PASSWORD, tmp_id=self._tmp_id, otp=_code(admin)), "second step"
 		)
 		self.assertEqual(_sessions(admin), 1)
+		return admin
 
 
 class TestOtherWaysToASession(DeskAccessTestCase):
