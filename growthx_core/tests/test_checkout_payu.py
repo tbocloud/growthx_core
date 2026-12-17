@@ -467,7 +467,8 @@ class TestCheckoutPayU(IntegrationTestCase):
 		"""A checkout that fails after frappe_payu's commit (here PayU refuses the attempt) is rolled back to
 		that commit: its Payment Request stays a draft without a PayU link, and the checkout doesn't record it.
 		ERPNext's make_payment_request hands that draft back unsubmitted, so the next checkout submits it and
-		pays with it, rather than answer 503 until someone deletes the draft by hand."""
+		pays with it, rather than answering 503 until someone deletes the draft by hand. A draft found unmuted
+		(one made in the desk) is submitted muted: the customer is never mailed a payment link."""
 		from erpnext.accounts.doctype.payment_request.payment_request import PaymentRequest
 
 		# here, not at the top: test_brand_payu imports this module
@@ -494,23 +495,29 @@ class TestCheckoutPayU(IntegrationTestCase):
 				["name", "sales_invoice", "payment_request"],
 				as_dict=True,
 			)
-			invoice = {"reference_doctype": "Sales Invoice", "reference_name": row.sales_invoice}
+			self.assertIsNotNone(row)
+			for_invoice = {"reference_doctype": "Sales Invoice", "reference_name": row.sales_invoice}
 			draft = frappe.db.get_value(
-				"Payment Request", invoice, ["name", "docstatus", "payment_url"], as_dict=True
+				"Payment Request", for_invoice, ["name", "docstatus", "payment_url"], as_dict=True
 			)
 			self.assertIsNone(row.payment_request)
 			self.assertEqual((draft.docstatus, draft.payment_url), (0, None))
+			frappe.db.set_value("Payment Request", draft.name, "mute_email", 0)  # as a desk draft can be
 
 			gateway.start_payment.side_effect = None
 			gateway.reset_mock()
-			status, body = self._checkout(real_rollback=True)
+			with patch.object(PaymentRequest, "send_email") as send_email:
+				status, body = self._checkout(real_rollback=True)
 
 		self.assertEqual(status, 201, body)
 		self.assertEqual(body["reference"], row.name)
 		self.assertEqual(frappe.db.get_value("GX Checkout", row.name, "payment_request"), draft.name)
-		pr = frappe.db.get_value("Payment Request", draft.name, ["docstatus", "status", "payment_url"])
-		self.assertEqual(tuple(pr), (1, "Requested", link))
-		self.assertEqual(frappe.db.count("Payment Request", {**invoice, "docstatus": ("!=", 2)}), 1)
+		pr = frappe.db.get_value(
+			"Payment Request", draft.name, ["docstatus", "status", "payment_url", "mute_email"]
+		)
+		self.assertEqual(tuple(pr), (1, "Requested", link, 1))
+		send_email.assert_not_called()
+		self.assertEqual(frappe.db.count("Payment Request", {**for_invoice, "docstatus": ("!=", 2)}), 1)
 		self.assertEqual(gateway.mock_calls, [call.start_payment(TOKEN)])
 
 	def test_replacing_a_checkout_cancels_a_payment_request_made_in_the_desk(self):

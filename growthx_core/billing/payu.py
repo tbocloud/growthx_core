@@ -372,6 +372,7 @@ def _payment_request(invoice: str, account, gateway: str) -> str:
 			return_doc=1,
 		)
 		if pr.docstatus == 0:
+			pr.mute_email = 1  # a draft made in the desk may not be; the customer is never mailed a link
 			pr.submit()
 	return pr.name
 
