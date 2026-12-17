@@ -38,7 +38,8 @@ ROLE_MAP = {
 	"partner": "GrowthX Partner",
 	"customer": "GrowthX Customer",
 	# Lowest precedence: a user who is also an admin is an admin. Portal sign-in (tbogrowthx.com/content)
-	# is password-only for now (DevOps, 6 Nov 2026); desk keeps two-factor for this role.
+	# needs a code from their authenticator app after the password (auth.login_code), the same secret as
+	# desk's two-factor login for this role.
 	"content_editor": "GrowthX Content Editor",
 }
 

@@ -44,7 +44,7 @@ A slash (`{GROWTHX_API_URL}/catalogue.products`) is not a Frappe method and retu
 | Lists | `?page=1&pageSize=20` (max 100) → `{items, page, pageSize, total}`. Admin lists also take `q`, `status` and `sort` (e.g. `sort=-createdAt`). |
 | Ids | Opaque strings (e.g. `GXT-00004`, `solar-growth-month`). Don't parse them. |
 | Idempotency | `auth.signup`, `billing.create_checkout` and `admin.retry_provisioning` accept an `Idempotency-Key: <uuid>` header. Same key + same body within 24 h → the original response. Same key + different body → `409 idempotency_conflict`. |
-| Rate limits | Exceeding one → `429 rate_limited` with a `Retry-After` header (seconds). Login: 5 per email and 20 per IP per 15 min. Sign-up: 10 per IP per hour. Forgot password: 3 per email per 15 min. Contact form: 5 per IP per hour. |
+| Rate limits | Exceeding one → `429 rate_limited` with a `Retry-After` header (seconds). Login: 5 per email and 20 per IP per 15 min. Content editor code step (`auth.login_code`): 20 per IP per 15 min, and 10 wrong codes per account in 24 hours, across tickets (then `429` "Too many wrong codes for this account. Please try again tomorrow." from `auth.login_code` and from `auth.login` with the right password, §5.1). Sign-up: 10 per IP per hour. Forgot password: 3 per email per 15 min. Contact form: 5 per IP per hour. |
 | Caching | Every response sends `Cache-Control: no-store`. Don't cache them in the Next.js data cache. |
 
 ## 3. Authentication and sessions (OI-4)
@@ -54,6 +54,7 @@ A slash (`{GROWTHX_API_URL}/catalogue.products`) is not a Frappe method and retu
 | | |
 |---|---|
 | Log in | `POST auth.login` → `accessToken`, `expiresAt`, `refreshToken`, `refreshExpiresAt`, `user` |
+| Content editors (/content) | Two steps, always: `POST auth.login` → `202 {codeRequired, ticket, enrolled, expiresAt}` and no tokens, then `POST auth.login_code {ticket, code, client}` with the code from their authenticator app → the same body as a login (§5.1). Anyone who also has the admin, partner or customer role logs in with the password alone. |
 | Send | `Authorization: Bearer <accessToken>`, from the **Next.js server only**. Keep both tokens inside your encrypted `gx_session` cookie. |
 | Access token | Valid for **1 hour** |
 | Refresh token | Valid for **30 days**. `POST auth.refresh` returns a **new pair**, and the old refresh token **and** its access token stop working at once, so store the new pair straight away. If two requests refresh at the same moment, the second gets `401 invalid_token`. Do the refresh in one place on your server. |
@@ -70,7 +71,7 @@ A slash (`{GROWTHX_API_URL}/catalogue.products`) is not a Frappe method and retu
 - `growthx_core` sends **no CORS headers**, so browsers can't call it directly. Only your server and the Flutter app call it.
 - The browser → Next.js leg (OI-6: CSRF token or custom header) is still yours and the Lead's decision.
 
-**Roles:** `user.role` is `customer`, `partner` or `admin`. Calling an endpoint for another role → `403 forbidden`. Asking for a resource that isn't yours (e.g. someone else's site) → `404 not_found`, never `403`.
+**Roles:** `user.role` is `customer`, `partner`, `admin` or `content_editor` (the /content portal, §5.17). Calling an endpoint for another role → `403 forbidden`. Asking for a resource that isn't yours (e.g. someone else's site) → `404 not_found`, never `403`.
 
 ## 4. Endpoints
 
@@ -97,6 +98,7 @@ A slash (`{GROWTHX_API_URL}/catalogue.products`) is not a Frappe method and retu
 | POST | `admin.update_staff` | admin | 2 | *new* (`{id, role?, enabled?}`: disabling or demoting revokes tokens) |
 | POST | `admin.remove_staff` | admin | 2 | *new* (`{id}`: team roles off, tokens revoked) |
 | POST | `auth.login` | none | 1 | `POST /auth/login` |
+| POST | `auth.login_code` | none | 4 | *new* (content editors' second step, §5.1) |
 | POST | `auth.signup` | none | 2 | `POST /auth/signup` |
 | POST | `auth.google` | none | 2 | *new* (§5.12) |
 | POST | `auth.microsoft` | none | 2 | *new* (§5.12b) |
@@ -169,6 +171,25 @@ POST {GROWTHX_API_URL}.auth.login
 }
 ```
 Wrong email or password, or a disabled account → `401 {"error": {"code": "invalid_credentials", "message": "The email or password is incorrect."}}`.
+
+**Content editors: the code step.** A user whose only GrowthX role is `content_editor` always gets a second step, whatever the desk two-factor settings. The right password returns no tokens:
+```json
+202
+{"codeRequired": true, "ticket": "…", "enrolled": false, "expiresAt": "2026-12-16T10:10:00Z"}
+```
+Keep `ticket` on your server (it lasts 10 minutes and works once), ask for the 6-digit code from their authenticator app, then:
+```http
+POST {GROWTHX_API_URL}.auth.login_code
+{"ticket": "…", "code": "123456", "client": "web"}
+```
+→ `200`, the same body as a login, with `"role": "content_editor"`.
+- The code comes from the same secret as their Core desk two-factor login, so an app already set up for desk works. A code from 30 seconds before or after is accepted.
+- `enrolled: false`: they haven't set up the app yet. Core has emailed them the setup link (Frappe's "One Time Password (OTP) Registration Code" email). The QR code comes **by email only**: no response from Core contains the secret, a setup URI or a QR link, so the portal never shows one. Their first right code completes the setup.
+- `401 invalid_code` "That code isn't right. Check your authenticator app and try again.": stay on the code step. The ticket survives four wrong codes; the fifth ends it.
+- `401 code_expired` "Your sign-in timed out. Please log in again.": the ticket is unknown, expired, used or ended by five wrong codes, or the account was disabled or portal sign-in switched off since the password step. Go back to the password step.
+- `422` with `fields.code`: the code isn't 6 digits (0-9). It doesn't count as a wrong code. With `fields.ticket`: the ticket is missing, isn't a string or is over 100 characters.
+- `429 rate_limited` "Too many wrong codes for this account. Please try again tomorrow.": the account has had 10 wrong codes in 24 hours, across tickets, counted from the first (a right code starts the count again). The code wasn't checked and the ticket has ended; until the 24 hours end, `auth.login` with the right password answers the same, with no ticket and no setup email. Show the message. `Retry-After` gives the seconds left. (Other `429`s are the usual request limits, §2.)
+- `503 email_unavailable` from `auth.login` "We couldn't send the setup email just now. Please try again in a few minutes.": an editor who hasn't set up the app, and Core couldn't queue the setup email (Frappe sends queued email after the request, so a mail server failure doesn't show here). There is no ticket; they log in again later.
 
 ```http
 POST {GROWTHX_API_URL}.auth.refresh
@@ -702,6 +723,7 @@ response shapes.
 
 - **Sites' servers:** `content.site` (phase 2), `content.posts`, `content.post` and `content.sitemap` (`?site=growthx|printagx|willpex|billax|phoebix|stayvex`). These return live content only. Send `X-GrowthX-Web-Key` to skip the per-IP limit (all six sites share one server address). Cache for 5 minutes and keep the last copy if Core is down.
 - **/admin → Website content:** the `admin.*content*` endpoints, for the `admin` and new `content_editor` roles. A `content_editor` gets `403` on every other admin endpoint, so show them only this section.
+- **Editor sign-in:** a `content_editor` signs in with their password and then a code from their authenticator app (`auth.login` → `202`, then `auth.login_code`, §5.1). The app is set up from Core's email only. Admins sign in as before.
 - **Page text (built), product sites only:** `content.page_texts?site=printagx|willpex|billax|phoebix|stayvex` returns `{site, pages, version}`: the published values of every page (and of `_shared`, text on every page). A page not in `pages` shows the site's built-in text. `growthx` or any other site is `404 site_not_found`. Cache it like the calls above.
 - **Page-text drafts (built), for preview mode:** `content.page_texts_draft?site=` has the same shape, built from the drafts; a page without a draft is left out. Only the product server's key opens it: no key, the website's key or a wrong key is `403 forbidden`.
 - **The product server's key:** Core's `growthx_product_web_key` (`GROWTHX_WEB_KEY` on the product server), sent in the same `X-GrowthX-Web-Key` header. Core accepts it for `content.*` only: it skips the per-IP limit and opens `content.page_texts_draft`. It is never the website's key: with it Core ignores `X-GrowthX-Client-IP`, and `referral.record_click` answers `403 forbidden`.
@@ -756,19 +778,20 @@ Emails (best effort, text escaped, subject `[TKT-00001] ...`): new ticket -> sup
 | 401 | `unauthenticated` | No token, or the token expired or was revoked → refresh once, then log in |
 | 401 | `invalid_credentials` | Wrong email or password |
 | 401 | `invalid_token` | Refresh token unusable → log in |
+| 401 | `invalid_code`, `code_expired` | Content editor code step: wrong code (try again); ticket unusable → back to the password step (§5.1) |
 | 403 | `forbidden` | Wrong role for this endpoint |
 | 404 | `not_found` | Doesn't exist, or isn't yours |
 | 405 | `method_not_allowed` | e.g. POST to a GET endpoint |
 | 409 | `email_taken`, `site_not_ready`, `not_retryable`, `idempotency_conflict`, `slot_taken` | See the endpoints above |
 | 422 | `validation_failed`, `invalid_plan` | See `fields` |
-| 429 | `rate_limited` | Wait `Retry-After` seconds |
+| 429 | `rate_limited` | Wait `Retry-After` seconds. A content editor's account with 10 wrong codes in 24 hours gets it from `auth.login_code` and `auth.login` (§5.1) |
 | 500 | `internal_error` | Show a friendly message with `reference` |
 | 503 | `payment_unavailable` | Gateway not configured or unreachable |
 | 503 | `google_unavailable` | Google sign-in not configured or Google unreachable |
 | 503 | `microsoft_unavailable` | Microsoft sign-in not configured or Microsoft unreachable |
 | 503 | `github_unavailable` | GitHub sign-in not configured or GitHub unreachable |
 | 503 | `apple_unavailable` | Apple sign-in not configured or Apple unreachable |
-| 503 | `email_unavailable` | The sign-up code email couldn't be sent |
+| 503 | `email_unavailable` | The sign-up code email couldn't be sent (§5.4), or a content editor's authenticator setup email couldn't be queued (§5.1) |
 | 503 | `hosting_unavailable` | Press couldn't be reached to remove a custom domain (§5.15) |
 
 ## 7. What the web app needs to add

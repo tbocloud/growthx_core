@@ -72,7 +72,7 @@ def authenticate_request():
 		return
 	if not frappe.db.get_value("User", row.user, "enabled"):
 		return
-	if _content_editor_only(row.user) and not (frappe.request.path or "").startswith(V1_PATH_PREFIX):
+	if content_editor_only(row.user) and not (frappe.request.path or "").startswith(V1_PATH_PREFIX):
 		return
 
 	form_dict = frappe.local.form_dict  # set_user() clears it
@@ -81,7 +81,8 @@ def authenticate_request():
 	frappe.local.gx_token = row.name
 
 
-def _content_editor_only(user: str) -> bool:
+def content_editor_only(user: str) -> bool:
+	"""GrowthX Content Editor and no admin, partner or customer role: the /content portal only."""
 	roles = set(frappe.get_roles(user))
 	return CONTENT_EDITOR_ROLE in roles and not (FULL_ROLES & roles)
 

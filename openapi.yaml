@@ -23,7 +23,8 @@ info:
     - **Errors:** any non-2xx response has the body `{"error": {"code", "message", "fields"?, "reference"?}}`.
       `code` is stable and clients may branch on it. `message` is for people. `fields` maps
       form fields to messages. `reference` is a support id on 5xx responses. Tracebacks are never returned.
-    - **Auth:** `Authorization: Bearer <accessToken>` from `auth.login` / `auth.signup` / `auth.refresh`.
+    - **Auth:** `Authorization: Bearer <accessToken>` from `auth.login` (content editors: `auth.login_code`) /
+      `auth.signup` / `auth.refresh`.
       Only the Next.js server and the Flutter app hold tokens; the browser never does. Frappe cookie
       sessions (`sid`) are **not** accepted on v1 endpoints, and browser origins get no CORS headers.
     - **Money:** integer minor units (paise) plus an ISO 4217 code: `{"amount": 149900, "currency": "INR"}`.
@@ -524,9 +525,14 @@ paths:
         Called server-to-server by the Next.js server, or directly by the Flutter app. Never call it from browser JavaScript.
         Rate-limited per email and per IP address.
 
-        Content editors (role `content_editor`, for the /content portal) sign in here with password only, while
-        Core's `growthx_content_portal_login` is on (the default). Turning it off refuses their login and refresh
-        and stops tokens they hold (`401`). Google sign-in (`auth.google`) stays closed to them.
+        Content editors (role `content_editor`, for the /content portal) sign in in two steps, while Core's
+        `growthx_content_portal_login` is on (the default). The right password returns **202** `LoginCodeRequired`
+        and no tokens; `auth.login_code` with its `ticket` and the code from their authenticator app returns the
+        session. The code step is always on for them, whatever the desk two-factor settings. A user who also has the
+        admin, partner or customer role signs in with the password alone (**200**). Turning
+        `growthx_content_portal_login` off refuses editors' login, code step and refresh and stops tokens they hold
+        (`401`). Google sign-in (`auth.google`) stays closed to them. An editor whose account has had 10 wrong codes
+        (see `auth.login_code`) gets **429** for the right password, and no ticket or setup email.
       operationId: login
       x-phase: 1
       security: []
@@ -555,13 +561,108 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AuthSession" }
+        "202":
+          description: A content editor's password is right; the code step comes next (`auth.login_code`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginCodeRequired" }
         "401":
           description: "`invalid_credentials`: wrong email or password, the account is disabled, or with `brand: tbo` it isn't a `tbo` customer (the response does not say which)"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: |
+            `rate_limited`: too many requests ("Too many requests. Please try again later."; 5 per email and 20 per IP
+            address in 15 minutes), or a content editor with the right password whose account has had 10 wrong codes
+            ("Too many wrong codes for this account. Please try again tomorrow."; see `auth.login_code`). Show the
+            message. The `Retry-After` header gives the number of seconds to wait.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: |
+            `email_unavailable` ("We couldn't send the setup email just now. Please try again in a few minutes."): a content
+            editor who hasn't set up their authenticator app yet, and Core couldn't queue the setup email (Frappe sends
+            queued email after the request, so a mail server failure doesn't show here). No ticket is issued; they log
+            in again later.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /growthx_core.api.v1.auth.login_code:
+    post:
+      tags: [auth]
+      summary: Content editor sign-in, step two (authenticator app code)
+      description: |
+        After `auth.login` answered **202** `codeRequired`, send its `ticket` with the 6-digit code from the editor's
+        authenticator app. Called server-to-server by the Next.js server; keep the ticket on the server.
+
+        - The code is a TOTP from the same secret as Core desk's two-factor login, so an editor who set up the app for
+          desk uses the same entry. A code from 30 seconds before or after is accepted (phone clock drift).
+        - `enrolled: false` in the 202 means the editor hasn't set up the app: Core has emailed them Frappe's setup email
+          ("One Time Password (OTP) Registration Code") with a link to the QR code. The QR code comes **by email only**:
+          no response contains the secret, a setup URI or a QR link. The first right code completes the setup, for
+          the portal and desk.
+        - A ticket lasts 10 minutes and works once. It checks at most five codes: the fifth wrong code ends it, and
+          tries beyond five (for example, sent at the same moment) are refused unchecked.
+        - An account gets at most 10 wrong codes in 24 hours, across tickets, counted from the first; a right code
+          starts the count again. After the tenth, the code step answers **429** without checking the code (the
+          ticket ends), and so does `auth.login` with the right password, until the 24 hours end. Tries beyond ten
+          (for example, sent at the same moment) are refused unchecked. A code that isn't 6 digits doesn't count.
+        - Before issuing the session Core checks again that the account is enabled and portal sign-in is on.
+
+        Rate-limited to 20 per 15 minutes per IP address.
+      operationId: loginCode
+      x-phase: 4
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ticket, code]
+              properties:
+                ticket: { type: string, maxLength: 100, description: "`ticket` from the `auth.login` 202" }
+                code: { type: string, pattern: "^[0-9]{6}$", description: The 6-digit code from the authenticator app }
+                client: { $ref: "#/components/schemas/ClientKind" }
+      responses:
+        "200":
+          description: Logged in (same body as `auth.login`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthSession" }
+        "401":
+          description: |
+            `invalid_code` ("That code isn't right. Check your authenticator app and try again."): the ticket still
+            works, until the fifth wrong code. `code_expired` ("Your sign-in timed out. Please log in again."): the ticket
+            is unknown, expired, used or ended by five wrong codes, or since the password step the account was disabled
+            or portal sign-in switched off. Go back to the password step.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: "`validation_failed`: `fields.code` when the code isn't 6 digits 0-9 (it doesn't count as a wrong code), `fields.ticket` when the ticket is missing, isn't a string or is over 100 characters"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429":
+          description: |
+            `rate_limited`: too many requests ("Too many requests. Please try again later."; 20 per IP address in 15
+            minutes), or the account has had 10 wrong codes in 24 hours ("Too many wrong codes for this account. Please
+            try again tomorrow."): the code wasn't checked, the ticket has ended and `auth.login` answers the same until
+            the 24 hours end. Show the message. The `Retry-After` header gives the number of seconds to wait.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /growthx_core.api.v1.auth.google:
     post:
@@ -5828,7 +5929,7 @@ components:
                 slot_taken, expert_busy, not_changeable, not_started,
                 idempotency_conflict, rate_limited, bad_request, method_not_allowed, invalid_tenant_key,
                 invalid_login_token, internal_error, no_account, site_not_found, not_linked, site_unavailable,
-                payment_in_progress, billing_details_required.
+                payment_in_progress, billing_details_required, invalid_code, code_expired, email_unavailable.
                 Proposed: duplicate_lead, invalid_otp.
               example: email_taken
             message: { type: string, example: An account with this email already exists. }
@@ -5883,12 +5984,13 @@ components:
       type: string
       enum: [customer, partner, admin, content_editor]
       description: |
-        `content_editor`: signs in to the /content portal through `auth.login` (password only for now). Their token
+        `content_editor`: signs in to the /content portal through `auth.login` and then `auth.login_code` (a code
+        from their authenticator app). Their token
         reaches only the Website content endpoints (`admin.*content*`, which list `content_editor` in `x-roles`)
         and their own account (`auth.me`, `auth.logout`, `auth.logout_others`, `auth.change_password`); everything
         else, including `auth.site_login` and every other admin endpoint, returns `403`, and Frappe's own API
-        doesn't accept the token. A user who is also an admin gets `admin`. In Core desk the same role keeps
-        two-factor login.
+        doesn't accept the token. A user who is also an admin gets `admin`. In Core desk the same role has
+        two-factor login with the same authenticator secret.
 
     Brand:
       type: string
@@ -5965,6 +6067,18 @@ components:
             active: { type: boolean }
             lastRun: { type: string, format: date-time, nullable: true, description: "Last run of resume_pending" }
         checkedAt: { type: string, format: date-time }
+
+    LoginCodeRequired:
+      type: object
+      description: A content editor's password is right. No tokens yet; send `ticket` and their code to `auth.login_code`.
+      required: [codeRequired, ticket, enrolled, expiresAt]
+      properties:
+        codeRequired: { type: boolean, enum: [true] }
+        ticket: { type: string, description: "Opaque, for `auth.login_code`. Works once, for 10 minutes." }
+        enrolled:
+          type: boolean
+          description: "False: the editor hasn't set up their authenticator app, and Core has just emailed them the setup link"
+        expiresAt: { type: string, format: date-time, description: 10 minutes from now }
 
     AuthSession:
       type: object

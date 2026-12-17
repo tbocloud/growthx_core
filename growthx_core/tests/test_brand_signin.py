@@ -198,8 +198,19 @@ class TestBrandSignin(IntegrationTestCase):
 			before = self._tokens(user)
 			self.assertEqual(self._login(user, brand="tbo"), wrong_password, user)
 			self.assertEqual(self._tokens(user), before, user)
-			# Their password is right: without a brand they sign in as today.
-			self.assertEqual(self._login(user)[0], 200, user)
+			# Their password is right: without a brand they sign in as today. An account that is only a
+			# content editor gets the authenticator-code step first (202, then `login_code`), not a token.
+			# The step itself is stubbed: it reads Frappe's OTP secret, which commits (and would keep this
+			# test's users and products); test_login_code covers it.
+			with patch.object(auth.login_codes, "start", return_value={"codeRequired": True}) as start:
+				status, body = self._login(user)
+			if user == editor:
+				self.assertEqual((status, body), (202, {"codeRequired": True}), user)
+				start.assert_called_once_with(editor)
+				self.assertEqual(self._tokens(user), before, user)
+			else:
+				self.assertEqual(status, 200, user)
+				start.assert_not_called()
 
 	def test_tbo_customer_who_is_also_a_content_editor_is_refused(self):
 		frappe.set_user("Administrator")
