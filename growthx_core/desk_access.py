@@ -7,7 +7,8 @@ The Content Editor role keeps desk access and two-factor: its authenticator secr
   code is checked, exactly as a wrong password: the same status, body and authentication log, no
   LoginAttemptTracker count and no two-factor prompt, so it tells nothing about the password or a code.
 - `on_login`: every other sign-in (Frappe's reset link, a login-by-email link, Frappe's social login, LDAP,
-  an invitation, impersonation, `bench browse`) is refused before a session is made.
+  an invitation, impersonation, `bench browse`) is refused before a session is made. It also refuses anyone
+  whose sign-in names them by a look-alike of their address.
 - `on_session_creation`: the backstop: a session made for them anyway is removed at once.
 - `update_password`: Frappe's set-password page (a reset key) refuses them before anything changes.
 
@@ -24,7 +25,7 @@ from frappe.sessions import delete_session
 from frappe.twofactor import get_cached_user_pass
 from frappe.utils import cint, sha256_hash
 
-from growthx_core import tokens
+from growthx_core import accounts, tokens
 
 PORTAL_ONLY = "This account works in the GrowthX content portal only and can't sign in here."
 
@@ -59,8 +60,14 @@ def before_login(login_manager):
 
 
 def on_login(login_manager):
-	"""Every sign-in runs this before its session is made (`LoginManager.post_login`)."""
-	if editor_only(login_manager.user):
+	"""Every sign-in runs this before its session is made (`LoginManager.post_login`). Besides editors it
+	refuses a user named by a look-alike of their address: Frappe's email link goes to the address typed, and
+	the database finds the user by a look-alike too (accounts.user_by_email), so whoever owns that address
+	would get the user's session with no password or second step."""
+	user = login_manager.user
+	if not accounts.same_email(frappe.db.get_value("User", user, "name") or user, user):
+		frappe.throw(_("This sign-in link isn't valid."), frappe.PermissionError)
+	if editor_only(user):
 		frappe.throw(_(PORTAL_ONLY), frappe.PermissionError)
 
 

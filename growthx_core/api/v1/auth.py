@@ -78,11 +78,18 @@ def _check_password_policy(password: str, key: str, user_inputs: tuple):
 		raise validation_error({key: (hint or "This password is too weak.").strip()})
 
 
-def _growthx_user(email: str, editors: bool = False) -> str | None:
-	"""The enabled user with this email who has a GrowthX role, or None. With `editors`, content
-	editors too while portal sign-in is on (password sign-in and reset only, not Google)."""
+def _growthx_user(email: str) -> str | None:
+	"""Password sign-in and reset: the enabled user this email finds who has a GrowthX role, content editors
+	included while portal sign-in is on, or None. A look-alike of the address finds the user too: the
+	password, or the mailbox of the stored address, still decides."""
 	user = frappe.db.get_value("User", {"email": email, "enabled": 1}, "name")
-	return _with_growthx_role(user, editors)
+	return _with_growthx_role(user, editors=True)
+
+
+def _social_user(email: str) -> str | None:
+	"""Social sign-in: the enabled user with exactly this email who has a GrowthX role (never a content
+	editor), or None. Here the email alone signs them in, so a look-alike of it is nobody's account."""
+	return _with_growthx_role(accounts.user_by_email(email))
 
 
 def _with_growthx_role(user: str | None, editors: bool = False) -> str | None:
@@ -118,7 +125,7 @@ def login():
 	if not isinstance(password, str) or not password:
 		raise validation_error({"password": "Password is required."})
 
-	user = _growthx_user(email, editors=True)
+	user = _growthx_user(email)
 	if user and brand == "tbo" and brands.user_brand(user) != "tbo":
 		# The portal signs in only customers of a tbo account. Anyone else is an unknown email there,
 		# decided before the password is checked: the same 401 as a wrong password, and no token.
@@ -154,8 +161,8 @@ def login_code():
 def _social_login(identity: dict, data):
 	"""Sign in, or start a sign-up, with a verified social identity (Google, Microsoft customers,
 	GitHub). The provider account is found by its stable id first; a verified email then matches an
-	existing GrowthX user. An unverified email never matches (that would be an account takeover),
-	and `never_admin` providers can't open an admin account."""
+	existing GrowthX user with exactly that email. An unverified email never matches, nor does a look-alike
+	(either would be an account takeover), and `never_admin` providers can't open an admin account."""
 	# An identity from an older caller or test may lack the provider fields: it is Google's.
 	identity = {"provider": "google", "id": identity.get("sub"), "emailVerified": True, **identity}
 	provider = identity["provider"]
@@ -166,7 +173,7 @@ def _social_login(identity: dict, data):
 	if linked:
 		user = _with_growthx_role(linked)
 	else:
-		user = _growthx_user(identity["email"]) if verified else None
+		user = _social_user(identity["email"]) if verified else None
 	if user:
 		if provider != "google" and accounts.ADMIN_ROLE in frappe.get_roles(user):
 			# Microsoft customers and GitHub never open the admin panel; staff use the staff path.
@@ -175,8 +182,8 @@ def _social_login(identity: dict, data):
 			accounts.link_social(user, provider, identity["id"])
 		return s.auth_session(tokens.issue(user, _client(data)), user)
 
-	if linked or _email_taken(identity["email"]):
-		if not verified and not linked and _growthx_user(identity["email"]):
+	if linked or _has_account(identity["email"]):
+		if not verified and not linked and _social_user(identity["email"]):
 			raise ApiError(
 				409,
 				"email_unverified",
@@ -210,7 +217,7 @@ def _portal_login(identity: dict, data):
 	if linked:
 		user = _with_growthx_role(linked)
 	else:
-		user = _growthx_user(identity["email"]) if identity.get("emailVerified") is True else None
+		user = _social_user(identity["email"]) if identity.get("emailVerified") is True else None
 	if not user or brands.user_brand(user) != "tbo":
 		raise _no_portal_account(provider)
 	if not linked:
@@ -283,7 +290,13 @@ def microsoft():
 
 def _microsoft_staff(identity: dict, data):
 	email = identity["email"]
-	name = frappe.db.get_value("User", {"email": email}, "name")
+	name = accounts.user_by_email(email)
+	if not name and (similar := accounts.similar_user(email)):
+		# A look-alike of someone else's address: never their account, and a new user would collide with it.
+		# Someone who already signs in with this Microsoft account keeps doing so.
+		if accounts.user_by_social(accounts.MICROSOFT, identity["id"]) != similar:
+			raise ApiError(403, "account_unavailable", "This account can't sign in here.")
+		name = similar
 	if name:
 		if not frappe.db.get_value("User", name, "enabled"):
 			# Disabled in GrowthX stays blocked, whatever the directory says.
@@ -334,10 +347,16 @@ def send_signup_code():
 
 
 def _email_taken(email: str) -> bool:
+	"""No one can sign up with this email: someone has it, or an address the database can't tell from it."""
 	# An email a deleted account left behind (disabled user, only churned accounts) is free again.
 	if accounts.reusable_user(email):
 		return False
-	return bool(frappe.db.exists("User", {"email": email}) or frappe.db.exists("User", email))
+	return bool(accounts.similar_user(email))
+
+
+def _has_account(email: str) -> bool:
+	"""Someone has exactly this email. A look-alike doesn't count (sign-up then refuses it: `_email_taken`)."""
+	return bool(accounts.user_by_email(email)) and not accounts.reusable_user(email)
 
 
 def _email_taken_error():
@@ -552,7 +571,7 @@ FORGOT_PASSWORD_EMAIL_LIMIT = RateLimit(3, 15 * 60, by_field="email")
 def forgot_password():
 	email = get_email(body())
 	_limit_account("forgot_password", email, FORGOT_PASSWORD_EMAIL_LIMIT)
-	user = _growthx_user(email, editors=True)
+	user = _growthx_user(email)
 	if user:
 		# To the account's own address, never the one typed: another spelling that finds this user (an
 		# accented letter in the domain) can be someone else's mailbox.

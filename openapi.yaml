@@ -93,8 +93,8 @@ tags:
       **Delivery phases** (`x-content-phase` on each operation):
 
       - **Phase 1, blog posts:** `content.posts`, `content.post` and `content.sitemap`, with the shapes below.
-        Editors write posts in Core desk (doctype **GX Website Post**, desk role **GrowthX Content Editor**,
-        which can open only that doctype: no customers, partners, payments or revenue). Phase 1 was text-only;
+        Editors (role **GrowthX Content Editor**) write posts in the /content portal; they can't sign in to Core desk.
+        Admins can also write them in Core desk (doctype **GX Website Post**). Phase 1 was text-only;
         images arrived with `admin.upload_content_image` (S3 + media.tbogrowthx.com). The link rules, slug/tag formats, statuses and scheduling are as in phase 2.
         Phase 1 had no revalidate call (the sites' 5-minute cache picked changes up). Every site's blog is on, and
         sites keep their built-in SEO defaults (no `content.site` yet).
@@ -5989,8 +5989,9 @@ components:
         reaches only the Website content endpoints (`admin.*content*`, which list `content_editor` in `x-roles`)
         and their own account (`auth.me`, `auth.logout`, `auth.logout_others`, `auth.change_password`); everything
         else, including `auth.site_login` and every other admin endpoint, returns `403`, and Frappe's own API
-        doesn't accept the token. A user who is also an admin gets `admin`. In Core desk the same role has
-        two-factor login with the same authenticator secret.
+        doesn't accept the token. A user who is also an admin gets `admin`. An account with no other GrowthX role
+        can't sign in to Core desk; one that also has another role can, with two-factor login from the same
+        authenticator secret.
 
     Brand:
       type: string

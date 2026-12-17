@@ -148,8 +148,8 @@ class DeskAccessTestCase(IntegrationTestCase):
 		self.ips.append(ip)
 		return ip
 
-	def _user(self, *roles) -> str:
-		email = f"gx-desk-{uuid.uuid4().hex[:8]}@example.com"
+	def _user(self, *roles, domain="example.com") -> str:
+		email = f"gx-desk-{uuid.uuid4().hex[:8]}@{domain}"
 		user = frappe.get_doc(
 			{"doctype": "User", "email": email, "first_name": "Desk", "send_welcome_email": 0}
 		).insert(ignore_permissions=True)
@@ -343,6 +343,27 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 		self.assertEqual(status, 403)
 		self.assertNotIn(("sid", "set"), cookies)
 		self.assertEqual(_sessions(self.editor), [])
+
+	def _email_link(self, typed: str):
+		"""Open the sign-in link Frappe emails for the address `typed` (it keeps that spelling)."""
+		ip = self._ip()
+		self._key = frappe.generate_hash()
+		frappe.cache.set_value(f"one_time_login_key:{self._key}", typed, expires_in_sec=600)
+		self.addCleanup(frappe.cache.delete_value, f"one_time_login_key:{self._key}")
+		self.addCleanup(frappe.cache.delete_keys, f"rl:frappe.www.login.login_via_key:{ip}")
+		return _desk("/api/method/frappe.www.login.login_via_key", ip=ip, method="GET", key=self._key)
+
+	def test_a_lookalike_address_never_opens_the_real_accounts_desk(self):
+		# Frappe emails the link to the address typed. A look-alike finds the user in the database, so its
+		# owner would get a desk session as that user, with no password or second step.
+		admin = self._user(ADMIN_ROLE, domain="mail.example.com")
+		for typed in (admin.replace("@mail", "@ma\u0130l"), admin.replace(".example", ".ex\u00e1mple")):
+			status, _, cookies = self._email_link(typed)
+			self.assertEqual(status, 403)
+			self.assertNotIn(("sid", "set"), cookies)
+			self.assertEqual(_sessions(admin), [])
+		self._email_link(admin.upper())  # the same address in another letter case
+		self.assertEqual(len(_sessions(admin)), 1)
 
 	def _manager(self) -> LoginManager:
 		"""A request's login manager, in this process (as a Guest)."""

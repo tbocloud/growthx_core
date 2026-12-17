@@ -1859,8 +1859,9 @@ def add_staff():
 	email = get_email(data)
 	name = get_str(data, "name", required=True, max_length=140, label="Name")
 	role = get_choice(data, "role", tuple(STAFF_ROLES), required=True)
-	existing = frappe.db.get_value("User", {"email": email}, "name")
-	if existing in PROTECTED_USERS:
+	existing = accounts.user_by_email(email)
+	if existing in PROTECTED_USERS or (not existing and accounts.similar_user(email)):
+		# The second: only a look-alike of an existing user's address. Never give that user the role.
 		raise validation_error({"email": "Enter a valid email address."})
 	invited = False
 	if existing:

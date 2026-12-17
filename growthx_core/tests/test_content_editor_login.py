@@ -79,8 +79,8 @@ class TestContentEditorLogin(IntegrationTestCase):
 		self.assertEqual(self._login(email)[1]["user"]["role"], "admin")
 
 	def test_google_sign_in_stays_closed_to_editors(self):
-		self.assertIsNone(auth._growthx_user(self.email))  # Google uses this default
-		self.assertEqual(auth._growthx_user(self.email, editors=True), self.email)
+		self.assertIsNone(auth._social_user(self.email))
+		self.assertEqual(auth._growthx_user(self.email), self.email)  # the password sign-in
 
 	def test_forgot_password_works_for_editors(self):
 		frappe.set_user("Guest")
