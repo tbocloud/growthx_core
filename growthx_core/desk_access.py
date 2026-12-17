@@ -26,12 +26,12 @@ unaffected, as is everyone else's desk sign-in.
 import frappe
 from frappe import _
 from frappe.auth import MAX_PASSWORD_SIZE, get_login_attempt_tracker
+from frappe.core.doctype.user import user as frappe_user
 from frappe.core.doctype.user.user import User
-from frappe.core.doctype.user.user import update_password as frappe_update_password
 from frappe.sessions import delete_session
 from frappe.twofactor import get_cached_user_pass
 from frappe.utils import cint, sha256_hash
-from frappe.www.login import send_login_link as frappe_send_login_link
+from frappe.www import login as frappe_login
 
 from growthx_core import accounts, tokens
 
@@ -150,7 +150,7 @@ def send_login_link(email: str):
 	to). Frappe's own function runs either way, so its limit and answer are the same for all."""
 	user = frappe.db.get_value("User", email, ["name", "email"], as_dict=True)
 	send = user and accounts.same_email(user.name, user.email) and not editor_only(user.name)
-	return frappe_send_login_link(user.name if send else NO_ONE)
+	return frappe_login.send_login_link(user.name if send else NO_ONE)
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
@@ -164,6 +164,6 @@ def update_password(
 	if key and editor_only(frappe.db.get_value("User", {"reset_password_key": sha256_hash(key)}, "name")):
 		frappe.local.response.http_status_code = 410
 		return _(PORTAL_ONLY)
-	return frappe_update_password(
+	return frappe_user.update_password(
 		new_password, logout_all_sessions=logout_all_sessions, key=key, old_password=old_password
 	)

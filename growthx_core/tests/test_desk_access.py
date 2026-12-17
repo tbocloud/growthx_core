@@ -26,7 +26,7 @@ from frappe.utils import now_datetime, set_request
 from frappe.utils.password import check_password, update_password
 from werkzeug.test import Client
 
-from growthx_core import tokens
+from growthx_core import desk_access, tokens
 from growthx_core.api.v1 import _core, auth
 from growthx_core.api.v1 import admin as admin_api
 from growthx_core.desk_access import end_sessions as end_editor_sessions
@@ -662,8 +662,6 @@ class TestEditorCredentialsOnFrappesApi(DeskAccessTestCase):
 				self.assertEqual(_sessions(editor), 0)
 
 	def test_the_check_is_one_role_lookup_and_none_for_guest_or_administrator(self):
-		from growthx_core import desk_access
-
 		admin, editor = self._user(ADMIN_ROLE), self._user(EDITOR_ROLE)
 		frappe.local.request = None
 		with patch.object(frappe, "get_roles", wraps=frappe.get_roles) as get_roles:
@@ -711,3 +709,15 @@ class TestStaffChangesEndDeskSessions(DeskAccessTestCase):
 		self._session(editor)
 		self._update(editor, enabled=False)
 		self.assertEqual(_sessions(editor), 0)
+
+
+class TestDeskAccessNames(IntegrationTestCase):
+	def test_frappes_originals_have_no_second_name_here(self):
+		"""Frappe serves any whitelisted function by its dotted path, so an original imported by name could be
+		called as growthx_core.desk_access.<name>, round its override."""
+		borrowed = [
+			name
+			for name, value in vars(desk_access).items()
+			if callable(value) and value in frappe.whitelisted and value.__module__ != desk_access.__name__
+		]
+		self.assertEqual(borrowed, [])
