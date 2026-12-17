@@ -83,8 +83,9 @@ def move_footer_to_email_account():
 
 def _enable_two_factor():
 	"""Two-factor login (authenticator app) for roles with "Two Factor Authentication" ticked, which
-	is only GrowthX Content Editor (role fixture): desk users who aren't GrowthX admins (DevOps,
-	5 Nov 2026). Users without such a role sign in as before. Re-applied on every migrate."""
+	is only GrowthX Content Editor (role fixture). An account with no other GrowthX role never signs in
+	to desk (growthx_core.desk_access); its authenticator secret is the /content portal's code
+	(auth.login_code). Users without such a role sign in as before. Re-applied on every migrate."""
 	_set_system_setting("enable_two_factor_auth", 1)
 	_set_system_setting("two_factor_method", "OTP App")
 	if not frappe.db.get_single_value("System Settings", "otp_issuer_name"):

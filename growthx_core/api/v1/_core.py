@@ -272,7 +272,8 @@ def _require_auth(roles, endpoint_name: str | None = None):
 
 def content_portal_login() -> bool:
 	"""Content editors may sign in through the API (the /content portal). On unless site_config sets
-	`growthx_content_portal_login: 0`, which also stops tokens they already hold. Desk is unaffected."""
+	`growthx_content_portal_login: 0`, which also stops tokens they already hold. Desk never signs in an
+	account whose only GrowthX role is content editor, either way (growthx_core.desk_access)."""
 	return bool(cint(frappe.conf.get("growthx_content_portal_login", 1)))
 
 
@@ -460,8 +461,12 @@ def monthly(amount, interval) -> float:
 # ---------------------------------------------------------------- rate limits
 
 
+def _rate_limits_off() -> bool:
+	return bool(frappe.flags.in_test and not frappe.flags.gx_enforce_rate_limits)
+
+
 def _check_rate_limit(name: str, limit: RateLimit):
-	if frappe.flags.in_test and not frappe.flags.gx_enforce_rate_limits:
+	if _rate_limits_off():
 		return
 	if limit.skip_with_web_key and has_web_key():
 		return
@@ -478,9 +483,24 @@ def _check_rate_limit(name: str, limit: RateLimit):
 			parts = [name, limit.by_header, value.strip()]
 	elif limit.by_user and frappe.session.user != "Guest":
 		parts = [name, "user", frappe.session.user]
+	_count(parts, limit)
+
+
+def check_account_rate_limit(name: str, user: str, limit: RateLimit):
+	"""`limit` counted for an account (the User's name) instead of what the request typed: every way to
+	write an email that finds the same User (accented or fullwidth letters match under the database's
+	collation) shares one count. The endpoint calls it once it has found the user, before the password.
+	The same 429 as the limits in @endpoint."""
+	if not _rate_limits_off():
+		_count([name, "account", user], limit)
+
+
+def _count(parts: list[str], limit: RateLimit):
 	key = frappe.cache.make_key("gx:rl:" + hashlib.sha256("|".join(parts).encode()).hexdigest())
 	count = frappe.cache.incrby(key, 1)
-	if count == 1:
+	if frappe.cache.ttl(key) < 0:
+		# INCR just made the key, or its expiry was never set: the window runs from the first try and must
+		# never last forever (as login_code._keep_window).
 		frappe.cache.expire(key, limit.seconds)
 	if count > limit.limit:
 		retry_after = frappe.cache.ttl(key)

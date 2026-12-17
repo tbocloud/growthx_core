@@ -210,14 +210,17 @@ def new_customer(*, email: str, contact_name: str, company: str, phone: str | No
 
 def existing_customer(email: str) -> str | None:
 	"""The GX Account of an existing customer user with this email, or None if there is no such user.
-	Anything else with that email (a partner, an admin, a disabled or closed account) is refused: a
-	direct customer must never be attached to someone else's login."""
-	user = frappe.db.get_value("User", {"email": email}, ["name", "enabled"], as_dict=True)
+	Anything else with that email (a partner, an admin, a disabled or closed account, or an address that is
+	only a look-alike of it) is refused: a direct customer must never be attached to someone else's login."""
+	user = frappe.db.get_value(
+		"User", accounts.user_by_email(email) or {"email": email}, ["name", "email", "enabled"], as_dict=True
+	)
 	if not user or accounts.reusable_user(email):
 		return None  # new, or a closed account's email: new_customer makes or revives it
 	account = frappe.db.get_value("GX Account", {"user": user.name}, ["name", "status"], as_dict=True)
 	if (
-		not user.enabled
+		not accounts.same_email(user.email, email)
+		or not user.enabled
 		or not account
 		or account.status == "churned"
 		or accounts.CUSTOMER_ROLE not in frappe.get_roles(user.name)

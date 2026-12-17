@@ -72,13 +72,22 @@ def authenticate_request():
 		return
 	if not frappe.db.get_value("User", row.user, "enabled"):
 		return
-	if content_editor_only(row.user) and not (frappe.request.path or "").startswith(V1_PATH_PREFIX):
+	if content_editor_only(row.user) and not _growthx_api_call():
 		return
 
 	form_dict = frappe.local.form_dict  # set_user() clears it
 	frappe.set_user(row.user)
 	frappe.local.form_dict = form_dict
 	frappe.local.gx_token = row.name
+
+
+def _growthx_api_call() -> bool:
+	"""The request runs a GrowthX API method: its path names one, and it carries no `cmd`. Frappe runs the
+	method `cmd` names (query, form or JSON body) before it looks at the path."""
+	request = frappe.request
+	if "cmd" in (frappe.local.form_dict or {}) or "cmd" in request.args:
+		return False
+	return (request.path or "").startswith(V1_PATH_PREFIX)
 
 
 def content_editor_only(user: str) -> bool:

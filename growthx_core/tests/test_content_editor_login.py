@@ -10,11 +10,13 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils.password import update_password
 
+from growthx_core import desk_access
 from growthx_core.api.v1 import _core, admin, auth, customer
 from growthx_core.tests.test_login_code import remove_users, sign_in
 
 EDITOR_ROLE = "GrowthX Content Editor"
 PASSWORD = "Long-Enough-Pass-91"
+CMD_FIELDS = {"cmd": "frappe.client.get_list", "doctype": "User"}
 
 
 def _call(fn, **data):
@@ -78,8 +80,8 @@ class TestContentEditorLogin(IntegrationTestCase):
 		self.assertEqual(self._login(email)[1]["user"]["role"], "admin")
 
 	def test_google_sign_in_stays_closed_to_editors(self):
-		self.assertIsNone(auth._growthx_user(self.email))  # Google uses this default
-		self.assertEqual(auth._growthx_user(self.email, editors=True), self.email)
+		self.assertIsNone(auth._social_user(self.email))
+		self.assertEqual(auth._growthx_user(self.email), self.email)  # the password sign-in
 
 	def test_forgot_password_works_for_editors(self):
 		frappe.set_user("Guest")
@@ -100,8 +102,10 @@ class TestContentEditorLogin(IntegrationTestCase):
 			self.assertEqual(
 				frappe.db.count("GX Auth Token", {"user": self.email, "status": "Active"}), 0
 			)  # and are revoked on refresh
-		# Desk is untouched: the role keeps desk access and two-factor.
+		# The role keeps desk access and two-factor (the portal's code uses desk's authenticator secret), but
+		# an account with no other GrowthX role never gets a desk session, on or off (growthx_core.desk_access).
 		self.assertEqual(frappe.db.get_value("Role", EDITOR_ROLE, ["desk_access", "two_factor_auth"]), (1, 1))
+		self.assertTrue(desk_access.editor_only(self.email))
 
 
 class TestEditorTokenOnlyOnGrowthXApi(IntegrationTestCase):
@@ -113,7 +117,10 @@ class TestEditorTokenOnlyOnGrowthXApi(IntegrationTestCase):
 		frappe.local.request = None
 		frappe.db.rollback()
 
-	def _authenticate(self, email, path):
+	def _authenticate(self, email, path, **request):
+		"""The user a request with this user's token runs as. `request`: its method and query_string, data or
+		json, read into form_dict as Frappe does."""
+		from frappe.app import make_form_dict
 		from werkzeug.test import EnvironBuilder
 		from werkzeug.wrappers import Request
 
@@ -124,9 +131,10 @@ class TestEditorTokenOnlyOnGrowthXApi(IntegrationTestCase):
 		frappe.local.gx_token = None
 		frappe.local.request = Request(
 			EnvironBuilder(
-				path=path, headers={"Authorization": f"Bearer {pair['accessToken']}"}
+				path=path, headers={"Authorization": f"Bearer {pair['accessToken']}"}, **request
 			).get_environ()
 		)
+		make_form_dict(frappe.local.request)
 		tokens.authenticate_request()
 		return frappe.session.user
 
@@ -149,6 +157,35 @@ class TestEditorTokenOnlyOnGrowthXApi(IntegrationTestCase):
 		):
 			self.assertEqual(self._authenticate(email, path), "Guest", path)
 
+	# Frappe runs the method `cmd` names before it looks at the path.
+	CMD_REQUESTS = (
+		{"query_string": CMD_FIELDS},
+		{"method": "POST", "data": CMD_FIELDS},
+		{"method": "POST", "json": CMD_FIELDS},
+		{"method": "POST", "json": {}, "query_string": CMD_FIELDS},
+	)
+
+	def test_editor_token_never_with_cmd(self):
+		email = self._user(EDITOR_ROLE)
+		for path in (
+			"/api/method/growthx_core.api.v1.auth.me",
+			"/api/v1/method/growthx_core.api.v1.auth.me",
+			"/api/v2/method/growthx_core.api.v1.auth.me",
+		):
+			for request in self.CMD_REQUESTS:
+				self.assertEqual(self._authenticate(email, path, **request), "Guest", (path, request))
+		# without it, a request with fields is fine
+		self.assertEqual(
+			self._authenticate(
+				email, "/api/method/growthx_core.api.v1.auth.me", method="POST", json={"doctype": "User"}
+			),
+			email,
+		)
+
 	def test_other_roles_unchanged(self):
-		email = self._user("GrowthX Admin", EDITOR_ROLE)
-		self.assertEqual(self._authenticate(email, "/api/method/frappe.auth.get_logged_user"), email)
+		for roles in (("GrowthX Admin", EDITOR_ROLE), ("GrowthX Admin",), ("GrowthX Customer",)):
+			email = self._user(*roles)
+			self.assertEqual(self._authenticate(email, "/api/method/frappe.auth.get_logged_user"), email)
+			for request in self.CMD_REQUESTS:
+				path = "/api/method/growthx_core.api.v1.auth.me"
+				self.assertEqual(self._authenticate(email, path, **request), email, (roles, request))

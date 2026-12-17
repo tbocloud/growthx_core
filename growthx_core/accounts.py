@@ -11,17 +11,40 @@ CUSTOMER_ROLE = "GrowthX Customer"
 PARTNER_ROLE = "GrowthX Partner"
 
 
+def same_email(a: str | None, b: str | None) -> bool:
+	"""The same address, letter case and outer spaces aside. A look-alike (below) is another address."""
+	return bool(a and b) and a.strip().lower() == b.strip().lower()
+
+
+def user_by_email(email: str | None) -> str | None:
+	"""The User whose stored email is exactly `email` (an enabled one first), or None. A database lookup alone
+	also finds look-alikes: its collation treats a dotted capital I or an accented letter as the plain one, and
+	such an address can be someone else's, at a domain of their own. Use this to sign in, link or grant."""
+	if not email:
+		return None
+	rows = frappe.get_all(
+		"User", filters={"email": email}, fields=["name", "email"], order_by="enabled desc, creation desc"
+	)
+	return next((row.name for row in rows if same_email(row.email, email)), None)
+
+
+def similar_user(email: str) -> str | None:
+	"""A User the database can't tell from `email`: its own, or a look-alike's. A new User with this email
+	would collide with it (a User is named by its email)."""
+	return frappe.db.get_value("User", {"email": email}, "name") or frappe.db.get_value("User", email, "name")
+
+
 def reusable_user(email: str) -> str | None:
 	"""The user a deleted account left behind: disabled, and every account it has is `churned`.
 	Deleting an account blocks signing in, but does not keep the email for good, so the same
-	address may sign up again."""
-	user = frappe.db.get_value("User", {"email": email}, ["name", "enabled"], as_dict=True)
-	if not user or user.enabled:
+	address (exactly) may sign up again."""
+	user = user_by_email(email)
+	if not user or frappe.db.get_value("User", user, "enabled"):
 		return None
-	statuses = frappe.get_all("GX Account", filters={"user": user.name}, pluck="status")
+	statuses = frappe.get_all("GX Account", filters={"user": user}, pluck="status")
 	if not statuses or any(status != "churned" for status in statuses):
 		return None
-	return user.name
+	return user
 
 
 def live_site(account: str, product: str) -> str | None:
