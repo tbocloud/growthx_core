@@ -158,6 +158,7 @@ class DeskAccessTestCase(IntegrationTestCase):
 		self.started = now_datetime()
 		self.ips = []
 		self._sids = {}
+		self.oauth_clients = []
 		self.names = []  # users and typed names whose sessions, logs and counters go at the end
 		self.addCleanup(self._forget)
 
@@ -193,6 +194,10 @@ class DeskAccessTestCase(IntegrationTestCase):
 				frappe.cache.hdel("session", sid)
 			frappe.db.delete("Sessions", {"user": name})
 			frappe.db.delete("Activity Log", {"user": name})
+			frappe.db.delete("GX Auth Token", {"user": name})
+		for client in self.oauth_clients:
+			frappe.db.delete("OAuth Bearer Token", {"client": client})
+			frappe.delete_doc("OAuth Client", client, force=True, ignore_permissions=True)
 		self._forget_tries(*self.names, *self.ips)
 		frappe.db.delete("Error Log", {"creation": (">=", self.started)})
 		remove_users([n for n in self.names if frappe.db.exists("User", n)])
@@ -544,10 +549,9 @@ class TestEditorCredentialsOnFrappesApi(DeskAccessTestCase):
 	GET_LIST: ClassVar[dict] = {"cmd": "frappe.client.get_list", "doctype": "GX Website Post"}
 
 	def _token(self, user: str) -> dict:
-		"""The header of a GrowthX token for `user`; its record goes with the user (GX Auth Token)."""
+		"""The header of a GrowthX token for `user`; `_forget` deletes its record."""
 		pair = tokens.issue(user)
 		frappe.db.commit()
-		self.addCleanup(frappe.db.delete, "GX Auth Token", {"user": user})
 		return {"Authorization": f"Bearer {pair['accessToken']}"}
 
 	def test_a_token_never_runs_frappes_methods_through_cmd(self):
@@ -605,8 +609,7 @@ class TestEditorCredentialsOnFrappesApi(DeskAccessTestCase):
 			}
 		).insert(ignore_permissions=True)
 		frappe.db.commit()
-		self.addCleanup(frappe.db.delete, "OAuth Client", {"name": client.name})
-		self.addCleanup(frappe.db.delete, "OAuth Bearer Token", {"client": client.name})
+		self.oauth_clients.append(client.name)
 		return {"Authorization": f"Bearer {token}"}
 
 	def _who(self, **kwargs):
