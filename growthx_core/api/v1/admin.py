@@ -16,7 +16,7 @@ from frappe.utils import (
 	sha256_hash,
 )
 
-from growthx_core import accounts, brands, tokens
+from growthx_core import accounts, brands, desk_access, tokens
 from growthx_core.api.v1 import _ledger as ledger
 from growthx_core.api.v1 import _serializers as s
 from growthx_core.api.v1 import appointments as appts
@@ -1935,6 +1935,7 @@ def update_staff():
 		_save_user(doc)
 		if revoke:
 			tokens.revoke_all(user)
+			desk_access.end_sessions(user)  # an editor only, from now on
 		audit("staff.update", "User", user, ", ".join(changes))
 	return _staff_member(user)
 

@@ -276,8 +276,9 @@ fixtures = [
 	},
 ]
 
-# Bearer tokens issued by `auth.login` / `auth.signup` (see growthx_core/tokens.py)
-auth_hooks = ["growthx_core.tokens.authenticate_request"]
+# Bearer tokens issued by `auth.login` / `auth.signup` (see growthx_core/tokens.py); then nothing else signs a
+# content-editor-only account in: an old desk cookie, an API key, an OAuth token (growthx_core.desk_access)
+auth_hooks = ["growthx_core.tokens.authenticate_request", "growthx_core.desk_access.refuse_frappe_access"]
 
 # Desk's "Reset OTP Secret" is for System Managers only: Frappe lets a user reset their own, and a
 # password-reset link signs in without two-factor (growthx_core.login_code.reset_otp_secret).

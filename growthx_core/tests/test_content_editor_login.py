@@ -16,6 +16,7 @@ from growthx_core.tests.test_login_code import remove_users, sign_in
 
 EDITOR_ROLE = "GrowthX Content Editor"
 PASSWORD = "Long-Enough-Pass-91"
+CMD_FIELDS = {"cmd": "frappe.client.get_list", "doctype": "User"}
 
 
 def _call(fn, **data):
@@ -157,12 +158,11 @@ class TestEditorTokenOnlyOnGrowthXApi(IntegrationTestCase):
 			self.assertEqual(self._authenticate(email, path), "Guest", path)
 
 	# Frappe runs the method `cmd` names before it looks at the path.
-	CMD = {"cmd": "frappe.client.get_list", "doctype": "User"}
 	CMD_REQUESTS = (
-		{"query_string": CMD},
-		{"method": "POST", "data": CMD},
-		{"method": "POST", "json": CMD},
-		{"method": "POST", "json": {}, "query_string": CMD},
+		{"query_string": CMD_FIELDS},
+		{"method": "POST", "data": CMD_FIELDS},
+		{"method": "POST", "json": CMD_FIELDS},
+		{"method": "POST", "json": {}, "query_string": CMD_FIELDS},
 	)
 
 	def test_editor_token_never_with_cmd(self):

@@ -11,6 +11,9 @@ The Content Editor role keeps desk access and two-factor: its authenticator secr
   whose sign-in names them by a look-alike of their address.
 - `on_session_creation`: the backstop: a session made for them anyway is removed at once.
 - `update_password`: Frappe's set-password page (a reset key) refuses them before anything changes.
+- `refuse_frappe_access` (`auth_hooks`, on every request): what they may hold already is refused too: a desk
+  cookie from before a role change, an API key or an OAuth token. `end_sessions` ends those cookies' sessions
+  when Core itself changes the role (admin.update_staff).
 
 Core's portal sign-in (`auth.login` -> `auth.login_code` -> tokens) never makes a Frappe session and is
 unaffected, as is everyone else's desk sign-in.
@@ -28,6 +31,14 @@ from frappe.utils import cint, sha256_hash
 from growthx_core import accounts, tokens
 
 PORTAL_ONLY = "This account works in the GrowthX content portal only and can't sign in here."
+
+
+# How Frappe's own clients log out: by path, or by `cmd` (which Frappe runs first, whatever the path).
+LOGOUT_METHODS = ("logout", "web_logout")
+LOGOUT_PATHS = {
+	"/logout",
+	*(f"/api{version}/method/{name}" for version in ("", "/v1", "/v2") for name in LOGOUT_METHODS),
+}
 
 
 def editor_only(user: str | None) -> bool:
@@ -82,6 +93,36 @@ def on_session_creation(login_manager):
 	frappe.local.form_dict = form_dict
 	login_manager.user = "Guest"
 	frappe.throw(_(PORTAL_ONLY), frappe.PermissionError)
+
+
+def refuse_frappe_access():
+	"""`auth_hooks`, after `tokens.authenticate_request`: Frappe runs these for every request, a cookie
+	session's included (`frappe.auth.validate_auth`). Only a GrowthX token on a v1 path signs a content editor
+	in; anything else answers 401, which also makes the browser drop the cookie. Logging out still works.
+	Costs one cached role lookup; none for a guest, Administrator or a GrowthX token."""
+	user = frappe.session.user
+	if not user or user in frappe.STANDARD_USERS or getattr(frappe.local, "gx_token", None):
+		return
+	if tokens.content_editor_only(user) and not _logging_out():
+		raise frappe.AuthenticationError
+
+
+def _logging_out() -> bool:
+	cmd = (frappe.local.form_dict or {}).get("cmd")
+	return cmd in LOGOUT_METHODS if cmd else (frappe.request.path or "").rstrip("/") in LOGOUT_PATHS
+
+
+def end_sessions(user: str) -> int:
+	"""End the user's Frappe sessions if the account is editor-only (now). Returns how many. The caller
+	commits; the cached copies go after that, so no request can read a session back from the database."""
+	if not editor_only(user):
+		return 0
+	table = frappe.qb.DocType("Sessions")
+	sids = frappe.qb.from_(table).select(table.sid).where(table.user == user).run(pluck=True)
+	if sids:
+		frappe.db.delete("Sessions", {"user": user})
+		frappe.db.after_commit.add(lambda: [frappe.cache.hdel("session", sid) for sid in sids])
+	return len(sids)
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])

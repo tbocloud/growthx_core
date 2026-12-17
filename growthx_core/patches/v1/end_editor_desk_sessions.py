@@ -3,9 +3,8 @@ opened before: every Frappe session of every content-editor-only user, enabled o
 also has an admin, partner or customer role keeps theirs."""
 
 import frappe
-from frappe.sessions import delete_session
 
-from growthx_core import tokens
+from growthx_core import desk_access, tokens
 
 
 def execute():
@@ -15,14 +14,5 @@ def execute():
 		pluck="parent",
 		distinct=True,
 	)
-	sessions = frappe.qb.DocType("Sessions")
-	ended = 0
-	for user in editors:
-		if not tokens.content_editor_only(user):
-			continue
-		for sid in (
-			frappe.qb.from_(sessions).select(sessions.sid).where(sessions.user == user).run(pluck=True)
-		):
-			delete_session(sid, user=user, reason="Content editors sign in on the content portal")
-			ended += 1
+	ended = sum(desk_access.end_sessions(user) for user in editors)
 	print(f"Ended {ended} content editor desk session(s).")

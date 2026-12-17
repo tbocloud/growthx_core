@@ -27,7 +27,8 @@ from frappe.utils.password import check_password, update_password
 from werkzeug.test import Client
 
 from growthx_core import tokens
-from growthx_core.api.v1 import auth
+from growthx_core.api.v1 import _core, auth
+from growthx_core.api.v1 import admin as admin_api
 from growthx_core.tests.test_login_code import _call, remove_users
 
 EDITOR_ROLE = "GrowthX Content Editor"
@@ -75,7 +76,8 @@ def _desk(
 		from frappe.app import application
 
 		# buffered: the app's close (frappe.destroy) runs here, in this thread's own context
-		response = Client(application).open(path, method=method, headers=headers, buffered=True, **data)
+		client = Client(application, use_cookies=False)  # a Cookie header is sent as given
+		response = client.open(path, method=method, headers=headers, buffered=True, **data)
 		cookies = []
 		for header in response.headers.getlist("Set-Cookie"):
 			name, _, rest = header.partition("=")
@@ -112,10 +114,15 @@ def _tracker(key: str):
 	return frappe.cache.hget("login_failed_count", key), frappe.cache.hget("login_failed_time", key)
 
 
-def _sessions(user: str) -> list[str]:
+def _session_ids(user: str) -> list[str]:
 	frappe.db.commit()
 	table = frappe.qb.DocType("Sessions")
 	return frappe.qb.from_(table).select(table.sid).where(table.user == user).run(pluck=True)
+
+
+def _sessions(user: str) -> int:
+	"""How many sessions the user has (their ids are never shown)."""
+	return len(_session_ids(user))
 
 
 def _code(user: str) -> str:
@@ -149,6 +156,7 @@ class DeskAccessTestCase(IntegrationTestCase):
 		frappe.local.gx_token = None
 		self.started = now_datetime()
 		self.ips = []
+		self._sids = {}
 		self.names = []  # users and typed names whose sessions, logs and counters go at the end
 		self.addCleanup(self._forget)
 
@@ -175,7 +183,7 @@ class DeskAccessTestCase(IntegrationTestCase):
 		frappe.local.request = None
 		frappe.db.rollback()
 		for name in self.names:
-			for sid in _sessions(name):
+			for sid in _session_ids(name):
 				frappe.cache.hdel("session", sid)
 			frappe.db.delete("Sessions", {"user": name})
 			frappe.db.delete("Activity Log", {"user": name})
@@ -184,6 +192,23 @@ class DeskAccessTestCase(IntegrationTestCase):
 			frappe.cache.hdel("login_failed_time", key)
 		frappe.db.delete("Error Log", {"creation": (">=", self.started)})
 		remove_users([n for n in self.names if frappe.db.exists("User", n)])
+
+	def _session(self, user: str):
+		"""A desk session as Frappe stores one (Session.insert_session_record); its id is kept on the test."""
+		sid = frappe.generate_hash()
+		now = frappe.utils.now()
+		data = frappe._dict(
+			{"user": user, "sid": sid, "data": frappe._dict({"user": user, "last_updated": now})}
+		)
+		table = frappe.qb.DocType("Sessions")
+		(
+			frappe.qb.into(table)
+			.columns(table.sessiondata, table.user, table.lastupdate, table.sid, table.status)
+			.insert((frappe.as_json(data["data"]), user, now, sid, "Active"))
+		).run()
+		frappe.cache.hset("session", sid, data)
+		self._sids[user] = sid
+		frappe.db.commit()
 
 
 class TestEditorDeskLogin(DeskAccessTestCase):
@@ -244,7 +269,7 @@ class TestEditorDeskLogin(DeskAccessTestCase):
 				self.assertEqual(checked.call_count, 0, "the password was checked")
 				self.assertEqual(_tracker(self.editor), (None, None))
 				self.assertEqual(_tracker(editor_ip), (None, None))
-				self.assertEqual(_sessions(self.editor), [])
+				self.assertEqual(_sessions(self.editor), 0)
 
 	def test_a_locked_address_gets_the_lock_message_for_editors_too(self):
 		ip = self._ip()
@@ -253,7 +278,7 @@ class TestEditorDeskLogin(DeskAccessTestCase):
 		wrong = _without_exc_id(_desk(ip=ip, usr=self.admin, pwd=WRONG_PASSWORD))
 		self.assertIn("locked", json.dumps(wrong[1]))
 		self.assertEqual(_without_exc_id(_desk(ip=ip, usr=self.editor, pwd=PASSWORD)), wrong)
-		self.assertEqual(_sessions(self.editor), [])
+		self.assertEqual(_sessions(self.editor), 0)
 
 
 class TestOthersSignInToDesk(DeskAccessTestCase):
@@ -266,7 +291,7 @@ class TestOthersSignInToDesk(DeskAccessTestCase):
 	def test_admin_without_two_factor(self):
 		admin = self._user(ADMIN_ROLE)
 		self._logged_in(_desk(ip=self._ip(), usr=admin, pwd=PASSWORD), "admin")
-		self.assertEqual(len(_sessions(admin)), 1)
+		self.assertEqual(_sessions(admin), 1)
 
 	def _first_step(self, user: str, ip: str) -> tuple[int, list]:
 		"""Desk's first step: the status and the body's keys; its second-step id is kept on the test."""
@@ -282,11 +307,11 @@ class TestOthersSignInToDesk(DeskAccessTestCase):
 		self.assertEqual(status, 200)
 		self.assertIn("verification", keys)
 		self.assertIn("tmp_id", keys)
-		self.assertEqual(_sessions(admin), [])
+		self.assertEqual(_sessions(admin), 0)
 		self._logged_in(
 			_desk(ip=ip, usr=admin, pwd=PASSWORD, tmp_id=self._tmp_id, otp=_code(admin)), "second step"
 		)
-		self.assertEqual(len(_sessions(admin)), 1)
+		self.assertEqual(_sessions(admin), 1)
 
 
 class TestOtherWaysToASession(DeskAccessTestCase):
@@ -320,7 +345,7 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 		status, body, cookies = self._update_password()
 		self.assertEqual((status, json.loads(body).get("message")), (410, PORTAL_ONLY))
 		self.assertNotIn(("sid", "set"), cookies)
-		self.assertEqual(_sessions(self.editor), [])
+		self.assertEqual(_sessions(self.editor), 0)
 		check_password(self.editor, PASSWORD)  # nothing changed
 
 		# The portal's own reset (auth.reset_password) takes the same key and signs no one in to desk.
@@ -329,7 +354,7 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 		self.assertEqual((status, result), (200, {"ok": True}))
 		frappe.db.commit()
 		check_password(self.editor, NEW_PASSWORD)
-		self.assertEqual(_sessions(self.editor), [])
+		self.assertEqual(_sessions(self.editor), 0)
 
 	def test_reset_link_on_core_still_signs_others_in(self):
 		admin = self._user(ADMIN_ROLE)
@@ -337,7 +362,7 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 		status, _, cookies = self._update_password()
 		self.assertEqual(status, 200)
 		self.assertIn(("sid", "set"), cookies)
-		self.assertEqual(len(_sessions(admin)), 1)
+		self.assertEqual(_sessions(admin), 1)
 
 	def test_email_link_gives_an_editor_no_session(self):
 		# System Settings "Login with email link": the link's key names the user.
@@ -351,7 +376,7 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 		)
 		self.assertEqual(status, 403)
 		self.assertNotIn(("sid", "set"), cookies)
-		self.assertEqual(_sessions(self.editor), [])
+		self.assertEqual(_sessions(self.editor), 0)
 
 	def _email_link(self, typed: str):
 		"""Open the sign-in link Frappe emails for the address `typed` (it keeps that spelling)."""
@@ -370,9 +395,9 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 			status, _, cookies = self._email_link(typed)
 			self.assertEqual(status, 403)
 			self.assertNotIn(("sid", "set"), cookies)
-			self.assertEqual(_sessions(admin), [])
+			self.assertEqual(_sessions(admin), 0)
 		self._email_link(admin.upper())  # the same address in another letter case
-		self.assertEqual(len(_sessions(admin)), 1)
+		self.assertEqual(_sessions(admin), 1)
 
 	def _manager(self) -> LoginManager:
 		"""A request's login manager, in this process (as a Guest)."""
@@ -385,11 +410,11 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 		# login_as: a reset link, an email link, Frappe's social login, an invitation, impersonation
 		with self.assertRaises(frappe.PermissionError):
 			self._manager().login_as(self.editor)
-		self.assertEqual(_sessions(self.editor), [])
+		self.assertEqual(_sessions(self.editor), 0)
 
 		admin = self._user(ADMIN_ROLE)
 		self._manager().login_as(admin)
-		self.assertEqual(len(_sessions(admin)), 1)
+		self.assertEqual(_sessions(admin), 1)
 
 	def test_a_session_made_for_an_editor_anyway_is_removed(self):
 		manager = self._manager()
@@ -402,42 +427,25 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 			"the cached session remains",
 		)
 		self.assertEqual(frappe.session.user, "Guest")
-		self.assertEqual(_sessions(self.editor), [])
+		self.assertEqual(_sessions(self.editor), 0)
 
 
 class TestEndEditorDeskSessions(DeskAccessTestCase):
 	"""The patch: desk sessions an editor-only account opened before this change end at the migrate."""
 
-	def _session(self, user: str):
-		"""A desk session as Frappe stores one (Session.insert_session_record); its id is kept on the test."""
-		sid = frappe.generate_hash()
-		now = frappe.utils.now()
-		data = frappe._dict(
-			{"user": user, "sid": sid, "data": frappe._dict({"user": user, "last_updated": now})}
-		)
-		table = frappe.qb.DocType("Sessions")
-		(
-			frappe.qb.into(table)
-			.columns(table.sessiondata, table.user, table.lastupdate, table.sid, table.status)
-			.insert((frappe.as_json(data["data"]), user, now, sid, "Active"))
-		).run()
-		frappe.cache.hset("session", sid, data)
-		self._sids[user] = sid
-
 	def test_existing_editor_desk_sessions_end(self):
 		from growthx_core.patches.v1 import end_editor_desk_sessions
 
-		self._sids = {}
 		editor = self._user(EDITOR_ROLE)
 		admin = self._user(ADMIN_ROLE, EDITOR_ROLE)
 		self._session(editor)
 		self._session(admin)
 		end_editor_desk_sessions.execute()
-		self.assertEqual(_sessions(editor), [])
+		self.assertEqual(_sessions(editor), 0)
 		self.assertFalse(
 			frappe.cache.hget("session", self._sids[editor]) is not None, "cached session remains"
 		)
-		self.assertEqual(len(_sessions(admin)), 1)
+		self.assertEqual(_sessions(admin), 1)
 
 
 class TestEditorCredentialsOnFrappesApi(DeskAccessTestCase):
@@ -468,3 +476,147 @@ class TestEditorCredentialsOnFrappesApi(DeskAccessTestCase):
 			self.V1_ME, ip=self._ip(), method="GET", send_headers=self._headers, **self.GET_LIST
 		)
 		self.assertEqual(status, 200)
+
+	def _cookie(self, user: str) -> dict:
+		"""The cookie of a desk session `user` opened earlier, e.g. while they were also an admin."""
+		self._session(user)
+		return {"Cookie": f"sid={self._sids[user]}"}
+
+	def _api_key(self, user: str) -> dict:
+		doc = frappe.get_doc("User", user)
+		doc.api_key, doc.api_secret = frappe.generate_hash(length=15), frappe.generate_hash(length=15)
+		secret = doc.api_secret
+		doc.save(ignore_permissions=True)
+		frappe.db.commit()
+		return {"Authorization": f"token {doc.api_key}:{secret}"}
+
+	def _oauth(self, user: str) -> dict:
+		client = frappe.get_doc(
+			{
+				"doctype": "OAuth Client",
+				"app_name": f"gx-desk {uuid.uuid4().hex[:8]}",
+				"scopes": "all openid",
+				"redirect_uris": "https://example.com/cb",
+				"default_redirect_uri": "https://example.com/cb",
+				"grant_type": "Authorization Code",
+				"response_type": "Code",
+			}
+		).insert(ignore_permissions=True)
+		token = frappe.generate_hash(length=30)
+		frappe.get_doc(
+			{
+				"doctype": "OAuth Bearer Token",
+				"client": client.name,
+				"user": user,
+				"scopes": "all openid",
+				"access_token": token,
+				"refresh_token": frappe.generate_hash(length=30),
+				"expiration_time": frappe.utils.add_to_date(None, hours=1),
+				"expires_in": 3600,
+				"status": "Active",
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.addCleanup(frappe.db.delete, "OAuth Client", {"name": client.name})
+		self.addCleanup(frappe.db.delete, "OAuth Bearer Token", {"client": client.name})
+		return {"Authorization": f"Bearer {token}"}
+
+	def _who(self, **kwargs):
+		"""(status, the user Frappe says is signed in, or None)."""
+		status, body, cookies = _desk(
+			"/api/method/frappe.auth.get_logged_user",
+			ip=self._ip(),
+			method="GET",
+			send_headers=self._headers,
+			**kwargs,
+		)
+		self._cookies = cookies
+		return status, json.loads(body).get("message")
+
+	def test_credentials_an_editor_already_has_are_refused(self):
+		for make in (self._cookie, self._api_key, self._oauth):
+			with self.subTest(credential=make.__name__):
+				admin = self._user(ADMIN_ROLE)  # first: the credential itself works
+				self._headers = make(admin)
+				self.assertEqual(self._who(), (200, admin))
+				self._headers = make(self._user(EDITOR_ROLE))
+				self.assertEqual(self._who(), (401, None))
+				# nor on a GrowthX API path: only a GrowthX token counts there
+				self.assertEqual(
+					_desk(self.V1_ME, ip=self._ip(), method="GET", send_headers=self._headers)[0], 401
+				)
+
+	def test_a_role_change_in_desk_ends_the_old_cookie(self):
+		user = self._user(ADMIN_ROLE, EDITOR_ROLE)
+		self._headers = self._cookie(user)
+		self.assertEqual(self._who(), (200, user))
+		frappe.get_doc("User", user).remove_roles(ADMIN_ROLE)
+		frappe.db.commit()
+		self.assertEqual(self._who(), (401, None))
+		self.assertIn(("sid", ""), self._cookies)  # the browser drops it, so its next request is a guest's
+
+	def test_an_old_cookie_can_still_log_out(self):
+		editor = self._user(EDITOR_ROLE)
+		for path, fields in (
+			("/api/method/logout", {}),
+			("/api/v2/method/logout", {}),
+			("/", {"cmd": "logout"}),
+		):
+			with self.subTest(path=path):
+				self._headers = self._cookie(editor)
+				# logout's path doesn't open anything else: Frappe runs `cmd` first
+				status = _desk(path, ip=self._ip(), send_headers=self._headers, **self.GET_LIST)[0]
+				self.assertEqual(status, 401)
+				self.assertEqual(_desk(path, ip=self._ip(), send_headers=self._headers, **fields)[0], 200)
+				self.assertEqual(_sessions(editor), 0)
+
+	def test_the_check_is_one_role_lookup_and_none_for_guest_or_administrator(self):
+		from growthx_core import desk_access
+
+		admin, editor = self._user(ADMIN_ROLE), self._user(EDITOR_ROLE)
+		frappe.local.request = None
+		with patch.object(frappe, "get_roles", wraps=frappe.get_roles) as get_roles:
+			for user, lookups in (("Guest", 0), ("Administrator", 0), (admin, 1)):
+				frappe.set_user(user)
+				get_roles.reset_mock()
+				desk_access.refuse_frappe_access()
+				self.assertEqual(get_roles.call_count, lookups, user)
+			frappe.get_roles(admin)  # cached from here on: no database query at all
+			with self.assertQueryCount(0):
+				desk_access.refuse_frappe_access()
+			frappe.set_user(editor)
+			frappe.local.gx_token = "test-token"
+			get_roles.reset_mock()
+			desk_access.refuse_frappe_access()  # signed in by a GrowthX token: nothing to look up
+			self.assertEqual(get_roles.call_count, 0)
+		frappe.local.gx_token = None
+
+
+class TestStaffChangesEndDeskSessions(DeskAccessTestCase):
+	def _update(self, user: str, **change):
+		frappe.set_user(self.boss)
+		with (
+			patch.object(_core, "_require_auth"),
+			patch.object(_core, "_idempotency_key", return_value=None),
+		):
+			status, _ = _call(admin_api.update_staff, id=user, **change)
+		self.assertEqual(status, 200)
+
+	def test_becoming_editor_only_ends_desk_sessions(self):
+		self.boss = self._user(ADMIN_ROLE)
+		demoted, customer = self._user(ADMIN_ROLE), self._user(ADMIN_ROLE, "GrowthX Customer")
+		for user in (demoted, customer):
+			self._session(user)
+			self._update(user, role="content_editor")
+		self.assertEqual(_sessions(demoted), 0)
+		self.assertFalse(
+			frappe.cache.hget("session", self._sids[demoted]) is not None, "cached session remains"
+		)
+		self.assertEqual(_sessions(customer), 1)  # a customer too: not editor-only
+
+	def test_disabling_an_editor_ends_desk_sessions(self):
+		self.boss = self._user(ADMIN_ROLE)
+		editor = self._user(EDITOR_ROLE)
+		self._session(editor)
+		self._update(editor, enabled=False)
+		self.assertEqual(_sessions(editor), 0)
