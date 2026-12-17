@@ -14,6 +14,7 @@ import json
 import threading
 import time
 import uuid
+from typing import ClassVar
 from unittest.mock import patch
 
 import frappe
@@ -25,6 +26,7 @@ from frappe.utils import now_datetime, set_request
 from frappe.utils.password import check_password, update_password
 from werkzeug.test import Client
 
+from growthx_core import tokens
 from growthx_core.api.v1 import auth
 from growthx_core.tests.test_login_code import _call, remove_users
 
@@ -50,11 +52,18 @@ EDITOR_ATTEMPTS = (
 )
 
 
-def _desk(path="/api/method/login", ip="198.51.100.1", as_json=False, method="POST", **fields):
+def _desk(
+	path="/api/method/login", ip="198.51.100.1", as_json=False, method="POST", send_headers=None, **fields
+):
 	"""One request to Frappe's app as a browser or client sends it. Returns (status, body, cookies): the
 	cookies as sorted (name, value) pairs where any value but "" or "Guest" (a session id) is "set"."""
 	out = {}
-	headers = {"Accept": "application/json", "X-Frappe-Site-Name": frappe.local.site, "X-Forwarded-For": ip}
+	headers = {
+		"Accept": "application/json",
+		"X-Frappe-Site-Name": frappe.local.site,
+		"X-Forwarded-For": ip,
+		**(send_headers or {}),
+	}
 	if as_json:
 		data = {"json": fields}
 	elif method == "GET":
@@ -429,3 +438,33 @@ class TestEndEditorDeskSessions(DeskAccessTestCase):
 			frappe.cache.hget("session", self._sids[editor]) is not None, "cached session remains"
 		)
 		self.assertEqual(len(_sessions(admin)), 1)
+
+
+class TestEditorCredentialsOnFrappesApi(DeskAccessTestCase):
+	"""What an editor-only account may already hold (a GrowthX token, a desk cookie, an API key, an OAuth
+	token) doesn't open Frappe's own API."""
+
+	V1_ME = "/api/method/growthx_core.api.v1.auth.me"
+	GET_LIST: ClassVar[dict] = {"cmd": "frappe.client.get_list", "doctype": "GX Website Post"}
+
+	def _token(self, user: str) -> dict:
+		"""The header of a GrowthX token for `user`; its record goes with the user (GX Auth Token)."""
+		pair = tokens.issue(user)
+		frappe.db.commit()
+		self.addCleanup(frappe.db.delete, "GX Auth Token", {"user": user})
+		return {"Authorization": f"Bearer {pair['accessToken']}"}
+
+	def test_a_token_never_runs_frappes_methods_through_cmd(self):
+		self._headers = self._token(self._user(EDITOR_ROLE))
+		for how in ({"method": "GET"}, {}, {"as_json": True}):
+			status, body, _ = _desk(
+				self.V1_ME, ip=self._ip(), send_headers=self._headers, **how, **self.GET_LIST
+			)
+			self.assertEqual(status, 401, (how, body))
+		status, body, _ = _desk(self.V1_ME, ip=self._ip(), method="GET", send_headers=self._headers)
+		self.assertEqual((status, json.loads(body)["role"]), (200, "content_editor"))
+		self._headers = self._token(self._user(ADMIN_ROLE))  # unchanged for everyone else
+		status, _, _ = _desk(
+			self.V1_ME, ip=self._ip(), method="GET", send_headers=self._headers, **self.GET_LIST
+		)
+		self.assertEqual(status, 200)
