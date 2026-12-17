@@ -4,8 +4,8 @@ The Content Editor role keeps desk access and two-factor: its authenticator secr
 
 - `before_login` (hooks.py): Frappe's password sign-in (`/api/method/login`, the desk login page, a
   `cmd=login` post to any path, so also `/api/v2/method/login`) refuses them before the password or any
-  code is checked, exactly as a wrong password: the same status, body and authentication log, no
-  LoginAttemptTracker count and no two-factor prompt, so it tells nothing about the password or a code.
+  code is checked, exactly as a wrong password: the same status, body, authentication log and
+  LoginAttemptTracker counts, and no two-factor prompt, so it tells nothing about the password or a code.
 - `on_login`: every other sign-in (Frappe's reset link, a login-by-email link, Frappe's social login, LDAP,
   an invitation, impersonation, `bench browse`) is refused before a session is made. It also refuses anyone
   whose sign-in names them by a look-alike of their address.
@@ -64,9 +64,11 @@ def before_login(login_manager):
 	found = User.find_by_credentials(usr, pwd, validate_password=False)
 	if not found or not editor_only(found.name):
 		return
-	# A locked address gets Frappe's lock message, as `authenticate` gives it with a wrong password.
-	# Nothing is counted: no password was checked.
-	get_login_attempt_tracker(frappe.local.request_ip)
+	# Counted as `authenticate` counts a wrong password, for the address and the account, so the lock and its
+	# message come at the same try. A right password counts too, and never starts the count again.
+	trackers = [get_login_attempt_tracker(key) for key in (frappe.local.request_ip, found.name)]
+	for tracker in trackers:
+		tracker.add_failure_attempt()
 	login_manager.fail("Invalid login credentials", user=found.name)
 
 

@@ -178,6 +178,11 @@ class DeskAccessTestCase(IntegrationTestCase):
 		self.names.append(email)
 		return email
 
+	def _forget_tries(self, *keys):
+		for key in keys:
+			frappe.cache.hdel("login_failed_count", key)
+			frappe.cache.hdel("login_failed_time", key)
+
 	def _forget(self):
 		frappe.set_user("Administrator")
 		frappe.local.request = None
@@ -187,9 +192,7 @@ class DeskAccessTestCase(IntegrationTestCase):
 				frappe.cache.hdel("session", sid)
 			frappe.db.delete("Sessions", {"user": name})
 			frappe.db.delete("Activity Log", {"user": name})
-		for key in self.names + self.ips:
-			frappe.cache.hdel("login_failed_count", key)
-			frappe.cache.hdel("login_failed_time", key)
+		self._forget_tries(*self.names, *self.ips)
 		frappe.db.delete("Error Log", {"creation": (">=", self.started)})
 		remove_users([n for n in self.names if frappe.db.exists("User", n)])
 
@@ -267,9 +270,30 @@ class TestEditorDeskLogin(DeskAccessTestCase):
 							_desk(ip=editor_ip, **ask, **self._editor_fields(attempt)), wrong, attempt
 						)
 				self.assertEqual(checked.call_count, 0, "the password was checked")
-				self.assertEqual(_tracker(self.editor), (None, None))
-				self.assertEqual(_tracker(editor_ip), (None, None))
+				# Each counts as a wrong password does, for the address and for the account, right or wrong.
+				tries = len(EDITOR_ATTEMPTS)
+				self.assertEqual((_tracker(editor_ip)[0], _tracker(self.editor)[0]), (tries, tries))
 				self.assertEqual(_sessions(self.editor), 0)
+				self._forget_tries(self.editor)
+
+	def _tries(self, ip_of, count: int, *attempts: dict) -> list:
+		"""The answers to `count` sign-ins, from the address `ip_of(n)`, taking `attempts` in turn."""
+		return [_without_exc_id(_desk(ip=ip_of(n), **attempts[n % len(attempts)])) for n in range(count)]
+
+	def test_the_lock_comes_at_the_same_try_as_for_anyone(self):
+		limit = frappe.get_system_settings("allow_consecutive_login_attempts")
+		editor = ({"usr": self.editor, "pwd": WRONG_PASSWORD}, {"usr": self.editor, "pwd": PASSWORD})
+		with self.subTest("one address: an unknown email"):
+			ips = [self._ip(), self._ip()]
+			unknown = self._tries(lambda n: ips[0], limit + 3, {"usr": self.unknown, "pwd": WRONG_PASSWORD})
+			self.assertEqual(self._tries(lambda n: ips[1], limit + 3, *editor), unknown)
+			self.assertEqual(unknown[0][0], 401)
+			self.assertIn("locked", json.dumps(unknown[-1][1]))
+		self._forget_tries(self.editor)
+		with self.subTest("a new address each time: a real account"):
+			wrong = self._tries(lambda n: self._ip(), limit + 3, {"usr": self.admin, "pwd": WRONG_PASSWORD})
+			self.assertEqual(self._tries(lambda n: self._ip(), limit + 3, *editor), wrong)
+			self.assertIn("locked", json.dumps(wrong[-1][1]))
 
 	def test_a_locked_address_gets_the_lock_message_for_editors_too(self):
 		ip = self._ip()
