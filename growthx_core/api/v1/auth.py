@@ -25,6 +25,7 @@ from growthx_core.api.v1._core import (
 	RateLimit,
 	audit,
 	body,
+	check_account_rate_limit,
 	content_portal_login,
 	current_user,
 	endpoint,
@@ -95,15 +96,24 @@ def _with_growthx_role(user: str | None, editors: bool = False) -> str | None:
 	return None
 
 
-@endpoint(
-	methods=("POST",),
-	auth=False,
-	rate_limit=(RateLimit(20, 15 * 60), RateLimit(5, 15 * 60, by_field="email")),
-)
+def _limit_account(endpoint_name: str, email: str, limit: RateLimit):
+	"""The endpoint's per-email limit again, counted for the account the email finds: an address typed
+	with accented or fullwidth letters finds the same User but has an email count of its own. An email
+	no account has keeps its email count only."""
+	user = frappe.db.get_value("User", {"email": email}, "name")
+	if user:
+		check_account_rate_limit(endpoint_name, user, limit)
+
+
+LOGIN_EMAIL_LIMIT = RateLimit(5, 15 * 60, by_field="email")
+
+
+@endpoint(methods=("POST",), auth=False, rate_limit=(RateLimit(20, 15 * 60), LOGIN_EMAIL_LIMIT))
 def login():
 	data = body()
 	brand = _brand(data)
 	email = get_email(data)
+	_limit_account("login", email, LOGIN_EMAIL_LIMIT)
 	password = data.get("password")
 	if not isinstance(password, str) or not password:
 		raise validation_error({"password": "Password is required."})
@@ -307,15 +317,15 @@ def _microsoft_staff(identity: dict, data):
 	return s.auth_session(tokens.issue(name, _client(data)), name)
 
 
-@endpoint(
-	methods=("POST",),
-	auth=False,
-	rate_limit=(RateLimit(10, 60 * 60), RateLimit(5, 60 * 60, by_field="email")),
-)
+SIGNUP_CODE_EMAIL_LIMIT = RateLimit(5, 60 * 60, by_field="email")
+
+
+@endpoint(methods=("POST",), auth=False, rate_limit=(RateLimit(10, 60 * 60), SIGNUP_CODE_EMAIL_LIMIT))
 def send_signup_code():
 	"""Email a 6-digit code to verify the address before `auth.signup` (not needed with Google)."""
 	data = body()
 	email = get_email(data)
+	_limit_account("send_signup_code", email, SIGNUP_CODE_EMAIL_LIMIT)
 	_client(data)
 	if _email_taken(email):
 		raise _email_taken_error()
@@ -535,15 +545,18 @@ def me():
 	return s.user(current_user())
 
 
-@endpoint(
-	methods=("POST",),
-	auth=False,
-	rate_limit=(RateLimit(10, 15 * 60), RateLimit(3, 15 * 60, by_field="email")),
-)
+FORGOT_PASSWORD_EMAIL_LIMIT = RateLimit(3, 15 * 60, by_field="email")
+
+
+@endpoint(methods=("POST",), auth=False, rate_limit=(RateLimit(10, 15 * 60), FORGOT_PASSWORD_EMAIL_LIMIT))
 def forgot_password():
 	email = get_email(body())
+	_limit_account("forgot_password", email, FORGOT_PASSWORD_EMAIL_LIMIT)
 	user = _growthx_user(email, editors=True)
 	if user:
+		# To the account's own address, never the one typed: another spelling that finds this user (an
+		# accented letter in the domain) can be someone else's mailbox.
+		email = frappe.db.get_value("User", user, "email") or email
 		key = frappe.generate_hash()
 		frappe.db.set_value(
 			"User",

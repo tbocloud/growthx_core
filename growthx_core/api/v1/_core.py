@@ -461,8 +461,12 @@ def monthly(amount, interval) -> float:
 # ---------------------------------------------------------------- rate limits
 
 
+def _rate_limits_off() -> bool:
+	return bool(frappe.flags.in_test and not frappe.flags.gx_enforce_rate_limits)
+
+
 def _check_rate_limit(name: str, limit: RateLimit):
-	if frappe.flags.in_test and not frappe.flags.gx_enforce_rate_limits:
+	if _rate_limits_off():
 		return
 	if limit.skip_with_web_key and has_web_key():
 		return
@@ -479,6 +483,19 @@ def _check_rate_limit(name: str, limit: RateLimit):
 			parts = [name, limit.by_header, value.strip()]
 	elif limit.by_user and frappe.session.user != "Guest":
 		parts = [name, "user", frappe.session.user]
+	_count(parts, limit)
+
+
+def check_account_rate_limit(name: str, user: str, limit: RateLimit):
+	"""`limit` counted for an account (the User's name) instead of what the request typed: every way to
+	write an email that finds the same User (accented or fullwidth letters match under the database's
+	collation) shares one count. The endpoint calls it once it has found the user, before the password.
+	The same 429 as the limits in @endpoint."""
+	if not _rate_limits_off():
+		_count([name, "account", user], limit)
+
+
+def _count(parts: list[str], limit: RateLimit):
 	key = frappe.cache.make_key("gx:rl:" + hashlib.sha256("|".join(parts).encode()).hexdigest())
 	count = frappe.cache.incrby(key, 1)
 	if count == 1:

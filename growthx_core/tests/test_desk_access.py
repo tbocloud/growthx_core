@@ -122,7 +122,7 @@ def _wrong_code(user: str) -> str:
 
 def _variant(email: str) -> str:
 	"""The address with an accented letter: the same User under the database's collation."""
-	return email.replace(".com", ".cóm")
+	return email.replace(".com", ".c\u00f3m")
 
 
 class DeskAccessTestCase(IntegrationTestCase):
