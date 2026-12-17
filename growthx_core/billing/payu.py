@@ -74,7 +74,8 @@ def company() -> str:
 def create_checkout(account, plan):
 	"""Find or make the open checkout for this account and plan, start a new PayU attempt and return
 	(checkout, {"url", "params"}). Each step can resume: frappe_payu commits when the Payment Request
-	gets its link, so a call that fails half-way leaves a checkout the next call picks up."""
+	gets its link, so a call that fails half-way leaves a checkout, and perhaps a draft Payment Request
+	(_payment_request), that the next call picks up."""
 	account_name = account.name
 	payments.check_payable(account, plan)
 	gateway = gateway_account()
@@ -343,6 +344,10 @@ def ensure_customer(account) -> str:
 
 
 def _payment_request(invoice: str, account, gateway: str) -> str:
+	"""The invoice's submitted Payment Request, made now if there is none. A checkout that failed after
+	frappe_payu's commit (see _lock_again) leaves its Payment Request a draft without a PayU link, and
+	make_payment_request hands that draft back unsubmitted. It is submitted here, so it gets its link as a
+	new one does."""
 	existing = frappe.db.get_value(
 		"Payment Request",
 		{
@@ -366,6 +371,9 @@ def _payment_request(invoice: str, account, gateway: str) -> str:
 			submit_doc=1,
 			return_doc=1,
 		)
+		if pr.docstatus == 0:
+			pr.mute_email = 1  # a draft made in the desk may not be; the customer is never mailed a link
+			pr.submit()
 	return pr.name
 
 
