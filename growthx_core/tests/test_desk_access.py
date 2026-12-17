@@ -423,6 +423,48 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 		self._email_link(admin.upper())  # the same address in another letter case
 		self.assertEqual(_sessions(admin), 1)
 
+	def _ask_for_link(self, typed: str, ip: str | None = None):
+		"""Ask Frappe for a sign-in link as its login page does. Returns (the answer, who it was emailed to,
+		the user the link signs in)."""
+		ip = ip or self._ip()
+		self.addCleanup(frappe.cache.delete_keys, f"rl:frappe.www.login.send_login_link:{ip}")
+		with patch.object(frappe, "sendmail") as sendmail:
+			answer = _desk("/api/method/frappe.www.login.send_login_link", ip=ip, email=typed)
+		sent = [call.kwargs for call in sendmail.call_args_list]
+		users = []
+		for mail in sent:
+			cache_key = "one_time_login_key:" + mail["args"]["link"].split("key=")[1]
+			users.append(frappe.cache.get_value(cache_key))
+			frappe.cache.delete_value(cache_key)
+		return answer, [mail["recipients"] for mail in sent], users
+
+	def test_a_sign_in_link_goes_only_to_the_accounts_own_address(self):
+		admin = self._user(ADMIN_ROLE, domain="mail.example.com")
+		answer, to, users = self._ask_for_link(admin)
+		self.assertEqual((answer[0], to, users), (200, [admin], [admin]))
+		for typed in (
+			admin.replace("@mail", "@ma\u0130l"),
+			admin.replace(".example", ".ex\u00e1mple"),
+			admin.upper(),
+		):
+			self.assertEqual(self._ask_for_link(typed), (answer, [admin], [admin]), typed)
+
+		# No link, and the same answer: nobody's address, an editor, an account whose email was changed.
+		moved = self._user(ADMIN_ROLE)
+		frappe.db.set_value("User", moved, "email", "gx-desk-moved@example.com")
+		frappe.db.commit()
+		for typed in ("gx-desk-nobody@example.com", self.editor, moved, "Administrator"):
+			self.assertEqual(self._ask_for_link(typed), (answer, [], []), typed)
+
+	def test_asking_for_a_link_keeps_frappes_limit_and_methods(self):
+		path = "/api/method/frappe.www.login.send_login_link"
+		for typed in (self._user(ADMIN_ROLE), self.editor):
+			ip = self._ip()
+			limit = frappe.get_system_settings("rate_limit_email_link_login") or 5
+			statuses = [self._ask_for_link(typed, ip)[0][0] for _ in range(limit + 1)]
+			self.assertEqual(statuses, [200] * limit + [429])
+			self.assertEqual(_desk(path, ip=self._ip(), method="GET", email=typed)[0], 403)  # POST only
+
 	def _manager(self) -> LoginManager:
 		"""A request's login manager, in this process (as a Guest)."""
 		set_request(path="/")

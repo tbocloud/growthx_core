@@ -11,6 +11,8 @@ The Content Editor role keeps desk access and two-factor: its authenticator secr
   whose sign-in names them by a look-alike of their address.
 - `on_session_creation`: the backstop: a session made for them anyway is removed at once.
 - `update_password`: Frappe's set-password page (a reset key) refuses them before anything changes.
+- `send_login_link`: Frappe's "Login with email link" sends them none. For everyone else the link goes to
+  the account's own address, not the one typed.
 - `refuse_frappe_access` (`auth_hooks`, on every request): what they may hold already is refused too: a desk
   cookie from before a role change, an API key or an OAuth token. `end_sessions` ends those cookies' sessions
   when Core itself changes the role (admin.update_staff).
@@ -27,6 +29,7 @@ from frappe.core.doctype.user.user import update_password as frappe_update_passw
 from frappe.sessions import delete_session
 from frappe.twofactor import get_cached_user_pass
 from frappe.utils import cint, sha256_hash
+from frappe.www.login import send_login_link as frappe_send_login_link
 
 from growthx_core import accounts, tokens
 
@@ -125,6 +128,21 @@ def end_sessions(user: str) -> int:
 		frappe.db.delete("Sessions", {"user": user})
 		frappe.db.after_commit.add(lambda: [frappe.cache.hdel("session", sid) for sid in sids])
 	return len(sids)
+
+
+NO_ONE = "no-sign-in-link@example.invalid"  # no User can have it: .invalid is reserved
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+def send_login_link(email: str):
+	"""Frappe's "Login with email link" (`frappe.www.login.send_login_link`, sent here by hooks.py). Frappe finds
+	the user by what was typed and emails the link there, and a look-alike finds them too (accounts.user_by_email):
+	its owner would get a link into the account. The link goes to the account's stored address instead. An
+	editor-only account gets none, nor one whose stored address isn't its name (Frappe has only the name to send
+	to). Frappe's own function runs either way, so its limit and answer are the same for all."""
+	user = frappe.db.get_value("User", email, ["name", "email"], as_dict=True)
+	send = user and accounts.same_email(user.name, user.email) and not editor_only(user.name)
+	return frappe_send_login_link(user.name if send else NO_ONE)
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
