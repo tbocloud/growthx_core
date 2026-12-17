@@ -498,7 +498,9 @@ def check_account_rate_limit(name: str, user: str, limit: RateLimit):
 def _count(parts: list[str], limit: RateLimit):
 	key = frappe.cache.make_key("gx:rl:" + hashlib.sha256("|".join(parts).encode()).hexdigest())
 	count = frappe.cache.incrby(key, 1)
-	if count == 1:
+	if frappe.cache.ttl(key) < 0:
+		# INCR just made the key, or its expiry was never set: the window runs from the first try and must
+		# never last forever (as login_code._keep_window).
 		frappe.cache.expire(key, limit.seconds)
 	if count > limit.limit:
 		retry_after = frappe.cache.ttl(key)

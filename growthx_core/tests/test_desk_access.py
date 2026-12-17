@@ -491,9 +491,14 @@ class TestOtherWaysToASession(DeskAccessTestCase):
 
 	def test_any_other_sign_in_refuses_an_editor_before_a_session(self):
 		# login_as: a reset link, an email link, Frappe's social login, an invitation, impersonation
-		with self.assertRaises(frappe.PermissionError):
-			self._manager().login_as(self.editor)
+		# Before: on_session_creation alone would also leave none, but only after making and committing one.
+		manager = self._manager()
+		with patch.object(LoginManager, "make_session") as make_session:
+			with self.assertRaises(frappe.PermissionError):
+				manager.login_as(self.editor)
+		self.assertEqual(make_session.call_count, 0)
 		self.assertEqual(_sessions(self.editor), 0)
+		self.assertEqual(frappe.db.count("Activity Log", {"user": self.editor}), 0)  # no "logged in"
 
 		admin = self._user(ADMIN_ROLE)
 		self._manager().login_as(admin)

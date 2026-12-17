@@ -109,6 +109,22 @@ class TestAccountRateLimits(IntegrationTestCase):
 			self._limited(self._call(auth.forgot_password, email=_fullwidth(self.email)))
 		self.assertEqual(len(sendmail.call_args_list), 3)
 
+	def test_a_count_left_without_an_expiry_gets_one(self):
+		# INCR made the key, but its EXPIRE never ran (a restart between the two): it must not last forever.
+		digest = hashlib.sha256("|".join(["login", "account", self.email]).encode()).hexdigest()
+		key = frappe.cache.make_key("gx:rl:" + digest)
+		frappe.cache.set(key, 5)
+		self._limited(self._login(self.email))
+		self.assertTrue(0 < frappe.cache.ttl(key) <= 15 * 60)
+
+	def test_a_later_try_does_not_move_the_window(self):
+		self._login(self.email)
+		digest = hashlib.sha256("|".join(["login", "account", self.email]).encode()).hexdigest()
+		key = frappe.cache.make_key("gx:rl:" + digest)
+		frappe.cache.expire(key, 100)
+		self._login(self.email)
+		self.assertTrue(0 < frappe.cache.ttl(key) <= 100)
+
 	def test_signup_code_counts_the_account(self):
 		frappe.set_user("Guest")
 		for _ in range(5):
