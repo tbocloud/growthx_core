@@ -281,9 +281,17 @@ auth_hooks = ["growthx_core.tokens.authenticate_request"]
 
 # Desk's "Reset OTP Secret" is for System Managers only: Frappe lets a user reset their own, and a
 # password-reset link signs in without two-factor (growthx_core.login_code.reset_otp_secret).
+# Frappe's set-password page refuses a content editor's reset key (growthx_core.desk_access).
 override_whitelisted_methods = {
 	"frappe.twofactor.reset_otp_secret": "growthx_core.login_code.reset_otp_secret",
+	"frappe.core.doctype.user.user.update_password": "growthx_core.desk_access.update_password",
 }
+
+# Content-editor-only accounts never get a Frappe session (growthx_core.desk_access): desk sign-in
+# answers them as a wrong password, before the password; every other sign-in is refused.
+before_login = ["growthx_core.desk_access.before_login"]
+on_login = ["growthx_core.desk_access.on_login"]
+on_session_creation = ["growthx_core.desk_access.on_session_creation"]
 
 # Every /api/method/growthx_core.api.v1.* response uses the contract's JSON and error shape,
 # including errors that Frappe raises before our code runs (e.g. an expired token).

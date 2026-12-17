@@ -272,7 +272,8 @@ def _require_auth(roles, endpoint_name: str | None = None):
 
 def content_portal_login() -> bool:
 	"""Content editors may sign in through the API (the /content portal). On unless site_config sets
-	`growthx_content_portal_login: 0`, which also stops tokens they already hold. Desk is unaffected."""
+	`growthx_content_portal_login: 0`, which also stops tokens they already hold. Desk never signs in an
+	account whose only GrowthX role is content editor, either way (growthx_core.desk_access)."""
 	return bool(cint(frappe.conf.get("growthx_content_portal_login", 1)))
 
 

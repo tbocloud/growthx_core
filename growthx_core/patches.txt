@@ -14,3 +14,4 @@ growthx_core.patches.v1.gst_overseas_transactions
 growthx_core.patches.v1.footer_to_email_account
 growthx_core.patches.v1.invoice_brand_field
 growthx_core.patches.v1.end_editor_password_sessions
+growthx_core.patches.v1.end_editor_desk_sessions

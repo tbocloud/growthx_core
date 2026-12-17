@@ -10,6 +10,7 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils.password import update_password
 
+from growthx_core import desk_access
 from growthx_core.api.v1 import _core, admin, auth, customer
 from growthx_core.tests.test_login_code import remove_users, sign_in
 
@@ -100,8 +101,10 @@ class TestContentEditorLogin(IntegrationTestCase):
 			self.assertEqual(
 				frappe.db.count("GX Auth Token", {"user": self.email, "status": "Active"}), 0
 			)  # and are revoked on refresh
-		# Desk is untouched: the role keeps desk access and two-factor.
+		# The role keeps desk access and two-factor (the portal's code uses desk's authenticator secret), but
+		# an account with no other GrowthX role never gets a desk session, on or off (growthx_core.desk_access).
 		self.assertEqual(frappe.db.get_value("Role", EDITOR_ROLE, ["desk_access", "two_factor_auth"]), (1, 1))
+		self.assertTrue(desk_access.editor_only(self.email))
 
 
 class TestEditorTokenOnlyOnGrowthXApi(IntegrationTestCase):
