@@ -58,6 +58,24 @@ class TestProcess(IntegrationTestCase):
 		out = content_media.process(_image(exif=_gps_exif(orientation=6)))  # rotated 90°
 		self.assertEqual((out["width"], out["height"]), (20, 40))
 
+	def test_png_is_saved_without_the_exhaustive_optimize(self):
+		"""An editor's 1.8 MB, 1672x941 PNG took 6.7 s to process on production (18 Dec 2026): 5.9 s of it was
+		Pillow's `optimize`, which made the file 3% smaller. Without it the same save took 0.9 s."""
+		saved = []
+		original = Image.Image.save
+
+		def record(img, fp, format=None, **params):
+			saved.append((format, params))
+			return original(img, fp, format, **params)
+
+		raw = _image("PNG", size=(400, 300))
+		with patch.object(Image.Image, "save", autospec=True, side_effect=record):
+			out = content_media.process(raw)
+		self.assertEqual(out["contentType"], "image/png")
+		png = [params for fmt, params in saved if fmt == "PNG"]
+		self.assertEqual(len(png), 1)
+		self.assertFalse(png[0].get("optimize"), png[0])
+
 	def test_png_keeps_transparency_and_webp_works(self):
 		out = content_media.process(_image("PNG", mode="RGBA"))
 		with Image.open(io.BytesIO(out["data"])) as img:

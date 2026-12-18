@@ -64,7 +64,9 @@ def process(raw: bytes) -> dict:
 			if fmt == "JPEG":
 				img.convert("RGB").save(out, "JPEG", quality=85, optimize=True, progressive=True)
 			elif fmt == "PNG":
-				img.convert("RGBA" if has_alpha else "RGB").save(out, "PNG", optimize=True)
+				# No `optimize`: it tries every zlib setting. On an editor's 1.8 MB photo PNG it took 5.9 s of a
+				# 6.7 s upload and saved 3% (18 Dec 2026). The default level costs about a plain save.
+				img.convert("RGBA" if has_alpha else "RGB").save(out, "PNG")
 			else:
 				img.convert("RGBA" if has_alpha else "RGB").save(out, "WEBP", quality=85, method=4)
 			width, height = img.size
