@@ -161,7 +161,9 @@ def add_direct_site():
 		if press_check == "not_found":
 			raise validation_error(
 				{
-					"site": "Press has no site with this name. Check the domain, or add it without the Press check."
+					# Only the GrowthX team's sites: a site in another Press team is real but not visible here.
+					"site": "Not found among the GrowthX team's sites on Press. Check the domain. For a site in "
+					"another Press team, or a custom domain, untick the Press check and add it again."
 				}
 			)
 		if press_check == "unreachable":

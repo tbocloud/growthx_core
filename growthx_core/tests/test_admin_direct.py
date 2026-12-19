@@ -577,6 +577,9 @@ class TestAddDirectSite(DirectCase):
 		self.press.site_names = {"other.example.com"}
 		status, body = self._add()
 		self.assertEqual((status, list(body["error"]["fields"])), (422, ["site"]))
+		# The lookup only sees the GrowthX team's sites, so the message says so and how to add another team's.
+		self.assertIn("GrowthX team's sites", body["error"]["fields"]["site"])
+		self.assertIn("another Press team", body["error"]["fields"]["site"])
 		self.assertFalse(frappe.db.exists("GX Account", {"contact_email": "asha@acme-traders.example.com"}))
 		# the admin may add it without the Press check (e.g. a custom domain)
 		status, body = self._add(confirmOnPress=False)
