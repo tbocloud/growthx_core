@@ -4061,7 +4061,8 @@ paths:
         A new customer has no password: they get an email with a set-password link. The subscription starts
         `past_due` (first invoice due now), or `trialing` until `billingStart`; `paidOffline` records a payment
         already received (same rules as `admin.record_payment`) and makes it `active`. `confirmOnPress`
-        (default true) does one exact-name lookup on Press: not found is a 422, Press not answering is allowed
+        (default true) does one exact-name lookup among the GrowthX team's sites on Press: not found is a 422 (a site in
+        another Press team, or a custom domain, is added with `confirmOnPress` false), Press not answering is allowed
         with the `press_unreachable` warning. Sending the same request again answers `200` with the site
         already added. A site already added for another customer is `409 site_exists`, also by another of its
         addresses: once the platform's list of Press sites is known, the domain is matched to its Press site (its
